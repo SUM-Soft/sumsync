@@ -2,9 +2,12 @@
 //!
 //! Implements [`StorageEndpoint::id`], [`StorageEndpoint::capabilities`],
 //! [`StorageEndpoint::probe_root`], DAG-clean [`StorageEndpoint::scan`] (`/delta`),
-//! [`StorageEndpoint::enumerate_subtree_by_id`], and [`StorageEndpoint::stat`].
-//! Remaining transfer/mutation operations are stubbed with [`StorageError::Unsupported`] for
-//! milestones 6d–6e.
+//! [`StorageEndpoint::enumerate_subtree_by_id`], [`StorageEndpoint::stat`],
+//! [`StorageEndpoint::read_stream`], 0-byte [`StorageEndpoint::write_stream`] carve-out,
+//! [`StorageEndpoint::create_dir_all`], [`StorageEndpoint::move_entry_if_unchanged`],
+//! [`StorageEndpoint::delete_entry_if_unchanged`], [`StorageEndpoint::compute_hash`],
+//! explicit [`StorageEndpoint::create_symlink`] unsupported rejection, and `createUploadSession`
+//! `If-Match` plumbing. Non-empty resumable chunked uploads remain stubbed for milestone 6e.
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -24,6 +27,7 @@ use sumsync_storage::{
 
 use crate::delta::{enumerate_subtree, scan_delta, stat_path};
 use crate::http::{AccessTokenProvider, GraphClient, GraphClientConfig, GraphRequest};
+use crate::mutations::{self, UploadSession};
 use crate::retry::Sleeper;
 use crate::validate::{utf16_len, validate_onedrive_path};
 
@@ -177,6 +181,63 @@ impl OneDriveEndpoint {
         }
     }
 
+    /// Updates `fileSystemInfo.lastModifiedDateTime` via `PATCH /items/{id}` with
+    /// `If-Match: <eTag>`, returning the updated [`FileEntry`] with its refreshed `eTag`.
+    pub async fn patch_mtime_if_match(
+        &self,
+        item_id: &str,
+        path: &RelPath,
+        mtime_ms: i64,
+        etag: &str,
+    ) -> Result<FileEntry, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        mutations::patch_mtime_if_match(&self.client, &drive_prefix, item_id, path, mtime_ms, etag)
+            .await
+    }
+
+    /// Creates a Microsoft Graph resumable upload session (`POST .../createUploadSession`) with
+    /// verified `If-Match` / `conflictBehavior: "fail"` precondition plumbing (consumed by
+    /// milestone 6e chunked uploads).
+    pub async fn create_upload_session(
+        &self,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<UploadSession, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        mutations::create_upload_session(
+            &self.client,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            self.capabilities.root_prefix_len,
+            path,
+            total_size,
+            mtime_ms,
+            expected_target,
+        )
+        .await
+    }
+
+    /// Resolves metadata for `path`, falling back to [`StorageEndpoint::stat`] whenever `cached`
+    /// is a file whose optional `cTag` was omitted (e.g. OneDrive for Business `/delta` feeds).
+    ///
+    /// Missing `cTag` is NEVER treated as unchanged (`docs/specs/onedrive.md` §5.2).
+    pub async fn resolve_entry_with_ctag(
+        &self,
+        path: &RelPath,
+        cached: Option<&FileEntry>,
+    ) -> Result<Option<FileEntry>, StorageError> {
+        if let Some(entry) = cached {
+            if entry.kind == EntryKind::Directory
+                || entry.ctag.as_deref().is_some_and(|ct| !ct.is_empty())
+            {
+                return Ok(Some(entry.clone()));
+            }
+        }
+        self.stat(path).await
+    }
+
     fn unsupported(&self, op: &str) -> StorageError {
         StorageError::Unsupported {
             endpoint: self.id.clone(),
@@ -315,32 +376,59 @@ impl StorageEndpoint for OneDriveEndpoint {
         stat_path(&self.client, &drive_prefix, self.root_path.as_ref(), path).await
     }
 
-    async fn read_stream(
-        &self,
-        _path: &RelPath,
-        _offset: u64,
-    ) -> Result<BoxAsyncRead, StorageError> {
-        Err(self.unsupported("read_stream"))
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        mutations::read_stream(
+            &self.client,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            path,
+            offset,
+        )
+        .await
     }
 
     async fn write_stream(
         &self,
         _op_id: &str,
-        _path: &RelPath,
-        _total_size: u64,
-        _mtime_ms: i64,
-        _stream: BoxAsyncRead,
-        _expected_target: Option<&ExpectedEntryState>,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
         _verify: VerifyPolicy,
         _resume_ctx: Option<ResumeContext>,
         _on_checkpoint: CheckpointCallback,
-        _before_commit: PreCommitHook,
+        before_commit: PreCommitHook,
     ) -> Result<WriteReceipt, StorageError> {
+        if total_size == 0 {
+            let drive_prefix = self.drive_prefix();
+            return mutations::write_empty_file(
+                &self.client,
+                &drive_prefix,
+                self.root_path.as_ref(),
+                self.capabilities.root_prefix_len,
+                path,
+                mtime_ms,
+                stream,
+                expected_target,
+                before_commit,
+            )
+            .await;
+        }
         Err(self.unsupported("write_stream"))
     }
 
-    async fn create_dir_all(&self, _path: &RelPath) -> Result<(), StorageError> {
-        Err(self.unsupported("create_dir_all"))
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        let drive_prefix = self.drive_prefix();
+        mutations::create_dir_all(
+            &self.client,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            self.capabilities.root_prefix_len,
+            path,
+        )
+        .await
     }
 
     async fn create_symlink(
@@ -354,20 +442,40 @@ impl StorageEndpoint for OneDriveEndpoint {
 
     async fn move_entry_if_unchanged(
         &self,
-        _from: &RelPath,
-        _to: &RelPath,
-        _expected_source: &ExpectedEntryState,
-        _expected_target: &ExpectedEntryState,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
     ) -> Result<FileEntry, StorageError> {
-        Err(self.unsupported("move_entry_if_unchanged"))
+        let drive_prefix = self.drive_prefix();
+        mutations::move_entry(
+            &self.client,
+            &self.id,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            &self.capabilities,
+            from,
+            to,
+            expected_source,
+            expected_target,
+        )
+        .await
     }
 
     async fn delete_entry_if_unchanged(
         &self,
-        _path: &RelPath,
-        _expected: &ExpectedEntryState,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
     ) -> Result<(), StorageError> {
-        Err(self.unsupported("delete_entry_if_unchanged"))
+        let drive_prefix = self.drive_prefix();
+        mutations::delete_entry(
+            &self.client,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            path,
+            expected,
+        )
+        .await
     }
 
     async fn cleanup_temp_files(&self, _op_id_filter: Option<&str>) -> Result<usize, StorageError> {
@@ -376,10 +484,19 @@ impl StorageEndpoint for OneDriveEndpoint {
 
     async fn compute_hash(
         &self,
-        _path: &RelPath,
-        _alg: HashAlgorithm,
+        path: &RelPath,
+        alg: HashAlgorithm,
     ) -> Result<ContentHash, StorageError> {
-        Err(self.unsupported("compute_hash"))
+        let drive_prefix = self.drive_prefix();
+        mutations::compute_hash(
+            &self.client,
+            &self.id,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            path,
+            alg,
+        )
+        .await
     }
 
     async fn compute_temp_hash(

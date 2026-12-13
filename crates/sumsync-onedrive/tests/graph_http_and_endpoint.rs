@@ -1037,19 +1037,16 @@ async fn onedrive_endpoint_remaining_operations_are_stubbed() {
 
     let sample = rel("file.txt");
     let absent = ExpectedEntryState::absent();
-    assert!(matches!(
-        endpoint.read_stream(&sample, 0).await,
-        Err(StorageError::Unsupported { op, .. }) if op == "read_stream"
-    ));
+    // Non-empty resumable chunked uploads remain stubbed for milestone 6e (Issue #65).
     assert!(matches!(
         endpoint
             .write_stream(
                 "op-1",
                 &sample,
-                0,
+                16,
                 0,
                 Box::pin(empty()),
-                None,
+                Some(&absent),
                 VerifyPolicy::SizeOnly,
                 None,
                 CheckpointCallback::noop(),
@@ -1058,33 +1055,14 @@ async fn onedrive_endpoint_remaining_operations_are_stubbed() {
             .await,
         Err(StorageError::Unsupported { op, .. }) if op == "write_stream"
     ));
-    assert!(matches!(
-        endpoint.create_dir_all(&sample).await,
-        Err(StorageError::Unsupported { op, .. }) if op == "create_dir_all"
-    ));
+    // Symlinks are explicitly unsupported per OneDrive capabilities.
     assert!(matches!(
         endpoint.create_symlink(&sample, "target", &absent).await,
         Err(StorageError::Unsupported { op, .. }) if op == "create_symlink"
     ));
     assert!(matches!(
-        endpoint
-            .move_entry_if_unchanged(&sample, &rel("b.txt"), &absent, &absent)
-            .await,
-        Err(StorageError::Unsupported { op, .. }) if op == "move_entry_if_unchanged"
-    ));
-    assert!(matches!(
-        endpoint.delete_entry_if_unchanged(&sample, &absent).await,
-        Err(StorageError::Unsupported { op, .. }) if op == "delete_entry_if_unchanged"
-    ));
-    assert!(matches!(
         endpoint.cleanup_temp_files(None).await,
         Err(StorageError::Unsupported { op, .. }) if op == "cleanup_temp_files"
-    ));
-    assert!(matches!(
-        endpoint
-            .compute_hash(&sample, HashAlgorithm::QuickXor)
-            .await,
-        Err(StorageError::Unsupported { op, .. }) if op == "compute_hash"
     ));
     assert!(matches!(
         endpoint
