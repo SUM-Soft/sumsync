@@ -24,7 +24,7 @@ blake3 = "1"
 bytes = "1"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
-fs4 = "0.13"
+fs4 = "1.1"
 getrandom = "0.4"
 globset = "0.4"
 icu_casemap = "2"
