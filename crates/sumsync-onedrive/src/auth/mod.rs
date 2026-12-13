@@ -52,7 +52,7 @@ pub const TENANT_ORGANIZATIONS: &str = "organizations";
 ///
 /// Users and organizations may override this at any time via `--client-id` /
 /// `SUMSYNC_ONEDRIVE_CLIENT_ID` (bring-your-own Entra ID app registration).
-pub const DEFAULT_SUMSOFT_CLIENT_ID: &str = "7f8b6d5e-4c3a-4b21-9e10-5a2d8c7f1b4e";
+pub const DEFAULT_SUMSOFT_CLIENT_ID: &str = "72e8a092-6b02-481d-a718-93d832dfde33";
 
 /// OAuth 2.0 scope granting a long-lived refresh token.
 pub const SCOPE_OFFLINE_ACCESS: &str = "offline_access";
