@@ -1,0 +1,871 @@
+//! Microsoft Graph v1.0 HTTP client foundation (`docs/specs/onedrive.md` §5.2).
+//!
+//! Features:
+//! - Pure-Rust TLS via `reqwest` (`rustls-tls`, zero OpenSSL dependency)
+//! - Default base URL `https://graph.microsoft.com/v1.0` and `User-Agent: ISV|SUMsoft|SumSync/<version>`
+//! - Bearer token injection via [`AccessTokenProvider`] using [`secrecy::SecretString`]
+//! - Strict `429`/`503` `Retry-After` honoring + positive CSPRNG jitter + bounded retries
+//! - Per-endpoint concurrency limiting via [`tokio::sync::Semaphore`] (default max 4 in-flight)
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RETRY_AFTER};
+use reqwest::{Method, StatusCode, Url};
+use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
+use sumsync_model::RelPath;
+use sumsync_storage::StorageError;
+use tokio::sync::Semaphore;
+
+use crate::error::{
+    format_transport_error, map_graph_error, redact_secret_url_for_log, redact_url_for_log,
+};
+use crate::retry::{
+    Sleeper, TokioSleeper, compute_backoff_delay, compute_jitter, duration_to_retry_after_secs,
+    parse_retry_after,
+};
+
+/// Default Microsoft Graph v1.0 base URL.
+pub const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
+
+/// Default maximum number of simultaneous in-flight Graph requests per endpoint.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
+
+/// Default maximum retry attempts for `429`/`503`/transient errors.
+pub const DEFAULT_MAX_RETRIES: u32 = 5;
+
+/// Default base backoff when a retryable response omits `Retry-After`.
+pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Default maximum exponential backoff cap when `Retry-After` is absent.
+pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Default upper bound for positive retry jitter.
+pub const DEFAULT_MAX_JITTER: Duration = Duration::from_millis(500);
+
+/// Default HTTP connect timeout.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default per-request HTTP timeout.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Returns the Microsoft-compliant ISV `User-Agent` header value (`ISV|SUMsoft|SumSync/<version>`).
+pub fn default_user_agent() -> String {
+    format!("ISV|SUMsoft|SumSync/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Async bearer-token supplier for [`GraphClient`].
+///
+/// Tokens are always returned as [`SecretString`] and must never be logged or exposed in `Debug`.
+#[async_trait]
+pub trait AccessTokenProvider: Send + Sync {
+    /// Returns a current OAuth 2.0 bearer access token wrapped in [`SecretString`].
+    async fn access_token(&self) -> Result<SecretString, StorageError>;
+
+    /// Notifies the provider that Graph rejected the current token with `HTTP 401 Unauthorized`.
+    ///
+    /// Providers that support refresh tokens (e.g., OAuth PKCE / Device Code) may invalidate
+    /// their cached access token and return `Ok(true)` to trigger a single retry with a fresh token.
+    async fn on_unauthorized(&self) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+}
+
+/// Simple [`AccessTokenProvider`] holding a fixed bearer token wrapped in [`SecretString`].
+///
+/// Its [`fmt::Debug`] implementation always redacts the token value.
+#[derive(Clone)]
+pub struct StaticTokenProvider {
+    token: SecretString,
+}
+
+impl StaticTokenProvider {
+    /// Wraps a bearer token string as a [`SecretString`].
+    pub fn new(token: impl Into<SecretString>) -> Self {
+        Self {
+            token: token.into(),
+        }
+    }
+}
+
+impl fmt::Debug for StaticTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticTokenProvider")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[async_trait]
+impl AccessTokenProvider for StaticTokenProvider {
+    async fn access_token(&self) -> Result<SecretString, StorageError> {
+        Ok(self.token.clone())
+    }
+}
+
+/// Configuration for [`GraphClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphClientConfig {
+    /// Base URL for relative Graph API paths (default: `https://graph.microsoft.com/v1.0`).
+    pub base_url: String,
+    /// `User-Agent` header sent on all requests (default: `ISV|SUMsoft|SumSync/<version>`).
+    pub user_agent: String,
+    /// Maximum concurrent in-flight Graph HTTP requests per endpoint (default: `4`).
+    pub max_concurrent_requests: usize,
+    /// Maximum retry attempts after the initial request for `429`/`503`/transient failures (default: `5`).
+    pub max_retries: u32,
+    /// Base exponential backoff duration when `Retry-After` is absent.
+    pub base_backoff: Duration,
+    /// Upper bound for exponential backoff when `Retry-After` is absent.
+    pub max_backoff: Duration,
+    /// Maximum positive random jitter added to every retry wait.
+    pub max_jitter: Duration,
+    /// TCP/TLS connect timeout.
+    pub connect_timeout: Duration,
+    /// Total timeout per individual HTTP request attempt.
+    pub request_timeout: Duration,
+}
+
+impl Default for GraphClientConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_GRAPH_BASE_URL.to_owned(),
+            user_agent: default_user_agent(),
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_backoff: DEFAULT_BASE_BACKOFF,
+            max_backoff: DEFAULT_MAX_BACKOFF,
+            max_jitter: DEFAULT_MAX_JITTER,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+impl GraphClientConfig {
+    /// Creates a config targeting a custom base URL (useful for mocked Graph tests).
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RequestTarget {
+    /// Standard Graph API relative path or same-origin absolute URL (e.g., `@odata.nextLink`).
+    Standard(String),
+    /// Pre-authenticated capability URL (e.g., OneDrive upload session URL) wrapped in [`SecretString`].
+    SecretUrl(SecretString),
+}
+
+/// Retryable HTTP request descriptor sent through [`GraphClient`].
+#[derive(Clone)]
+pub struct GraphRequest {
+    pub method: Method,
+    target: RequestTarget,
+    include_auth: bool,
+    /// Optional `If-Match` precondition header value.
+    pub if_match: Option<String>,
+    /// Additional non-auth request headers.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Optional buffered request body.
+    pub body: Option<Bytes>,
+    /// Optional [`RelPath`] context used for structured [`StorageError`] mapping (`412`/`423`).
+    pub context_path: Option<RelPath>,
+}
+
+impl fmt::Debug for GraphRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_target = match &self.target {
+            RequestTarget::Standard(raw) if self.include_auth => redact_url_for_log(raw),
+            RequestTarget::Standard(raw) => redact_secret_url_for_log(raw),
+            RequestTarget::SecretUrl(secret) => redact_secret_url_for_log(secret.expose_secret()),
+        };
+        f.debug_struct("GraphRequest")
+            .field("method", &self.method)
+            .field("target", &redacted_target)
+            .field("include_auth", &self.include_auth)
+            .field("if_match", &self.if_match)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.as_ref().map(Bytes::len))
+            .field("context_path", &self.context_path)
+            .finish()
+    }
+}
+
+impl GraphRequest {
+    /// Creates a new authenticated request targeting a relative Graph path or same-origin URL.
+    pub fn new(method: Method, target: impl Into<String>) -> Self {
+        Self {
+            method,
+            target: RequestTarget::Standard(target.into()),
+            include_auth: true,
+            if_match: None,
+            headers: Vec::new(),
+            body: None,
+            context_path: None,
+        }
+    }
+
+    /// Creates a pre-authenticated request (no `Authorization: Bearer` header) using a
+    /// [`SecretString`] capability URL (e.g. OneDrive upload session URLs whose secret lives
+    /// in the URL path or query string).
+    ///
+    /// Both the path and query string are redacted in `Debug`, logs, and transport errors.
+    pub fn preauthenticated(method: Method, url: SecretString) -> Self {
+        Self {
+            method,
+            target: RequestTarget::SecretUrl(url),
+            include_auth: false,
+            if_match: None,
+            headers: Vec::new(),
+            body: None,
+            context_path: None,
+        }
+    }
+
+    /// Creates a pre-authenticated `PUT` request (e.g. chunk upload to an upload session URL).
+    pub fn put_preauthenticated(url: SecretString) -> Self {
+        Self::preauthenticated(Method::PUT, url)
+    }
+
+    /// Creates a pre-authenticated `DELETE` request (e.g. cancelling an upload session URL).
+    pub fn delete_preauthenticated(url: SecretString) -> Self {
+        Self::preauthenticated(Method::DELETE, url)
+    }
+
+    /// Creates a `GET` request targeting a relative path or same-origin absolute URL.
+    pub fn get(target: impl Into<String>) -> Self {
+        Self::new(Method::GET, target)
+    }
+
+    /// Creates a `POST` request targeting a relative path or same-origin absolute URL.
+    pub fn post(target: impl Into<String>) -> Self {
+        Self::new(Method::POST, target)
+    }
+
+    /// Creates a `PATCH` request targeting a relative path or same-origin absolute URL.
+    pub fn patch(target: impl Into<String>) -> Self {
+        Self::new(Method::PATCH, target)
+    }
+
+    /// Creates a `PUT` request targeting a relative path or same-origin absolute URL.
+    pub fn put(target: impl Into<String>) -> Self {
+        Self::new(Method::PUT, target)
+    }
+
+    /// Creates a `DELETE` request targeting a relative path or same-origin absolute URL.
+    pub fn delete(target: impl Into<String>) -> Self {
+        Self::new(Method::DELETE, target)
+    }
+
+    /// Returns whether this request will attach `Authorization: Bearer <token>`.
+    pub const fn includes_auth(&self) -> bool {
+        self.include_auth
+    }
+
+    /// Attaches an `If-Match` precondition header.
+    #[must_use]
+    pub fn with_if_match(mut self, etag: impl Into<String>) -> Self {
+        self.if_match = Some(etag.into());
+        self
+    }
+
+    /// Attaches a [`RelPath`] context for error mapping.
+    #[must_use]
+    pub fn with_context_path(mut self, path: RelPath) -> Self {
+        self.context_path = Some(path);
+        self
+    }
+
+    /// Disables automatic `Authorization: Bearer` injection and marks the target URL as a secret
+    /// capability URL whose path and query string are redacted in `Debug`, logs, and errors.
+    #[must_use]
+    pub fn without_auth(mut self) -> Self {
+        self.include_auth = false;
+        self.target = match self.target {
+            RequestTarget::Standard(raw) => RequestTarget::SecretUrl(SecretString::from(raw)),
+            secret @ RequestTarget::SecretUrl(_) => secret,
+        };
+        self
+    }
+
+    /// Attaches a raw byte body and `Content-Type` header.
+    #[must_use]
+    pub fn with_body(mut self, content_type: &'static str, body: impl Into<Bytes>) -> Self {
+        self.headers.push((
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        ));
+        self.body = Some(body.into());
+        self
+    }
+
+    /// Serializes `value` as JSON and sets `Content-Type: application/json`.
+    pub fn with_json<T: serde::Serialize>(mut self, value: &T) -> Result<Self, StorageError> {
+        let bytes = serde_json::to_vec(value).map_err(|err| {
+            StorageError::Permanent(format!("failed to serialize Graph JSON body: {err}"))
+        })?;
+        self.headers.push((
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        ));
+        self.body = Some(Bytes::from(bytes));
+        Ok(self)
+    }
+
+    /// Appends a custom header to the request.
+    #[must_use]
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+}
+
+/// Buffered HTTP response returned by [`GraphClient`].
+#[derive(Clone)]
+pub struct GraphResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl fmt::Debug for GraphResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphResponse")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl GraphResponse {
+    /// Returns the response body decoded as lossy UTF-8 text.
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// Deserializes the response body as JSON.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, StorageError> {
+        serde_json::from_slice(&self.body).map_err(|err| {
+            StorageError::Permanent(format!(
+                "failed to deserialize Graph JSON response (HTTP {}): {err}",
+                self.status.as_u16()
+            ))
+        })
+    }
+
+    /// Converts non-success responses into a mapped [`StorageError`].
+    pub fn into_result(self, context_path: Option<&RelPath>) -> Result<Self, StorageError> {
+        if self.status.is_success() {
+            Ok(self)
+        } else {
+            let retry_after = extract_retry_after(&self.headers, SystemTime::now())
+                .map(duration_to_retry_after_secs);
+            Err(map_graph_error(
+                self.status,
+                &self.body_text(),
+                retry_after,
+                context_path,
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UrlOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl UrlOrigin {
+    fn from_url(url: &Url) -> Result<Self, StorageError> {
+        let scheme = url.scheme();
+        if scheme != "https" && scheme != "http" {
+            return Err(StorageError::Permanent(format!(
+                "unsupported URL scheme '{scheme}' (expected http or https)"
+            )));
+        }
+        let Some(host) = url.host_str() else {
+            return Err(StorageError::Permanent(
+                "URL is missing a valid host".to_owned(),
+            ));
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(StorageError::Permanent(
+                "URL must not contain embedded userinfo credentials".to_owned(),
+            ));
+        }
+        Ok(Self {
+            scheme: scheme.to_ascii_lowercase(),
+            host: host.to_ascii_lowercase(),
+            port: url.port_or_known_default(),
+        })
+    }
+}
+
+/// Microsoft Graph HTTP client enforcing rustls TLS, ISV `User-Agent`, bearer token injection,
+/// same-origin auth protection, concurrency limits, strict `429`/`503` `Retry-After` + jitter
+/// retries, and Graph error mapping.
+#[derive(Clone)]
+pub struct GraphClient {
+    config: GraphClientConfig,
+    base_origin: UrlOrigin,
+    http: reqwest::Client,
+    token_provider: Arc<dyn AccessTokenProvider>,
+    concurrency: Arc<Semaphore>,
+    sleeper: Arc<dyn Sleeper>,
+}
+
+impl fmt::Debug for GraphClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphClient")
+            .field("base_url", &redact_url_for_log(&self.config.base_url))
+            .field("user_agent", &self.config.user_agent)
+            .field(
+                "max_concurrent_requests",
+                &self.config.max_concurrent_requests,
+            )
+            .field("max_retries", &self.config.max_retries)
+            .field("token_provider", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl GraphClient {
+    /// Builds a new [`GraphClient`] using the default production [`TokioSleeper`].
+    pub fn new(
+        config: GraphClientConfig,
+        token_provider: Arc<dyn AccessTokenProvider>,
+    ) -> Result<Self, StorageError> {
+        Self::with_sleeper(config, token_provider, Arc::new(TokioSleeper))
+    }
+
+    /// Builds a new [`GraphClient`] with a custom [`Sleeper`] (e.g. for deterministic tests).
+    pub fn with_sleeper(
+        mut config: GraphClientConfig,
+        token_provider: Arc<dyn AccessTokenProvider>,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Result<Self, StorageError> {
+        if config.max_concurrent_requests == 0 {
+            return Err(StorageError::Permanent(
+                "GraphClientConfig::max_concurrent_requests must be >= 1".to_owned(),
+            ));
+        }
+        if config.base_url.trim().is_empty() {
+            return Err(StorageError::Permanent(
+                "GraphClientConfig::base_url must not be empty".to_owned(),
+            ));
+        }
+        if config.user_agent.trim().is_empty() {
+            return Err(StorageError::Permanent(
+                "GraphClientConfig::user_agent must not be empty".to_owned(),
+            ));
+        }
+
+        // Normalize trailing slashes on base_url so joining relative paths is unambiguous.
+        while config.base_url.ends_with('/') {
+            config.base_url.pop();
+        }
+
+        let parsed_base = Url::parse(&config.base_url).map_err(|_| {
+            StorageError::Permanent(format!(
+                "GraphClientConfig::base_url is not a valid URL: {}",
+                redact_url_for_log(&config.base_url)
+            ))
+        })?;
+        let base_origin = UrlOrigin::from_url(&parsed_base)?;
+
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            match check_redirect_allowed(attempt.previous(), attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .user_agent(&config.user_agent)
+            .referer(false)
+            .redirect(redirect_policy)
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(|err| {
+                StorageError::Permanent(format!(
+                    "failed to build rustls Graph HTTP client: {}",
+                    format_transport_error(err, None, false, |_| true)
+                ))
+            })?;
+
+        let concurrency = Arc::new(Semaphore::new(config.max_concurrent_requests));
+
+        Ok(Self {
+            config,
+            base_origin,
+            http,
+            token_provider,
+            concurrency,
+            sleeper,
+        })
+    }
+
+    /// Returns the client's immutable configuration.
+    pub fn config(&self) -> &GraphClientConfig {
+        &self.config
+    }
+
+    /// Sends a [`GraphRequest`] and maps any non-`2xx` response into [`StorageError`].
+    pub async fn send(&self, req: GraphRequest) -> Result<GraphResponse, StorageError> {
+        let context_path = req.context_path.clone();
+        let resp = self.send_raw(req).await?;
+        resp.into_result(context_path.as_ref())
+    }
+
+    /// Sends a `GET` request to `target` and deserializes the JSON body into `T`.
+    pub async fn get_json<T: DeserializeOwned>(
+        &self,
+        target: impl Into<String>,
+        context_path: Option<RelPath>,
+    ) -> Result<T, StorageError> {
+        let mut req = GraphRequest::get(target);
+        if let Some(path) = context_path {
+            req = req.with_context_path(path);
+        }
+        self.send_json(req).await
+    }
+
+    /// Sends a [`GraphRequest`] and deserializes a `2xx` JSON response body into `T`.
+    pub async fn send_json<T: DeserializeOwned>(
+        &self,
+        req: GraphRequest,
+    ) -> Result<T, StorageError> {
+        let resp = self.send(req).await?;
+        resp.json()
+    }
+
+    /// Sends a [`GraphRequest`] with concurrency limiting, bearer auth injection, single `401`
+    /// refresh retry, and bounded `429`/`503`/transient retries, returning the raw [`GraphResponse`]
+    /// for non-retryable statuses so callers can inspect `404` or `304` directly.
+    #[allow(clippy::too_many_lines)]
+    pub async fn send_raw(&self, req: GraphRequest) -> Result<GraphResponse, StorageError> {
+        let redact_path = !req.include_auth || matches!(req.target, RequestTarget::SecretUrl(_));
+        let raw_target = match &req.target {
+            RequestTarget::Standard(s) => s.as_str(),
+            RequestTarget::SecretUrl(secret) => secret.expose_secret(),
+        };
+        let resolved = resolve_url(&self.config.base_url, raw_target);
+        let safe_url = if redact_path {
+            redact_secret_url_for_log(&resolved)
+        } else {
+            redact_url_for_log(&resolved)
+        };
+
+        let parsed_url = Url::parse(&resolved).map_err(|_| {
+            StorageError::Permanent(format!(
+                "invalid Graph request URL: {}",
+                redact_secret_url_for_log(&resolved)
+            ))
+        })?;
+        let target_origin = UrlOrigin::from_url(&parsed_url)?;
+
+        // Fail closed before fetching or attaching a bearer token if an authenticated request
+        // targets a different scheme, host, or port than `config.base_url`.
+        // Always redact the full path here in case a pre-authenticated capability URL was
+        // mistakenly passed without `.without_auth()`.
+        if req.include_auth && target_origin != self.base_origin {
+            return Err(StorageError::Permanent(format!(
+                "refusing to send bearer token to cross-origin or scheme-mismatched URL: {}",
+                redact_secret_url_for_log(&resolved)
+            )));
+        }
+
+        let mut attempt: u32 = 0;
+        let mut auth_retried = false;
+
+        loop {
+            let mut builder = self.http.request(req.method.clone(), parsed_url.clone());
+
+            if req.include_auth {
+                let token = self.token_provider.access_token().await?;
+                let mut auth_value =
+                    HeaderValue::from_str(&format!("Bearer {}", token.expose_secret())).map_err(
+                        |_| {
+                            StorageError::PermissionDenied(
+                                "access token contains invalid HTTP header bytes".to_owned(),
+                            )
+                        },
+                    )?;
+                auth_value.set_sensitive(true);
+                builder = builder.header(AUTHORIZATION, auth_value);
+            }
+
+            if let Some(etag) = &req.if_match {
+                let val = HeaderValue::from_str(etag).map_err(|_| {
+                    StorageError::Permanent(
+                        "If-Match eTag contains invalid header bytes".to_owned(),
+                    )
+                })?;
+                builder = builder.header(IF_MATCH, val);
+            }
+
+            for (name, value) in &req.headers {
+                builder = builder.header(name, value);
+            }
+
+            if let Some(body) = &req.body {
+                builder = builder.body(body.clone());
+            }
+
+            // Acquire concurrency slot strictly around the network round-trip; drop before any retry sleep.
+            let permit = self.concurrency.acquire().await.map_err(|_| {
+                StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
+            })?;
+
+            let send_outcome = match builder.send().await {
+                Ok(resp) => {
+                    let final_url = resp.url().clone();
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    match resp.bytes().await {
+                        Ok(body) => Ok(GraphResponse {
+                            status,
+                            headers,
+                            body,
+                        }),
+                        Err(err) => Err((err, Some(final_url))),
+                    }
+                }
+                Err(err) => Err((err, None)),
+            };
+            drop(permit);
+
+            let response = match send_outcome {
+                Ok(resp) => resp,
+                Err((err, fallback_url)) => {
+                    if attempt < self.config.max_retries && is_retryable_transport_error(&err) {
+                        let base = compute_backoff_delay(
+                            attempt,
+                            self.config.base_backoff,
+                            self.config.max_backoff,
+                        );
+                        let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
+                        tracing::debug!(
+                            method = %req.method,
+                            url = %safe_url,
+                            attempt,
+                            delay_ms = delay.as_millis(),
+                            "retrying transient Graph transport error"
+                        );
+                        self.sleeper.sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let is_off_origin = |url: &Url| {
+                        UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
+                    };
+                    if err.is_redirect() {
+                        return Err(StorageError::Permanent(format_transport_error(
+                            err,
+                            fallback_url.as_ref(),
+                            redact_path,
+                            is_off_origin,
+                        )));
+                    }
+                    return Err(StorageError::Transient(format_transport_error(
+                        err,
+                        fallback_url.as_ref(),
+                        redact_path,
+                        is_off_origin,
+                    )));
+                }
+            };
+
+            // Single 401 Unauthorized refresh retry when supported by the token provider.
+            if response.status == StatusCode::UNAUTHORIZED
+                && req.include_auth
+                && !auth_retried
+                && self.token_provider.on_unauthorized().await?
+            {
+                auth_retried = true;
+                continue;
+            }
+
+            // Strict 429 / 503 Retry-After honoring + positive jitter + bounded retries.
+            if response.status == StatusCode::TOO_MANY_REQUESTS
+                || response.status == StatusCode::SERVICE_UNAVAILABLE
+            {
+                let parsed_retry_after = extract_retry_after(&response.headers, SystemTime::now());
+                let base_wait = parsed_retry_after.unwrap_or_else(|| {
+                    compute_backoff_delay(
+                        attempt,
+                        self.config.base_backoff,
+                        self.config.max_backoff,
+                    )
+                });
+
+                if attempt < self.config.max_retries {
+                    let delay = base_wait.saturating_add(compute_jitter(self.config.max_jitter));
+                    tracing::debug!(
+                        method = %req.method,
+                        url = %safe_url,
+                        status = response.status.as_u16(),
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        "throttled by Microsoft Graph; honoring Retry-After + jitter"
+                    );
+                    self.sleeper.sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+
+                let retry_after_secs = duration_to_retry_after_secs(base_wait);
+                return Err(map_graph_error(
+                    response.status,
+                    &response.body_text(),
+                    Some(retry_after_secs),
+                    req.context_path.as_ref(),
+                ));
+            }
+
+            // Retryable transient 408 / 5xx gateway & server errors.
+            if is_retryable_status(response.status) {
+                if attempt < self.config.max_retries {
+                    let base = compute_backoff_delay(
+                        attempt,
+                        self.config.base_backoff,
+                        self.config.max_backoff,
+                    );
+                    let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
+                    tracing::debug!(
+                        method = %req.method,
+                        url = %safe_url,
+                        status = response.status.as_u16(),
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        "retrying transient Graph server error"
+                    );
+                    self.sleeper.sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+
+                return Err(map_graph_error(
+                    response.status,
+                    &response.body_text(),
+                    None,
+                    req.context_path.as_ref(),
+                ));
+            }
+
+            return Ok(response);
+        }
+    }
+}
+
+fn resolve_url(base_url: &str, target: &str) -> String {
+    let is_http = target
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let is_https = target
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_https || is_http {
+        target.to_owned()
+    } else if target.starts_with('/') {
+        format!("{base_url}{target}")
+    } else {
+        format!("{base_url}/{target}")
+    }
+}
+
+fn extract_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(raw, now)
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    !err.is_redirect()
+        && (err.is_timeout()
+            || err.is_connect()
+            || err.is_request()
+            || err.is_body()
+            || err.is_decode())
+}
+
+/// Validates whether a redirect from `previous` hops to `next` is safe to follow.
+///
+/// Enforces:
+/// - Maximum 10 redirect hops
+/// - No `https` -> non-`https` downgrade anywhere in the redirect chain
+/// - Only `http` or `https` target schemes
+fn check_redirect_allowed(previous: &[Url], next: &Url) -> Result<(), &'static str> {
+    if previous.len() >= 10 {
+        return Err("too many redirects");
+    }
+    let prev_was_https = previous
+        .iter()
+        .any(|u| u.scheme().eq_ignore_ascii_case("https"));
+    if prev_was_https && !next.scheme().eq_ignore_ascii_case("https") {
+        return Err("refusing insecure redirect downgrade from https");
+    }
+    if !next.scheme().eq_ignore_ascii_case("https") && !next.scheme().eq_ignore_ascii_case("http") {
+        return Err("unsupported redirect URL scheme");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_policy_blocks_https_downgrade_non_http_and_excess_hops() {
+        let https_graph = Url::parse("https://graph.microsoft.com/v1.0/me/drive/items/1/content")
+            .expect("valid url");
+        let https_cdn =
+            Url::parse("https://public.dm.files.1drv.com/y4mSecretDownloadToken").expect("url");
+        let http_downgrade =
+            Url::parse("http://public.dm.files.1drv.com/y4mSecretDownloadToken").expect("url");
+        let ftp_url = Url::parse("ftp://evil.example/file").expect("url");
+
+        // HTTPS -> HTTPS is allowed.
+        assert!(check_redirect_allowed(std::slice::from_ref(&https_graph), &https_cdn).is_ok());
+
+        // HTTPS -> HTTP direct downgrade is blocked.
+        assert!(
+            check_redirect_allowed(std::slice::from_ref(&https_graph), &http_downgrade).is_err()
+        );
+
+        // Multi-hop HTTPS -> HTTPS -> HTTP downgrade is blocked.
+        assert!(
+            check_redirect_allowed(&[https_graph.clone(), https_cdn.clone()], &http_downgrade)
+                .is_err()
+        );
+
+        // Non-HTTP(S) scheme is blocked.
+        assert!(check_redirect_allowed(std::slice::from_ref(&https_graph), &ftp_url).is_err());
+
+        // Exceeding 10 hops is blocked.
+        let ten_hops = vec![https_graph; 10];
+        assert!(check_redirect_allowed(&ten_hops, &https_cdn).is_err());
+    }
+}

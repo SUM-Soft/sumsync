@@ -6,6 +6,7 @@ members = [
     "crates/sumsync-storage",
     "crates/sumsync-state",
     "crates/sumsync-runner",
+    "crates/sumsync-onedrive",
     "apps/sumsync-cli",
 ]
 
@@ -30,6 +31,7 @@ globset = "0.4"
 icu_casemap = "2"
 libc = "0.2"
 proptest = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "json"] }
 rusqlite = { version = "0.40", features = ["bundled", "backup"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
