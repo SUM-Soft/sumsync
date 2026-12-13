@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -111,17 +111,34 @@ async fn send_raw_http_request(port: u16, method: &str, path_and_query: &str) ->
     String::from_utf8_lossy(&resp).into_owned()
 }
 
-/// Custom `tracing::Subscriber` that captures all formatted event messages and field values
-/// to verify zero secret leakage in logs.
+/// Process-global `tracing::Subscriber` for this integration test binary that captures all
+/// formatted event messages and field values without racing with `tracing`'s global callsite
+/// interest cache.
 #[derive(Clone, Default)]
 struct LogCaptureSubscriber {
     logs: Arc<Mutex<Vec<String>>>,
 }
 
 impl LogCaptureSubscriber {
-    fn snapshot(&self) -> String {
-        self.logs.lock().expect("log lock").join("\n")
+    fn len(&self) -> usize {
+        self.logs.lock().expect("log lock").len()
     }
+
+    fn snapshot_since(&self, start_idx: usize) -> String {
+        let guard = self.logs.lock().expect("log lock");
+        guard[start_idx.min(guard.len())..].join("\n")
+    }
+}
+
+fn global_log_capture() -> LogCaptureSubscriber {
+    static GLOBAL: OnceLock<LogCaptureSubscriber> = OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            let sub = LogCaptureSubscriber::default();
+            let _ = tracing::subscriber::set_global_default(sub.clone());
+            sub
+        })
+        .clone()
 }
 
 struct FieldCollector(String);
@@ -816,7 +833,7 @@ async fn graph_client_401_triggers_oauth_refresh_and_invalid_grant_gives_relogin
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[allow(clippy::too_many_lines)]
 async fn debug_and_captured_tracing_logs_never_leak_any_token_or_code_material() {
     let access_1 = "SECRET_ACCESS_TOKEN_ALPHA_998877";
@@ -826,9 +843,8 @@ async fn debug_and_captured_tracing_logs_never_leak_any_token_or_code_material()
     let auth_code = "SECRET_AUTH_CODE_EPSILON_445566";
     let device_code = "SECRET_DEVICE_CODE_ZETA_778899";
 
-    let subscriber = LogCaptureSubscriber::default();
-    let dispatch = tracing::Dispatch::new(subscriber.clone());
-    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let subscriber = global_log_capture();
+    let start_idx = subscriber.len();
 
     let identity = MockGraphServer::start().await;
     let store = Arc::new(MemorySecretStore::new());
@@ -915,7 +931,7 @@ async fn debug_and_captured_tracing_logs_never_leak_any_token_or_code_material()
         .expect("poll");
 
     // Verify captured tracing logs contain ZERO secret values.
-    let captured = subscriber.snapshot();
+    let captured = subscriber.snapshot_since(start_idx);
     assert!(
         !captured.is_empty(),
         "expected tracing events to be captured"
