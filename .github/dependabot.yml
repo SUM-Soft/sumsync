@@ -6,8 +6,7 @@ updates:
     schedule:
       interval: "weekly"
       day: "sunday"
-      time: "03:00"
-      timezone: "Europe/Berlin"
+      time: "02:00"
     open-pull-requests-limit: 5
     groups:
       rust-minor-and-patch:
@@ -26,8 +25,7 @@ updates:
     schedule:
       interval: "weekly"
       day: "sunday"
-      time: "03:00"
-      timezone: "Europe/Berlin"
+      time: "01:00"
     open-pull-requests-limit: 3
     ignore:
       # dtolnay/rust-toolchain uses refs to select Rust compiler versions rather
