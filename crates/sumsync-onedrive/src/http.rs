@@ -8,18 +8,22 @@
 //! - Per-endpoint concurrency limiting via [`tokio::sync::Semaphore`] (default max 4 in-flight)
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RETRY_AFTER};
 use reqwest::{Method, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use sumsync_model::RelPath;
-use sumsync_storage::StorageError;
-use tokio::sync::Semaphore;
+use sumsync_storage::{BoxAsyncRead, StorageError};
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
 use crate::error::{
     format_transport_error, map_graph_error, redact_secret_url_for_log, redact_url_for_log,
@@ -379,6 +383,73 @@ impl GraphResponse {
     }
 }
 
+/// Streaming HTTP response returned by [`GraphClient::send_stream`].
+///
+/// Streams response chunks through a bounded in-memory channel so large downloads never buffer
+/// whole files in RAM (`docs/SPEC.md` §13). Dropping `reader` aborts the download pump and
+/// immediately releases the concurrency semaphore permit.
+pub struct GraphStreamResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub reader: BoxAsyncRead,
+}
+
+impl fmt::Debug for GraphStreamResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphStreamResponse")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Bounded chunk buffer capacity for [`GraphBodyReader`] (at most 4 in-flight HTTP chunks).
+const STREAM_CHANNEL_CAPACITY: usize = 4;
+
+struct GraphBodyReader {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    current: Bytes,
+    pump_task: JoinHandle<()>,
+}
+
+impl Drop for GraphBodyReader {
+    fn drop(&mut self) {
+        self.pump_task.abort();
+    }
+}
+
+impl AsyncRead for GraphBodyReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            if !self.current.is_empty() {
+                let to_copy = self.current.len().min(buf.remaining());
+                buf.put_slice(&self.current[..to_copy]);
+                self.current.advance(to_copy);
+                return Poll::Ready(Ok(()));
+            }
+
+            match self.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err)),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if !chunk.is_empty() {
+                        self.current = chunk;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UrlOrigin {
     scheme: String,
@@ -420,6 +491,7 @@ pub struct GraphClient {
     config: GraphClientConfig,
     base_origin: UrlOrigin,
     http: reqwest::Client,
+    http_stream: reqwest::Client,
     token_provider: Arc<dyn AccessTokenProvider>,
     concurrency: Arc<Semaphore>,
     sleeper: Arc<dyn Sleeper>,
@@ -484,18 +556,11 @@ impl GraphClient {
         })?;
         let base_origin = UrlOrigin::from_url(&parsed_base)?;
 
-        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-            match check_redirect_allowed(attempt.previous(), attempt.url()) {
-                Ok(()) => attempt.follow(),
-                Err(reason) => attempt.error(reason),
-            }
-        });
-
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .user_agent(&config.user_agent)
             .referer(false)
-            .redirect(redirect_policy)
+            .redirect(build_redirect_policy())
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .build()
@@ -506,12 +571,28 @@ impl GraphClient {
                 ))
             })?;
 
+        let http_stream = reqwest::Client::builder()
+            .use_rustls_tls()
+            .user_agent(&config.user_agent)
+            .referer(false)
+            .redirect(build_redirect_policy())
+            .connect_timeout(config.connect_timeout)
+            .read_timeout(config.request_timeout)
+            .build()
+            .map_err(|err| {
+                StorageError::Permanent(format!(
+                    "failed to build rustls streaming Graph HTTP client: {}",
+                    format_transport_error(err, None, false, |_| true)
+                ))
+            })?;
+
         let concurrency = Arc::new(Semaphore::new(config.max_concurrent_requests));
 
         Ok(Self {
             config,
             base_origin,
             http,
+            http_stream,
             token_provider,
             concurrency,
             sleeper,
@@ -769,6 +850,305 @@ impl GraphClient {
             return Ok(response);
         }
     }
+
+    /// Sends a [`GraphRequest`] and returns a streaming [`GraphStreamResponse`] for `2xx`
+    /// responses without buffering the entire payload in RAM (`docs/SPEC.md` §13).
+    ///
+    /// Enforces the exact same origin, auth-refresh, `429`/`503` `Retry-After`, transient retry,
+    /// redirect-safety, and secret-URL redaction guarantees as [`Self::send`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn send_stream(
+        &self,
+        req: GraphRequest,
+    ) -> Result<GraphStreamResponse, StorageError> {
+        let redact_path = !req.include_auth || matches!(req.target, RequestTarget::SecretUrl(_));
+        let raw_target = match &req.target {
+            RequestTarget::Standard(s) => s.as_str(),
+            RequestTarget::SecretUrl(secret) => secret.expose_secret(),
+        };
+        let resolved = resolve_url(&self.config.base_url, raw_target);
+        let safe_url = if redact_path {
+            redact_secret_url_for_log(&resolved)
+        } else {
+            redact_url_for_log(&resolved)
+        };
+
+        let parsed_url = Url::parse(&resolved).map_err(|_| {
+            StorageError::Permanent(format!(
+                "invalid Graph request URL: {}",
+                redact_secret_url_for_log(&resolved)
+            ))
+        })?;
+        let target_origin = UrlOrigin::from_url(&parsed_url)?;
+
+        if req.include_auth && target_origin != self.base_origin {
+            return Err(StorageError::Permanent(format!(
+                "refusing to send bearer token to cross-origin or scheme-mismatched URL: {}",
+                redact_secret_url_for_log(&resolved)
+            )));
+        }
+
+        let mut attempt: u32 = 0;
+        let mut auth_retried = false;
+
+        loop {
+            let mut builder = self
+                .http_stream
+                .request(req.method.clone(), parsed_url.clone());
+
+            if req.include_auth {
+                let token = self.token_provider.access_token().await?;
+                let mut auth_value =
+                    HeaderValue::from_str(&format!("Bearer {}", token.expose_secret())).map_err(
+                        |_| {
+                            StorageError::PermissionDenied(
+                                "access token contains invalid HTTP header bytes".to_owned(),
+                            )
+                        },
+                    )?;
+                auth_value.set_sensitive(true);
+                builder = builder.header(AUTHORIZATION, auth_value);
+            }
+
+            if let Some(etag) = &req.if_match {
+                let val = HeaderValue::from_str(etag).map_err(|_| {
+                    StorageError::Permanent(
+                        "If-Match eTag contains invalid header bytes".to_owned(),
+                    )
+                })?;
+                builder = builder.header(IF_MATCH, val);
+            }
+
+            for (name, value) in &req.headers {
+                builder = builder.header(name, value);
+            }
+
+            if let Some(body) = &req.body {
+                builder = builder.body(body.clone());
+            }
+
+            let permit = Arc::clone(&self.concurrency)
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
+                })?;
+
+            let resp = match builder.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    drop(permit);
+                    if attempt < self.config.max_retries && is_retryable_transport_error(&err) {
+                        let base = compute_backoff_delay(
+                            attempt,
+                            self.config.base_backoff,
+                            self.config.max_backoff,
+                        );
+                        let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
+                        tracing::debug!(
+                            method = %req.method,
+                            url = %safe_url,
+                            attempt,
+                            delay_ms = delay.as_millis(),
+                            "retrying transient Graph streaming transport error"
+                        );
+                        self.sleeper.sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let is_off_origin = |url: &Url| {
+                        UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
+                    };
+                    if err.is_redirect() {
+                        return Err(StorageError::Permanent(format_transport_error(
+                            err,
+                            None,
+                            redact_path,
+                            is_off_origin,
+                        )));
+                    }
+                    return Err(StorageError::Transient(format_transport_error(
+                        err,
+                        None,
+                        redact_path,
+                        is_off_origin,
+                    )));
+                }
+            };
+
+            let status = resp.status();
+            let headers = resp.headers().clone();
+
+            if status.is_success() {
+                let final_url = resp.url().clone();
+                let reader = spawn_stream_reader(
+                    resp,
+                    permit,
+                    final_url,
+                    redact_path,
+                    self.base_origin.clone(),
+                );
+                return Ok(GraphStreamResponse {
+                    status,
+                    headers,
+                    reader,
+                });
+            }
+
+            // Non-success response: buffer error body and release concurrency slot immediately.
+            let final_url = resp.url().clone();
+            let err_body_res = resp.bytes().await;
+            drop(permit);
+
+            let body = match err_body_res {
+                Ok(b) => b,
+                Err(err) => {
+                    if attempt < self.config.max_retries && is_retryable_transport_error(&err) {
+                        let base = compute_backoff_delay(
+                            attempt,
+                            self.config.base_backoff,
+                            self.config.max_backoff,
+                        );
+                        let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
+                        self.sleeper.sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let is_off_origin = |url: &Url| {
+                        UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
+                    };
+                    return Err(StorageError::Transient(format_transport_error(
+                        err,
+                        Some(&final_url),
+                        redact_path,
+                        is_off_origin,
+                    )));
+                }
+            };
+            let body_text = String::from_utf8_lossy(&body).into_owned();
+
+            if status == StatusCode::UNAUTHORIZED
+                && req.include_auth
+                && !auth_retried
+                && self.token_provider.on_unauthorized().await?
+            {
+                auth_retried = true;
+                continue;
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
+            {
+                let parsed_retry_after = extract_retry_after(&headers, SystemTime::now());
+                let base_wait = parsed_retry_after.unwrap_or_else(|| {
+                    compute_backoff_delay(
+                        attempt,
+                        self.config.base_backoff,
+                        self.config.max_backoff,
+                    )
+                });
+
+                if attempt < self.config.max_retries {
+                    let delay = base_wait.saturating_add(compute_jitter(self.config.max_jitter));
+                    tracing::debug!(
+                        method = %req.method,
+                        url = %safe_url,
+                        status = status.as_u16(),
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        "throttled during Graph streaming request; honoring Retry-After + jitter"
+                    );
+                    self.sleeper.sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+
+                let retry_after_secs = duration_to_retry_after_secs(base_wait);
+                return Err(map_graph_error(
+                    status,
+                    &body_text,
+                    Some(retry_after_secs),
+                    req.context_path.as_ref(),
+                ));
+            }
+
+            if is_retryable_status(status) {
+                if attempt < self.config.max_retries {
+                    let base = compute_backoff_delay(
+                        attempt,
+                        self.config.base_backoff,
+                        self.config.max_backoff,
+                    );
+                    let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
+                    self.sleeper.sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+
+                return Err(map_graph_error(
+                    status,
+                    &body_text,
+                    None,
+                    req.context_path.as_ref(),
+                ));
+            }
+
+            let retry_after =
+                extract_retry_after(&headers, SystemTime::now()).map(duration_to_retry_after_secs);
+            return Err(map_graph_error(
+                status,
+                &body_text,
+                retry_after,
+                req.context_path.as_ref(),
+            ));
+        }
+    }
+}
+
+fn build_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match check_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn spawn_stream_reader(
+    mut resp: reqwest::Response,
+    permit: OwnedSemaphorePermit,
+    final_url: Url,
+    redact_path: bool,
+    base_origin: UrlOrigin,
+) -> BoxAsyncRead {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
+    let pump_task = tokio::spawn(async move {
+        let _permit = permit;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let is_off_origin = |url: &Url| {
+                        UrlOrigin::from_url(url).map_or(true, |origin| origin != base_origin)
+                    };
+                    let msg =
+                        format_transport_error(err, Some(&final_url), redact_path, is_off_origin);
+                    let _ = tx.send(Err(std::io::Error::other(msg))).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Box::pin(GraphBodyReader {
+        rx,
+        current: Bytes::new(),
+        pump_task,
+    })
 }
 
 fn resolve_url(base_url: &str, target: &str) -> String {

@@ -42,59 +42,91 @@ struct GraphChildrenPage {
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphDriveItem {
+pub(crate) struct GraphDriveItem {
     #[serde(default)]
-    id: String,
+    pub(crate) id: String,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(rename = "parentReference", default)]
-    parent_reference: Option<GraphParentReference>,
+    pub(crate) parent_reference: Option<GraphParentReference>,
     #[serde(default)]
-    file: Option<GraphFileFacet>,
+    pub(crate) file: Option<GraphFileFacet>,
     #[serde(default)]
-    folder: Option<serde_json::Value>,
+    pub(crate) folder: Option<GraphFolderFacet>,
     #[serde(default)]
-    package: Option<serde_json::Value>,
+    pub(crate) package: Option<serde_json::Value>,
     #[serde(default)]
-    root: Option<serde_json::Value>,
+    pub(crate) root: Option<serde_json::Value>,
     #[serde(default)]
-    deleted: Option<serde_json::Value>,
+    pub(crate) deleted: Option<serde_json::Value>,
     #[serde(rename = "eTag", default)]
-    etag: Option<String>,
+    pub(crate) etag: Option<String>,
     #[serde(rename = "cTag", default)]
-    ctag: Option<String>,
+    pub(crate) ctag: Option<String>,
     #[serde(default)]
-    size: Option<u64>,
+    pub(crate) size: Option<u64>,
     #[serde(rename = "fileSystemInfo", default)]
-    file_system_info: Option<GraphFileSystemInfo>,
+    pub(crate) file_system_info: Option<GraphFileSystemInfo>,
     #[serde(rename = "lastModifiedDateTime", default)]
-    last_modified_date_time: Option<String>,
+    pub(crate) last_modified_date_time: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphParentReference {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
+pub(crate) struct GraphFolderFacet {
+    #[serde(rename = "childCount", default)]
+    pub(crate) child_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphFileFacet {
+pub(crate) struct GraphParentReference {
     #[serde(default)]
-    hashes: Option<GraphHashesFacet>,
+    pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphHashesFacet {
+pub(crate) struct GraphFileFacet {
+    #[serde(default)]
+    pub(crate) hashes: Option<GraphHashesFacet>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GraphHashesFacet {
     #[serde(rename = "quickXorHash", default)]
-    quick_xor_hash: Option<String>,
+    pub(crate) quick_xor_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphFileSystemInfo {
+pub(crate) struct GraphFileSystemInfo {
     #[serde(rename = "lastModifiedDateTime", default)]
-    last_modified_date_time: Option<String>,
+    pub(crate) last_modified_date_time: Option<String>,
+}
+
+/// Exact resolved OneDrive item metadata returned by [`lookup_path`].
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedDriveItem {
+    pub(crate) item_id: String,
+    pub(crate) entry: FileEntry,
+    pub(crate) folder_child_count: Option<u64>,
+}
+
+/// Case-aware path lookup outcome on case-insensitive OneDrive (`UnicodeSimple`).
+///
+/// Distinguishes a genuinely vacant slot ([`Self::Absent`]) from a case-colliding sibling
+/// ([`Self::CaseCollision`]) or unsupported remote object ([`Self::UnsupportedItem`]) so
+/// `stat()` can return `Ok(None)` for case-aliases while `expected.exists == false`
+/// preconditions fail closed with `StorageError::PreconditionFailed`.
+#[derive(Debug, Clone)]
+pub(crate) enum PathLookup {
+    /// HTTP 404 Not Found or soft-deleted item — slot is genuinely vacant.
+    Absent,
+    /// Exact case-sensitive match (basename and all parent segments match NFC-identically).
+    Exact(ResolvedDriveItem),
+    /// A live syncable item occupies the case-folded slot under different casing.
+    CaseCollision { actual_name: String },
+    /// A live non-syncable or unnamed Graph item (e.g., `OneNote` package) occupies the slot.
+    UnsupportedItem { actual_name: String },
 }
 
 /// Deduplicates [`DeltaItem`] entries per `item_id`, keeping the **last** occurrence in feed order.
@@ -245,13 +277,29 @@ pub(crate) async fn enumerate_subtree(
 /// via `GET {drive_prefix}/root:/{encoded_path}:`.
 ///
 /// Returns `Ok(None)` on `HTTP 404 Not Found`, soft-deleted items, non-file/non-folder packages,
-/// or case-only basename aliases (preventing case-insensitive aliasing on OneDrive).
+/// or case-only basename/ancestor aliases (preventing case-insensitive aliasing on OneDrive).
 pub(crate) async fn stat_path(
     client: &GraphClient,
     drive_prefix: &str,
     root_path: Option<&RelPath>,
     path: &RelPath,
 ) -> Result<Option<FileEntry>, StorageError> {
+    match lookup_path(client, drive_prefix, root_path, path).await? {
+        PathLookup::Exact(resolved) => Ok(Some(resolved.entry)),
+        PathLookup::Absent
+        | PathLookup::CaseCollision { .. }
+        | PathLookup::UnsupportedItem { .. } => Ok(None),
+    }
+}
+
+/// Performs a case-aware metadata lookup for `path` (relative to `root_path` if configured),
+/// distinguishing vacant slots from exact matches, case-colliding siblings, and unsupported items.
+pub(crate) async fn lookup_path(
+    client: &GraphClient,
+    drive_prefix: &str,
+    root_path: Option<&RelPath>,
+    path: &RelPath,
+) -> Result<PathLookup, StorageError> {
     let full_path = match root_path {
         Some(root) => root.join_path(path),
         None => path.clone(),
@@ -264,47 +312,116 @@ pub(crate) async fn stat_path(
     let req = GraphRequest::get(target).with_context_path(path.clone());
     let resp = client.send_raw(req).await?;
     if resp.status == StatusCode::NOT_FOUND {
-        return Ok(None);
+        return Ok(PathLookup::Absent);
     }
 
     let resp = resp.into_result(Some(path))?;
     let item: GraphDriveItem = resp.json()?;
+    classify_path_item(item, &full_path, path)
+}
 
+pub(crate) fn classify_path_item(
+    item: GraphDriveItem,
+    full_path: &RelPath,
+    rel_path: &RelPath,
+) -> Result<PathLookup, StorageError> {
     if item.deleted.is_some() {
-        return Ok(None);
+        return Ok(PathLookup::Absent);
     }
+
+    if item.id.trim().is_empty() {
+        return Err(StorageError::Permanent(
+            "Graph DriveItem response is missing a non-empty `id`".to_owned(),
+        ));
+    }
+
+    let folder_child_count = item.folder.as_ref().and_then(|f| f.child_count);
+    let item_id = item.id.clone();
+
+    let Some(raw_name) = item
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(PathLookup::UnsupportedItem {
+            actual_name: "<unnamed>".to_owned(),
+        });
+    };
+
+    let parent_matches = item
+        .parent_reference
+        .as_ref()
+        .and_then(|p| p.path.as_deref())
+        .filter(|s| !s.is_empty())
+        .is_none_or(|parent_ref_path| parent_reference_path_matches(parent_ref_path, full_path));
+
+    let basename_matches = RelPath::from_segments([raw_name.as_str()])
+        .is_ok_and(|norm_name| norm_name.as_str() == rel_path.file_name());
+
+    let Some(delta_item) = map_drive_item_to_delta(item, None)? else {
+        return Ok(PathLookup::UnsupportedItem {
+            actual_name: raw_name,
+        });
+    };
+    let Some(meta) = delta_item.metadata else {
+        return Ok(PathLookup::Absent);
+    };
 
     // OneDrive is case-insensitive (`UnicodeSimple`): verify both the basename AND any returned
     // `parentReference.path` ancestor segments case-sensitively (after percent-decoding and NFC
     // normalization) so a case-only alias like `DOCS/report.txt` or `FILE.TXT` is never returned
     // as an exact match for `docs/report.txt` or `file.txt` (Invariants I6 & I11).
-    let Some(raw_name) = item.name.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(None);
+    if !basename_matches || !parent_matches {
+        return Ok(PathLookup::CaseCollision {
+            actual_name: raw_name,
+        });
+    }
+
+    let entry = FileEntry {
+        path: rel_path.clone(),
+        kind: meta.kind,
+        size: meta.size,
+        mtime_ms: meta.mtime_ms,
+        file_id: meta.file_id,
+        etag: meta.etag,
+        ctag: meta.ctag,
+        hash: meta.hash,
+        symlink_target: meta.symlink_target,
+        unix_mode: meta.unix_mode,
     };
-    match RelPath::from_segments([raw_name]) {
-        Ok(norm_name) if norm_name.as_str() == path.file_name() => {}
-        _ => return Ok(None),
-    }
 
-    if let Some(parent_ref_path) = item
-        .parent_reference
-        .as_ref()
-        .and_then(|p| p.path.as_deref())
-        .filter(|s| !s.is_empty())
-    {
-        if !parent_reference_path_matches(parent_ref_path, &full_path) {
-            return Ok(None);
-        }
-    }
+    Ok(PathLookup::Exact(ResolvedDriveItem {
+        item_id,
+        entry,
+        folder_child_count,
+    }))
+}
 
+/// Converts a live [`GraphDriveItem`] returned by a mutation response (`PUT`, `PATCH`, `POST`)
+/// into a [`ResolvedDriveItem`] bound to `path`.
+pub(crate) fn map_drive_item_to_resolved(
+    item: GraphDriveItem,
+    path: &RelPath,
+) -> Result<ResolvedDriveItem, StorageError> {
+    if item.deleted.is_some() {
+        return Err(StorageError::Permanent(format!(
+            "Graph mutation for '{path}' unexpectedly returned a deleted DriveItem"
+        )));
+    }
+    let folder_child_count = item.folder.as_ref().and_then(|f| f.child_count);
+    let item_id = item.id.clone();
     let Some(delta_item) = map_drive_item_to_delta(item, None)? else {
-        return Ok(None);
+        return Err(StorageError::Permanent(format!(
+            "Graph mutation for '{path}' returned an unsupported non-file/non-folder item"
+        )));
     };
     let Some(meta) = delta_item.metadata else {
-        return Ok(None);
+        return Err(StorageError::Permanent(format!(
+            "Graph mutation for '{path}' returned missing metadata"
+        )));
     };
-
-    Ok(Some(FileEntry {
+    let entry = FileEntry {
         path: path.clone(),
         kind: meta.kind,
         size: meta.size,
@@ -315,7 +432,12 @@ pub(crate) async fn stat_path(
         hash: meta.hash,
         symlink_target: meta.symlink_target,
         unix_mode: meta.unix_mode,
-    }))
+    };
+    Ok(ResolvedDriveItem {
+        item_id,
+        entry,
+        folder_child_count,
+    })
 }
 
 fn resolve_cursor_target(drive_prefix: &str, raw_cursor: &str) -> Result<String, StorageError> {
@@ -608,6 +730,51 @@ const fn days_in_month(year: i32, month: u32) -> Option<u32> {
         2 => Some(if is_leap_year(year) { 29 } else { 28 }),
         _ => None,
     }
+}
+
+/// Formats UTC Unix epoch milliseconds into canonical RFC 3339 UTC timestamp format
+/// (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.fffZ`) suitable for Microsoft Graph
+/// `fileSystemInfo.lastModifiedDateTime` payloads.
+pub fn format_unix_ms_to_rfc3339(mtime_ms: i64) -> Result<String, StorageError> {
+    let total_secs = mtime_ms.div_euclid(1_000);
+    let rem_ms = mtime_ms.rem_euclid(1_000);
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+
+    let (year, month, day) = civil_from_days(days);
+    if !(1..=9999).contains(&year) {
+        return Err(StorageError::Permanent(format!(
+            "mtime_ms {mtime_ms} produces year {year} outside valid RFC 3339 range 0001..=9999"
+        )));
+    }
+
+    if rem_ms == 0 {
+        Ok(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"
+        ))
+    } else {
+        Ok(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z"
+        ))
+    }
+}
+
+/// Howard Hinnant's days-to-civil conversion (signed days relative to 1970-01-01).
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d)
 }
 
 /// Howard Hinnant's civil-to-days conversion (returns signed days relative to 1970-01-01).

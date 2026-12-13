@@ -16,6 +16,7 @@ pub mod endpoint;
 pub mod error;
 pub mod http;
 pub mod mock;
+pub mod mutations;
 pub mod quickxor;
 pub mod retry;
 pub mod validate;
@@ -31,7 +32,7 @@ pub use auth::{
     compute_s256_challenge, is_headless_environment, is_headless_environment_with_env,
     refresh_token_secret_key, validate_account_name,
 };
-pub use delta::parse_rfc3339_to_unix_ms;
+pub use delta::{format_unix_ms_to_rfc3339, parse_rfc3339_to_unix_ms};
 pub use endpoint::{OneDriveEndpoint, OneDriveEndpointConfig, onedrive_personal_capabilities};
 pub use error::{
     GraphErrorBody, GraphErrorEnvelope, GraphInnerError, map_graph_error, parse_graph_error_body,
@@ -41,8 +42,9 @@ pub use http::{
     AccessTokenProvider, DEFAULT_BASE_BACKOFF, DEFAULT_CONNECT_TIMEOUT, DEFAULT_GRAPH_BASE_URL,
     DEFAULT_MAX_BACKOFF, DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_JITTER, DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT, GraphClient, GraphClientConfig, GraphRequest, GraphResponse,
-    StaticTokenProvider, default_user_agent,
+    GraphStreamResponse, StaticTokenProvider, default_user_agent,
 };
+pub use mutations::{UploadSession, ctags_confirm_unchanged};
 pub use quickxor::{EMPTY_QUICK_XOR_HASH, QuickXorHash};
 pub use retry::{
     Sleeper, TokioSleeper, compute_backoff_delay, compute_jitter, duration_to_retry_after_secs,
