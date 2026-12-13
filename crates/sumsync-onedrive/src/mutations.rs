@@ -34,9 +34,10 @@ use crate::delta::{
     format_unix_ms_to_rfc3339, lookup_path, map_drive_item_to_resolved, parse_rfc3339_to_unix_ms,
 };
 use crate::endpoint::{encode_rel_path, percent_encode_segment};
-use crate::error::{map_graph_error, parse_graph_error_body, redact_secret_url_for_log};
+use crate::error::{map_graph_error, parse_graph_error_body};
 use crate::http::{GraphClient, GraphRequest};
 use crate::quickxor::EMPTY_QUICK_XOR_HASH;
+use crate::upload::validate_upload_session_url;
 use crate::validate::validate_onedrive_path;
 
 /// Active Microsoft Graph resumable upload session returned by `POST .../createUploadSession`.
@@ -432,23 +433,7 @@ pub(crate) async fn create_upload_session(
 
     let session_resp: GraphUploadSessionResponse = resp.into_result(Some(path))?.json()?;
     let raw_url = session_resp.upload_url.trim();
-    let parsed_url = reqwest::Url::parse(raw_url).map_err(|_| {
-        StorageError::Permanent(format!(
-            "Graph createUploadSession returned invalid uploadUrl: {}",
-            redact_secret_url_for_log(raw_url)
-        ))
-    })?;
-    if !matches!(parsed_url.scheme(), "https" | "http") {
-        return Err(StorageError::Permanent(format!(
-            "Graph createUploadSession returned unsupported uploadUrl scheme: {}",
-            redact_secret_url_for_log(raw_url)
-        )));
-    }
-    if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
-        return Err(StorageError::Permanent(
-            "Graph createUploadSession uploadUrl must not contain embedded userinfo".to_owned(),
-        ));
-    }
+    validate_upload_session_url(raw_url)?;
 
     let session_expires_ms = parse_rfc3339_to_unix_ms(&session_resp.expiration_date_time)?;
 
