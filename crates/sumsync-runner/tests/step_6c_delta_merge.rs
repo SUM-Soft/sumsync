@@ -956,6 +956,63 @@ async fn sync_endpoints_handles_410_cursor_expired_and_holds_no_sqlite_lock_duri
 }
 
 #[test]
+fn cyclic_root_echo_in_enumerated_subtree_does_not_reparent_or_drop_subtree() {
+    let batch = DeltaBatch {
+        items: vec![DeltaItem {
+            item_id: "folder-1".to_owned(),
+            parent_id: Some("sync-root".to_owned()),
+            name: "Imported".to_owned(),
+            deleted: false,
+            metadata: Some(dir_meta("folder-1", 1000)),
+        }],
+        issues: Vec::new(),
+        new_cursor: "cur-cycle".to_owned(),
+        is_full_reset: false,
+    };
+
+    let prep = prepare_delta_merge(&[], "sync-root", batch);
+    assert_eq!(prep.folders_to_enumerate(), &["folder-1".to_owned()]);
+
+    // Simulate a malformed backend returning a cyclic self-reference to `folder-1` alongside
+    // valid children: `finalize` MUST ignore the self-echo and keep the whole subtree in scope.
+    let res = prep.finalize(vec![(
+        "folder-1".to_owned(),
+        vec![
+            DeltaItem {
+                item_id: "sub-2".to_owned(),
+                parent_id: Some("folder-1".to_owned()),
+                name: "sub".to_owned(),
+                deleted: false,
+                metadata: Some(dir_meta("sub-2", 1000)),
+            },
+            DeltaItem {
+                item_id: "folder-1".to_owned(),
+                parent_id: Some("sub-2".to_owned()),
+                name: "cycle-ref".to_owned(),
+                deleted: false,
+                metadata: Some(dir_meta("folder-1", 1000)),
+            },
+            DeltaItem {
+                item_id: "leaf-1".to_owned(),
+                parent_id: Some("sub-2".to_owned()),
+                name: "ok.txt".to_owned(),
+                deleted: false,
+                metadata: Some(file_meta("leaf-1", 3, 1000, "e-leaf", None, None)),
+            },
+        ],
+    )]);
+
+    assert_eq!(
+        res.snapshot.entries.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            rel("Imported"),
+            rel("Imported/sub"),
+            rel("Imported/sub/ok.txt"),
+        ]
+    );
+}
+
+#[test]
 fn nested_newly_moved_in_folders_only_enumerate_top_most_ancestor() {
     let batch = DeltaBatch {
         items: vec![

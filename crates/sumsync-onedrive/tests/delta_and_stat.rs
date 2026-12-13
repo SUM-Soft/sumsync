@@ -274,7 +274,8 @@ async fn scan_incremental_cursor_sets_is_full_reset_false_and_supports_explicit_
     assert_eq!(batch.items.len(), 0);
     assert_eq!(batch.new_cursor, next_cursor);
 
-    // Bare opaque token cursor routes to /drives/{id}/root/delta?token=...
+    // Bare opaque Base64 token cursor containing `/` and `+` and `=` routes to
+    // `/drives/{id}/root/delta?token=...` (MUST NOT be misrouted as a raw URL path).
     let next_cursor_3 = format!(
         "{}/drives/b%21drive-xyz/root/delta?token=tok3",
         server.base_url()
@@ -284,7 +285,7 @@ async fn scan_incremental_cursor_sets_is_full_reset_false_and_supports_explicit_
         "@odata.deltaLink": next_cursor_3
     })));
     let ScanResult::Delta(batch2) = endpoint
-        .scan(Some("opaque_tok_2"))
+        .scan(Some("opaque+tok/with/slash=="))
         .await
         .expect("opaque token scan ok")
     else {
@@ -301,7 +302,9 @@ async fn scan_incremental_cursor_sets_is_full_reset_false_and_supports_explicit_
         reqs[1]
             .query
             .as_deref()
-            .is_some_and(|q| q.starts_with("token=opaque_tok_2&"))
+            .is_some_and(|q| q.starts_with("token=opaque%2Btok%2Fwith%2Fslash%3D%3D&")),
+        "expected percent-encoded token query, got {:?}",
+        reqs[1].query
     );
 
     // Empty cursor fails closed.
@@ -479,6 +482,10 @@ async fn enumerate_subtree_by_id_recurses_paginated_children_with_cycle_guard() 
 
     let by_id: std::collections::HashMap<&str, _> =
         items.iter().map(|it| (it.item_id.as_str(), it)).collect();
+    assert!(
+        !by_id.contains_key("folder-1"),
+        "cyclic echo of enumerated root folder-1 must be filtered out"
+    );
     assert_eq!(
         by_id["file-1"].metadata.as_ref().unwrap().etag.as_deref(),
         Some("\"f1-etag-v2\"")
@@ -512,10 +519,15 @@ async fn stat_returns_fresh_metadata_with_ctag_and_handles_404_deleted_subfolder
 
     let qx = QuickXorHash::digest(b"hello stat");
 
-    // 1. Fresh file metadata with cTag (e.g., fetched when /delta omitted cTag).
+    // 1. Fresh file metadata with cTag (e.g., fetched when /delta omitted cTag) and matching
+    //    percent-encoded `parentReference.path`.
     server.enqueue(MockResponse::ok_json(&json!({
         "id": "item-42",
         "name": "report #1.docx",
+        "parentReference": {
+            "id": "dir-7",
+            "path": "/drive/root:/Documents/Caf%C3%A9%20Sync/sub"
+        },
         "file": { "hashes": { "quickXorHash": qx.value } },
         "size": 10,
         "eTag": "\"etag-42\"",
@@ -578,13 +590,34 @@ async fn stat_returns_fresh_metadata_with_ctag_and_handles_404_deleted_subfolder
     })));
     assert_eq!(endpoint.stat(&rel("gone.txt")).await.unwrap(), None);
 
-    // 5. Case-only alias on OneDrive (`REPORT.TXT` queried when `report.txt` exists) -> Ok(None).
+    // 5. Case-only alias on basename (`REPORT.TXT` queried when `report.txt` exists) -> Ok(None).
     server.enqueue(MockResponse::ok_json(&json!({
         "id": "case-1",
         "name": "report.txt",
+        "parentReference": { "path": "/drive/root:/Documents/Caf%C3%A9%20Sync" },
         "file": {},
         "size": 5,
         "eTag": "\"case-etag\""
     })));
     assert_eq!(endpoint.stat(&rel("REPORT.TXT")).await.unwrap(), None);
+
+    // 6. Case-only alias on parent ancestor segment (`SUB/report.txt` for `sub/report.txt`) -> Ok(None).
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "case-parent-1",
+        "name": "report.txt",
+        "parentReference": { "path": "/drive/root:/Documents/Caf%C3%A9%20Sync/SUB" },
+        "file": {},
+        "size": 5,
+        "eTag": "\"case-parent-etag\""
+    })));
+    assert_eq!(endpoint.stat(&rel("sub/report.txt")).await.unwrap(), None);
+
+    // 7. Missing/empty `name` fails closed -> Ok(None).
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "nameless-1",
+        "file": {},
+        "size": 5,
+        "eTag": "\"nameless-etag\""
+    })));
+    assert_eq!(endpoint.stat(&rel("report.txt")).await.unwrap(), None);
 }

@@ -75,6 +75,8 @@ struct GraphDriveItem {
 struct GraphParentReference {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +207,11 @@ pub(crate) async fn enumerate_subtree(
 
             for raw_item in page.value {
                 if let Some(delta_item) = map_drive_item_to_delta(raw_item, Some(&dir_id))? {
+                    // Never emit a cyclic reference back to the enumerated root `item_id` itself,
+                    // which could otherwise re-parent and orphan the entire subtree during merge.
+                    if delta_item.item_id == item_id {
+                        continue;
+                    }
                     let is_active_dir = !delta_item.deleted
                         && delta_item
                             .metadata
@@ -267,13 +274,26 @@ pub(crate) async fn stat_path(
         return Ok(None);
     }
 
-    // OneDrive is case-insensitive (`UnicodeSimple`): verify that the returned basename matches
-    // the requested `RelPath` basename case-sensitively (after NFC normalization) so a case-only
-    // alias like `FILE.TXT` is never returned as an exact match for `file.txt`.
-    if let Some(raw_name) = item.name.as_deref().filter(|s| !s.is_empty()) {
-        match RelPath::from_segments([raw_name]) {
-            Ok(norm_name) if norm_name.as_str() == path.file_name() => {}
-            _ => return Ok(None),
+    // OneDrive is case-insensitive (`UnicodeSimple`): verify both the basename AND any returned
+    // `parentReference.path` ancestor segments case-sensitively (after percent-decoding and NFC
+    // normalization) so a case-only alias like `DOCS/report.txt` or `FILE.TXT` is never returned
+    // as an exact match for `docs/report.txt` or `file.txt` (Invariants I6 & I11).
+    let Some(raw_name) = item.name.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match RelPath::from_segments([raw_name]) {
+        Ok(norm_name) if norm_name.as_str() == path.file_name() => {}
+        _ => return Ok(None),
+    }
+
+    if let Some(parent_ref_path) = item
+        .parent_reference
+        .as_ref()
+        .and_then(|p| p.path.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        if !parent_reference_path_matches(parent_ref_path, &full_path) {
+            return Ok(None);
         }
     }
 
@@ -313,13 +333,67 @@ fn resolve_cursor_target(drive_prefix: &str, raw_cursor: &str) -> Result<String,
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
 
-    if is_https || is_http || trimmed.starts_with('/') || trimmed.contains('/') {
+    if is_https || is_http || trimmed.starts_with('/') {
         Ok(trimmed.to_owned())
     } else {
         Ok(format!(
             "{drive_prefix}/root/delta?token={}&{DRIVE_ITEM_SELECT_QUERY}",
             percent_encode_segment(trimmed)
         ))
+    }
+}
+
+/// Verifies that a Graph `parentReference.path` (e.g. `"/drive/root:/Docs/Sub"` or
+/// `"/drives/{id}/root:"`) matches `full_path.parent()` case-sensitively after percent-decoding
+/// and Unicode NFC normalization.
+fn parent_reference_path_matches(parent_ref_path: &str, full_path: &RelPath) -> bool {
+    let Some((_, after_root)) = parent_ref_path.split_once("root:") else {
+        return false;
+    };
+    let trimmed = after_root.trim_matches('/');
+    match full_path.parent() {
+        None => trimmed.is_empty(),
+        Some(expected_parent) => {
+            if trimmed.is_empty() {
+                return false;
+            }
+            let mut decoded_segments = Vec::new();
+            for raw_seg in trimmed.split('/') {
+                let Some(decoded) = percent_decode_str(raw_seg) else {
+                    return false;
+                };
+                decoded_segments.push(decoded);
+            }
+            RelPath::from_segments(decoded_segments.iter().map(String::as_str))
+                .is_ok_and(|actual_parent| actual_parent == expected_parent)
+        }
+    }
+}
+
+fn percent_decode_str(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

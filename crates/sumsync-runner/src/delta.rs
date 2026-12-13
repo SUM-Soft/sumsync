@@ -161,6 +161,12 @@ impl PreparedDeltaMerge {
             }
 
             for child in dedup_children {
+                // Ignore any cyclic self-echo of `folder_id` inside its own subtree enumeration so
+                // a malformed backend response can never delete or re-parent `folder_id` and drop
+                // the enumerated subtree from scope.
+                if child.item_id == folder_id {
+                    continue;
+                }
                 if child.deleted || child.metadata.is_none() {
                     self.working.remove(&child.item_id);
                     continue;
@@ -168,20 +174,11 @@ impl PreparedDeltaMerge {
                 let Some(meta) = child.metadata else {
                     continue;
                 };
-                // Defensively preserve `folder_id`'s own `parent_id` if a backend echoed
-                // `folder_id` itself with `parent_id: None`.
-                let parent_id = if child.item_id == folder_id && child.parent_id.is_none() {
-                    self.working
-                        .get(&folder_id)
-                        .and_then(|existing| existing.parent_id.clone())
-                } else {
-                    child.parent_id
-                };
                 self.working.insert(
                     child.item_id.clone(),
                     IndexedRemoteItem {
                         item_id: child.item_id,
-                        parent_id,
+                        parent_id: child.parent_id,
                         name: child.name,
                         rel_path: None,
                         metadata: meta,
