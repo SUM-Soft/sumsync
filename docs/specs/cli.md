@@ -285,7 +285,7 @@ sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--vault <path>]
   - Pure Local <-> Local jobs never open the OS keyring or encrypted vault.
   - Jobs with any `onedrive://` endpoint resolve `<account>` from `<state_dir>/accounts.json` and open the active `SecretStore` (`--keyfile` / `$SUMSYNC_KEYFILE` / systemd `$CREDENTIALS_DIRECTORY/sumsync-vault-key` -> `EncryptedFileSecretStore`, otherwise `OsKeyringSecretStore`), failing closed with an actionable `sumsync auth login onedrive --name <account>` hint if the account is not configured.
   - `sumsync sync` and `sumsync conflicts resolve` automatically load (or initialize and persist) the §9.3 `UploadSessionCipher` keyring in the active `SecretStore` so `transfer_journal.upload_session_url_enc` is always AEAD-encrypted at chunk checkpoints and seamlessly adopted across crashes/restarts.
-  - Optional `SUMSYNC_ONEDRIVE_GRAPH_URL` overrides the Microsoft Graph base URL (defaults to `https://graph.microsoft.com/v1.0`) for hermetic local/CI testing against a mocked Graph server.
+  - Optional `SUMSYNC_ONEDRIVE_GRAPH_URL` overrides the Microsoft Graph base URL (defaults to `https://graph.microsoft.com/v1.0`) for hermetic local/CI testing against a mocked Graph server; validated to require `https://` or loopback-only `http://` (`127.0.0.1` / `localhost` / `::1`) with no query parameters, fragments, or embedded credentials.
 
 
 

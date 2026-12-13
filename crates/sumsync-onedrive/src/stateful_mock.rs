@@ -148,6 +148,7 @@ struct DriveState {
     upload_sessions_created_total: usize,
     upload_sessions_cancelled_total: usize,
     upload_event_hook: Option<UploadEventHook>,
+    post_commit_delay: Duration,
     caps: EndpointCapabilities,
 }
 
@@ -190,6 +191,7 @@ impl DriveState {
             upload_sessions_created_total: 0,
             upload_sessions_cancelled_total: 0,
             upload_event_hook: None,
+            post_commit_delay: Duration::ZERO,
             caps: EndpointCapabilities::onedrive_business(),
         }
     }
@@ -1562,7 +1564,11 @@ impl DriveState {
         } else {
             StatusCode::CREATED
         };
-        MockResponse::json(status, &self.item_to_json(item, false, corrupt))
+        let mut resp = MockResponse::json(status, &self.item_to_json(item, false, corrupt));
+        if !self.post_commit_delay.is_zero() {
+            resp = resp.with_delay(self.post_commit_delay);
+        }
+        resp
     }
 
     fn handle_patch_item(&mut self, req: &RecordedRequest, item_id: &str) -> MockResponse {
@@ -2027,6 +2033,15 @@ impl StatefulMockGraphServer {
             .lock()
             .expect("drive state lock")
             .upload_event_hook = None;
+    }
+
+    /// Delays sending the `200`/`201` HTTP response after durably committing an upload session
+    /// (used to deterministically simulate dual-write `SIGKILL` crashes after commit, before ACK).
+    pub fn set_post_commit_delay(&self, delay: Duration) {
+        self.state
+            .lock()
+            .expect("drive state lock")
+            .post_commit_delay = delay;
     }
 
     /// Returns the number of currently open (uncommitted, uncancelled) upload sessions.

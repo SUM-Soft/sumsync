@@ -11,8 +11,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use reqwest::StatusCode;
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
-    CompareMethod, ConflictPolicy, FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy,
-    Side, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
+    CompareMethod, ConflictPolicy, ExecutionEvent, FilterRules, JobConfig, JournalStatus, RelPath,
+    SafetyPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
 };
 use sumsync_onedrive::mock::{FaultRule, MockResponse, MockUploadEvent, StatefulMockGraphServer};
 use sumsync_onedrive::{EMPTY_QUICK_XOR_HASH, QuickXorHash, UPLOAD_CHUNK_ALIGNMENT};
@@ -832,61 +832,181 @@ async fn sigkill_mid_chunked_upload_overwrite_with_versioning_reconciles_and_res
     let local_arc = build_local_ep(&local_dir, &job);
     let shared_store = Arc::new(Mutex::new(store));
 
+    let mut opts0 = sync_opts(&cipher);
+    opts0.now_ms_override = Some(1_700_000_100_000);
     let out0 = sync_job_with_endpoints(
         Arc::clone(&shared_store),
         &job,
         Arc::clone(&local_arc),
         Arc::clone(&od_arc),
-        sync_opts(&cipher),
+        opts0,
     )
     .await
     .unwrap();
     assert_eq!(out0.run.status, RunStatus::Completed);
+    let sessions_before_v2 = server.upload_sessions_created();
+    let chunks_before_v2 = server.upload_chunks_accepted();
 
     // Overwrite locally with a 2-chunk payload.
     let v2_payload = deterministic_payload(UPLOAD_CHUNK_ALIGNMENT + 8192, 99);
     write_local_with_mtime(&local_dir, "doc.bin", &v2_payload, 1_700_000_500);
 
-    // Simulate a sudden SIGKILL right after chunk 1 is accepted and checkpointed!
-    let cancel1 = CancellationToken::new();
-    let trigger = cancel1.clone();
-    server.set_upload_event_hook(move |ev| {
-        if let MockUploadEvent::ChunkAccepted {
-            chunks_accepted: 1, ..
-        } = ev
-        {
-            trigger.cancel();
+    // Deterministically simulate a true mid-upload `SIGKILL` AFTER chunk 1 is accepted AND
+    // checkpointed into SQLite, right as chunk 2 arrives at the server (holding chunk 2 in-flight
+    // without accepting it and bypassing graceful cancellation victim-restore!).
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    server.inject_fault(FaultRule::new(
+        move |req| {
+            let is_second_chunk = req.method == "PUT"
+                && req.path.starts_with("/up/")
+                && req
+                    .header("content-range")
+                    .is_some_and(|r| !r.starts_with("bytes 0-"));
+            if is_second_chunk {
+                if let Some(sender) = tx_cell.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                true
+            } else {
+                false
+            }
+        },
+        MockResponse::empty(StatusCode::SERVICE_UNAVAILABLE).with_delay(Duration::from_secs(5)),
+    ));
+
+    let store_for_task = Arc::clone(&shared_store);
+    let job_for_task = job.clone();
+    let local_for_task = Arc::clone(&local_arc);
+    let od_for_task = Arc::clone(&od_arc);
+    let cipher_for_task = Arc::clone(&cipher);
+
+    let handle = tokio::spawn(async move {
+        let mut opts1 = sync_opts(&cipher_for_task);
+        opts1.now_ms_override = Some(1_700_000_500_000);
+        sync_job_with_endpoints(
+            store_for_task,
+            &job_for_task,
+            local_for_task,
+            od_for_task,
+            opts1,
+        )
+        .await
+    });
+
+    rx.await
+        .expect("chunk 2 arrived after chunk 1 checkpoint committed");
+    handle.abort();
+    let join_err = handle
+        .await
+        .expect_err("Run 1 task must be deterministically aborted mid-upload");
+    assert!(
+        join_err.is_cancelled(),
+        "expected JoinError::is_cancelled() from SIGKILL abort"
+    );
+
+    // Verify true post-SIGKILL crashed state BEFORE Run 2:
+    // 1. Target slot on OneDrive is vacant (victim is stranded in `.sumsync-versions/`, NOT restored).
+    // 2. Exactly 1 new upload session and 1 new chunk were accepted.
+    // 3. SQLite has an `InProgress` journal row with checkpointed `bytes_transferred` + encrypted URL.
+    assert!(
+        server.read_file(&rel("doc.bin")).is_none(),
+        "victim must remain stranded in .sumsync-versions until Startup Reconciliation runs"
+    );
+    assert_eq!(server.upload_sessions_created(), sessions_before_v2 + 1);
+    assert_eq!(server.upload_chunks_accepted(), chunks_before_v2 + 1);
+    let prior_op_id = {
+        let guard = shared_store.lock().unwrap();
+        let in_prog = guard
+            .list_journal_entries_by_status(&job.job_id, JournalStatus::InProgress)
+            .unwrap();
+        assert_eq!(
+            in_prog.len(),
+            1,
+            "expected 1 InProgress journal row after SIGKILL"
+        );
+        assert_eq!(in_prog[0].bytes_transferred, UPLOAD_CHUNK_ALIGNMENT as u64);
+        assert!(in_prog[0].upload_session_url_enc.is_some());
+        in_prog[0].op_id.clone()
+    };
+
+    // Run 2 (advancing `now_ms_override` past crashed lease TTL, while staying well before
+    // the 30-minute upload session expiry!): Startup Reconciliation must restore the stranded
+    // versioned victim AND transition the `InProgress` row to `Resumable` (Case B), then adopt
+    // the exact same upload session and transmit ONLY chunk 2!
+    let reconcile_events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&reconcile_events);
+    let mut opts2 = sync_opts(&cipher);
+    opts2.now_ms_override = Some(1_700_000_620_000);
+    opts2.emitter = EventEmitter::from_callback(move |ev| {
+        if matches!(ev, ExecutionEvent::ReconciliationCompleted { .. }) {
+            events_sink.lock().unwrap().push(ev);
         }
     });
 
-    let mut opts1 = sync_opts(&cipher);
-    opts1.cancel = cancel1;
-    let _ = sync_job_with_endpoints(
-        Arc::clone(&shared_store),
-        &job,
-        Arc::clone(&local_arc),
-        Arc::clone(&od_arc),
-        opts1,
-    )
-    .await;
-    server.clear_upload_event_hook();
-
-    // Run 2 must reconcile, preserve v1 in `.sumsync-versions`, adopt the upload session,
-    // finish uploading v2, and converge with zero data loss!
     let out2 = sync_job_with_endpoints(
         Arc::clone(&shared_store),
         &job,
         Arc::clone(&local_arc),
         Arc::clone(&od_arc),
-        sync_opts(&cipher),
+        opts2,
     )
     .await
     .expect("run 2 overwrite resume");
     assert_eq!(out2.run.status, RunStatus::Completed);
+    assert_eq!(out2.actions_failed, 0);
+
+    // Startup Reconciliation MUST have emitted `ReconciliationCompleted { resumable: 1, .. }`.
+    {
+        let events = reconcile_events.lock().unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                ExecutionEvent::ReconciliationCompleted { resumable: 1, .. }
+            )),
+            "expected ReconciliationCompleted {{ resumable: 1, .. }}, got {events:?}"
+        );
+    }
+
     assert_eq!(
         server.read_file(&rel("doc.bin")).as_deref(),
         Some(v2_payload.as_slice())
     );
+    // Exact session reuse: zero extra upload sessions and chunk 1 NOT re-uploaded!
+    assert_eq!(
+        server.upload_sessions_created(),
+        sessions_before_v2 + 1,
+        "Run 2 must reuse the adopted upload session rather than creating a new one"
+    );
+    assert_eq!(
+        server.upload_chunks_accepted(),
+        chunks_before_v2 + 2,
+        "Run 2 must transmit only chunk 2 (never re-uploading chunk 1)"
+    );
+
+    // Verify journal adoption lineage (`resumed_from_op_id == Some(prior_op_id)` and `Superseded`).
+    {
+        let guard = shared_store.lock().unwrap();
+        let superseded = guard
+            .list_journal_entries_by_status(&job.job_id, JournalStatus::Superseded)
+            .unwrap();
+        assert!(
+            superseded
+                .iter()
+                .any(|r| r.op_id == prior_op_id && r.upload_session_url_enc.is_none()),
+            "prior op must be Superseded with upload_session_url_enc wiped"
+        );
+        let run2_rows = guard
+            .list_journal_entries_for_run(&out2.run.run_id)
+            .unwrap();
+        assert!(
+            run2_rows.iter().any(
+                |r| r.resumed_from_op_id.as_deref() == Some(prior_op_id.as_str())
+                    && r.status == JournalStatus::Done
+            ),
+            "expected Run 2 Done row with resumed_from_op_id == Some(prior_op_id)"
+        );
+    }
 
     // Original v1 bytes MUST still exist inside `.sumsync-versions` on OneDrive!
     let live = server.list_live_items(None);
@@ -906,6 +1026,7 @@ async fn sigkill_mid_chunked_upload_overwrite_with_versioning_reconciles_and_res
 // =============================================================================
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_reupload() {
     let tmp = TempTestDir::new("dual_write_case_a");
     let local_dir = tmp.path().join("local");
@@ -918,6 +1039,7 @@ async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_r
     let cipher = Arc::new(UploadSessionCipher::generate().unwrap());
 
     let payload = deterministic_payload(UPLOAD_CHUNK_ALIGNMENT + 2048, 77);
+    let expected_qx = QuickXorHash::digest(&payload);
     write_local_with_mtime(&local_dir, "committed.bin", &payload, 1_700_000_200);
 
     let mut store = StateStore::open(&db_path).unwrap();
@@ -932,8 +1054,10 @@ async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_r
     let local_arc = build_local_ep(&local_dir, &job);
     let shared_store = Arc::new(Mutex::new(store));
 
-    // Fire a channel immediately when OneDrive durably commits the final chunk, then abort
-    // the runner task BEFORE it can write `Done` to SQLite (true dual-write SIGKILL!).
+    // Hold the HTTP 201 Created response in-flight for 5s AFTER the server durably commits
+    // the file and fires `FinalCommitted`, guaranteeing `handle.abort()` ALWAYS kills Run 1
+    // strictly before it can receive `201` or mark the journal row `Done` (zero race!).
+    server.set_post_commit_delay(Duration::from_secs(5));
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
     server.set_upload_event_hook(move |ev| {
@@ -951,41 +1075,73 @@ async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_r
     let cipher_for_task = Arc::clone(&cipher);
 
     let handle = tokio::spawn(async move {
-        let _ = sync_job_with_endpoints(
+        let mut opts1 = sync_opts(&cipher_for_task);
+        opts1.now_ms_override = Some(1_700_000_200_000);
+        sync_job_with_endpoints(
             store_for_task,
             &job_for_task,
             local_for_task,
             od_for_task,
-            sync_opts(&cipher_for_task),
+            opts1,
         )
-        .await;
+        .await
     });
 
     rx.await.expect("final commit event fired");
-    // Immediately abort the task before it processes HTTP 201 and writes Done to SQLite.
     handle.abort();
-    let _ = handle.await;
+    let join_err = handle
+        .await
+        .expect_err("Run 1 task must be deterministically aborted before receiving HTTP 201");
+    assert!(
+        join_err.is_cancelled(),
+        "expected JoinError::is_cancelled() from dual-write SIGKILL abort"
+    );
     server.clear_upload_event_hook();
+    server.set_post_commit_delay(Duration::ZERO);
 
-    // Clear the crashed process's SQLite lock row (simulating OS releasing lock on process death
-    // and lease expiry) if still held so Run 2 can acquire under a fresh fencing_token.
-    {
-        let mut guard = shared_store.lock().unwrap();
-        let _ =
-            guard.force_clear_expired_lock_for_test_or_reacquire(&job.job_id, 1_900_000_000_000);
-    }
-
+    // Assert true dual-write crash state BEFORE Run 2:
+    // 1. OneDrive HAS durably committed `committed.bin` with exact payload.
+    // 2. SQLite baseline is STILL EMPTY (never updated before crash!).
+    // 3. SQLite `transfer_journal` has 1 `InProgress` row with persisted `expected_hash`.
     assert_eq!(server.upload_sessions_created(), 1);
     assert_eq!(
         server.read_file(&rel("committed.bin")).as_deref(),
         Some(payload.as_slice())
     );
+    {
+        let guard = shared_store.lock().unwrap();
+        assert!(
+            guard.load_baseline(&job.job_id).unwrap().is_empty(),
+            "baseline must still be empty before Startup Reconciliation runs"
+        );
+        let in_prog = guard
+            .list_journal_entries_by_status(&job.job_id, JournalStatus::InProgress)
+            .unwrap();
+        assert_eq!(
+            in_prog.len(),
+            1,
+            "expected 1 InProgress journal row after dual-write SIGKILL"
+        );
+        assert_eq!(
+            in_prog[0].expected_hash.as_ref(),
+            Some(&expected_qx),
+            "PreCommitHook must have persisted QuickXorHash before final chunk commit"
+        );
+    }
 
-    // Run 2 with a future timestamp past lease TTL: Startup Reconciliation Case A verifies
-    // committed QuickXorHash against persisted `expected_hash` and commits baseline WITHOUT
-    // re-uploading!
+    // Run 2 with a future timestamp past lease TTL: Startup Reconciliation Case A MUST verify
+    // committed QuickXorHash against persisted `expected_hash`, emit `reconciled: 1`, and
+    // commit baseline WITHOUT re-uploading!
+    let reconcile_events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&reconcile_events);
     let mut opts2 = sync_opts(&cipher);
     opts2.now_ms_override = Some(2_000_000_000_000);
+    opts2.emitter = EventEmitter::from_callback(move |ev| {
+        if matches!(ev, ExecutionEvent::ReconciliationCompleted { .. }) {
+            events_sink.lock().unwrap().push(ev);
+        }
+    });
+
     let out2 = sync_job_with_endpoints(
         Arc::clone(&shared_store),
         &job,
@@ -996,6 +1152,16 @@ async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_r
     .await
     .expect("run 2 Case A recovery");
     assert_eq!(out2.run.status, RunStatus::Completed);
+    {
+        let events = reconcile_events.lock().unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                ExecutionEvent::ReconciliationCompleted { reconciled: 1, .. }
+            )),
+            "expected ReconciliationCompleted {{ reconciled: 1, .. }}, got {events:?}"
+        );
+    }
     assert_eq!(
         server.upload_sessions_created(),
         1,
@@ -1005,6 +1171,12 @@ async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_r
         out2.plan.actions.is_empty(),
         "after Case A committed baseline, fresh plan should have 0 actions, got {:?}",
         out2.plan.actions
+    );
+    let guard = shared_store.lock().unwrap();
+    let bl = guard.load_baseline(&job.job_id).unwrap();
+    assert!(
+        bl.contains_key(&rel("committed.bin")),
+        "Case A reconciliation must have committed committed.bin to baseline"
     );
 }
 
@@ -1166,25 +1338,4 @@ async fn crash_mid_delta_merge_preserves_index_atomicity_and_recovers_cleanly() 
         "expected 0 actions after delta merge recovery, got: {:?}",
         plan.diff_plan.actions
     );
-}
-
-// Helper trait only to avoid unused warning if lease already expired cleanly.
-trait TestStoreExt {
-    fn force_clear_expired_lock_for_test_or_reacquire(
-        &mut self,
-        job_id: &str,
-        _now_ms: i64,
-    ) -> Result<(), ()>;
-}
-
-impl TestStoreExt for StateStore {
-    fn force_clear_expired_lock_for_test_or_reacquire(
-        &mut self,
-        _job_id: &str,
-        _now_ms: i64,
-    ) -> Result<(), ()> {
-        // `sync_job_with_endpoints` with `now_ms_override` past `lease_expires_ms` naturally
-        // steals the expired SQLite lease via monotonic `fencing_token` after OS lock drop.
-        Ok(())
-    }
 }

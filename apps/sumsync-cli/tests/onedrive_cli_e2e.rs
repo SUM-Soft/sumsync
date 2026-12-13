@@ -419,3 +419,59 @@ fn cli_onedrive_rejects_invalid_uris_and_unauthenticated_accounts_cleanly() {
         "expected actionable auth login hint, got: {stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_onedrive_rejects_unsafe_non_loopback_http_graph_url_override() {
+    let env = OneDriveCliTestEnv::new("unsafe_graph_url");
+    env.seed_authenticated_account(
+        "home",
+        "http://127.0.0.1:19999",
+        "REFRESH_SECRET_MUST_NOT_LEAK",
+    )
+    .await;
+
+    let left_uri = format!(
+        "local:///{}",
+        env.local_dir.to_string_lossy().replace('\\', "/")
+    );
+    let created = env
+        .base_cmd(None)
+        .args([
+            "job",
+            "create",
+            "Unsafe-Graph",
+            "--left",
+            &left_uri,
+            "--right",
+            "onedrive://home",
+        ])
+        .output()
+        .expect("create job");
+    assert!(created.status.success());
+
+    for bad_url in [
+        "http://evil.example.com/v1.0",
+        "https://graph.microsoft.com/v1.0?leak=1",
+        "https://user:pass@graph.microsoft.com/v1.0",
+    ] {
+        let out = env
+            .base_cmd(Some(bad_url))
+            .args([
+                "plan",
+                "Unsafe-Graph",
+                "--keyfile",
+                env.keyfile.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run plan with unsafe graph url");
+        assert!(
+            !out.status.success(),
+            "expected plan to reject unsafe SUMSYNC_ONEDRIVE_GRAPH_URL='{bad_url}'"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("REFRESH_SECRET_MUST_NOT_LEAK"),
+            "refresh token leaked in stderr"
+        );
+    }
+}
