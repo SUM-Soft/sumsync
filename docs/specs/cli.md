@@ -261,4 +261,31 @@ sumsync auth status [--name <name>] [--provider <provider>] [--vault <path>] [--
   - Only non-secret account metadata (`name`, `provider`, `tenant`, `client_id`, `authority_url`, `scopes`, `secret_backend`, `last_authenticated_at_ms`, `access_token_expires_at_ms`) is persisted atomically in owner-only `<state_dir>/accounts.json` — ZERO tokens ever appear in `accounts.json`, SQLite job tables, stdout, stderr, or logs.
 - **Actionable Diagnostics:** Distinguishes `AADSTS65001` / `consent_required` (missing consent -> tenant admin approval or BYO `--client-id`/`--tenant`), `AADSTS50105` (user not assigned to enterprise app -> ask IT admin for assignment), and `invalid_grant` (expired/revoked grant -> re-login via `sumsync auth login onedrive`).
 
+### 11.6 OneDrive Personal Job Wiring (`onedrive://` URIs, `plan`, `sync`, `conflicts resolve`)
+
+```bash
+# Create a Local <-> OneDrive Personal job targeting drive root or a subfolder
+sumsync job create "Cloud-Docs" \
+  --mode two-way \
+  --left local:///home/user/Docs \
+  --right onedrive://home/Docs \
+  --versioning trash:30d
+
+# Preview dry-run plan and execute sync (pass --vault / --keyfile on headless vault setups)
+sumsync plan "Cloud-Docs" [--vault <path>] [--keyfile <path>] [--json]
+sumsync sync "Cloud-Docs" [--dry-run] [--vault <path>] [--keyfile <path>] [--json]
+sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--vault <path>] [--keyfile <path>] [--json]
+```
+
+- **Endpoint URI Grammar (`EndpointConfig::OneDrive`):**
+  - `onedrive://<account>` (or `onedrive://<account>/`) targets the drive root (`/me/drive/root`) for authenticated account `<account>`.
+  - `onedrive://<account>/<subfolder/path>` targets a validated, NFC-normalized subfolder root inside the drive (`root_path`), validated upfront against OneDrive path/filename rules (`docs/specs/onedrive.md` §5.2) during `sumsync job create`.
+  - Only non-secret metadata (`{"kind":"onedrive","account":"<name>","root_path":"..."}`) is persisted in `jobs.{left,right}_endpoint_json` — ZERO tokens or credentials are ever stored in SQLite job rows.
+- **Credential Resolution & AEAD Upload Session Encryption:**
+  - Pure Local <-> Local jobs never open the OS keyring or encrypted vault.
+  - Jobs with any `onedrive://` endpoint resolve `<account>` from `<state_dir>/accounts.json` and open the active `SecretStore` (`--keyfile` / `$SUMSYNC_KEYFILE` / systemd `$CREDENTIALS_DIRECTORY/sumsync-vault-key` -> `EncryptedFileSecretStore`, otherwise `OsKeyringSecretStore`), failing closed with an actionable `sumsync auth login onedrive --name <account>` hint if the account is not configured.
+  - `sumsync sync` and `sumsync conflicts resolve` automatically load (or initialize and persist) the §9.3 `UploadSessionCipher` keyring in the active `SecretStore` so `transfer_journal.upload_session_url_enc` is always AEAD-encrypted at chunk checkpoints and seamlessly adopted across crashes/restarts.
+  - Optional `SUMSYNC_ONEDRIVE_GRAPH_URL` overrides the Microsoft Graph base URL (defaults to `https://graph.microsoft.com/v1.0`) for hermetic local/CI testing against a mocked Graph server.
+
+
 

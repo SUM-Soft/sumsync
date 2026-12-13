@@ -22,7 +22,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level CLI subcommands (`v0.1`–`v0.2` Local <-> Local CLI).
+/// Top-level CLI subcommands (`v0.1`–`v0.3` Local & OneDrive Personal CLI).
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Manage persisted sync job definitions.
@@ -222,11 +222,11 @@ pub struct JobCreateArgs {
     #[arg(long, value_enum, default_value_t = ModeArg::TwoWay)]
     pub mode: ModeArg,
 
-    /// Left endpoint URI (e.g. `local:///path/to/left`).
+    /// Left endpoint URI (e.g. `local:///path/to/left` or `onedrive://home/Docs`).
     #[arg(long, value_name = "URI")]
     pub left: String,
 
-    /// Right endpoint URI (e.g. `local:///path/to/right`).
+    /// Right endpoint URI (e.g. `local:///path/to/right` or `onedrive://home/Docs`).
     #[arg(long, value_name = "URI")]
     pub right: String,
 
@@ -498,6 +498,14 @@ pub struct PlanArgs {
     #[arg(long)]
     pub verbose: bool,
 
+    /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -529,6 +537,14 @@ pub struct SyncArgs {
     /// Include `UnchangedBothSides` entries in persisted audit events.
     #[arg(long)]
     pub verbose: bool,
+
+    /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -595,6 +611,14 @@ pub struct ConflictsResolveArgs {
     /// Interactive-only single-run override for `DeleteThresholdExceeded` (forbidden with `--non-interactive`).
     #[arg(long)]
     pub force_delete_override: bool,
+
+    /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]

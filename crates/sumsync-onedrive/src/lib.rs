@@ -19,6 +19,7 @@ pub mod mock;
 pub mod mutations;
 pub mod quickxor;
 pub mod retry;
+pub mod stateful_mock;
 pub mod upload;
 pub mod validate;
 

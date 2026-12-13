@@ -170,14 +170,40 @@ pub async fn plan_job(
 
     let left = left_cfg.build_endpoint("left", &job.job_id, job.config.symlink_policy)?;
     let right = right_cfg.build_endpoint("right", &job.job_id, job.config.symlink_policy)?;
+    let outcome = plan_job_with_endpoints(
+        store,
+        &job,
+        left.as_ref(),
+        right.as_ref(),
+        options,
+        cancel,
+        emitter,
+    )
+    .await?;
+
+    Ok((job, outcome))
+}
+
+/// Runs a read-only dry-run preview (`sumsync plan`) for `job` against caller-constructed
+/// [`StorageEndpoint`] instances (used for remote/cloud endpoints such as `OneDriveEndpoint`
+/// while preserving the strict DAG between `sumsync-runner` and `sumsync-onedrive`).
+pub async fn plan_job_with_endpoints(
+    store: &StateStore,
+    job: &JobRecord,
+    left: &dyn StorageEndpoint,
+    right: &dyn StorageEndpoint,
+    options: PlanOptions,
+    cancel: &CancellationToken,
+    emitter: &EventEmitter,
+) -> Result<PlanOutcome, RunnerError> {
     let baseline = store.load_baseline(&job.job_id)?;
     let now_ms = current_unix_ms();
 
     let outcome = plan_endpoints_with_state_readonly(
         store,
         &job.job_id,
-        left.as_ref(),
-        right.as_ref(),
+        left,
+        right,
         baseline,
         &job.config,
         now_ms,
@@ -194,7 +220,7 @@ pub async fn plan_job(
         safety_violations: outcome.diff_plan.safety_violations.len(),
     });
 
-    Ok((job, outcome))
+    Ok(outcome)
 }
 
 /// Executes a persisted Local <-> Local sync job under two-layer mutual exclusion.
@@ -222,6 +248,26 @@ pub async fn sync_job(
     );
 
     sync_endpoints_inner(store, &job, left, right, local_roots, options).await
+}
+
+/// Executes a persisted sync job against caller-constructed [`StorageEndpoint`] instances
+/// (e.g. `LocalEndpoint <-> OneDriveEndpoint`), deriving local version-pruning roots from
+/// `job.{left,right}_endpoint_json` for any `Local` side.
+pub async fn sync_job_with_endpoints(
+    store: Arc<Mutex<StateStore>>,
+    job: &JobRecord,
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+    options: SyncOptions,
+) -> Result<SyncOutcome, RunnerError> {
+    options.validate()?;
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+    let local_roots = (
+        left_cfg.local_path().map(PathBuf::from),
+        right_cfg.local_path().map(PathBuf::from),
+    );
+    sync_endpoints_inner(store, job, left, right, local_roots, options).await
 }
 
 /// Executes a sync run for `job` against arbitrary [`StorageEndpoint`] instances (used by both
@@ -4032,12 +4078,21 @@ fn select_transfer_hash_alg(
 }
 
 fn entry_matches_snapshot(current: &FileEntry, scanned: &FileEntry) -> bool {
+    let ctag_matches = match (&scanned.ctag, &current.ctag) {
+        (Some(s), Some(c)) => s == c,
+        (Some(_), None) => false,
+        // Graph `/delta` feeds may omit optional `cTag` while fresh `stat()` hydrates it
+        // (`docs/specs/onedrive.md` §5.2). Only permit `None -> Some(_)` hydration when a
+        // concrete `eTag` matched (since `eTag` changes on any metadata or content update).
+        (None, Some(_)) => scanned.etag.is_some(),
+        (None, None) => true,
+    };
     current.kind == scanned.kind
         && current.size == scanned.size
         && current.mtime_ms == scanned.mtime_ms
         && current.file_id == scanned.file_id
         && current.etag == scanned.etag
-        && current.ctag == scanned.ctag
+        && ctag_matches
 }
 
 fn source_stable_across_read(before: &FileEntry, after: &FileEntry) -> bool {
