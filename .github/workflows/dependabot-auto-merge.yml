@@ -1,0 +1,65 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Merge Dependabot PR
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Enable auto-merge for Dependabot PR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # GITHUB_TOKEN cannot merge PRs that modify .github/workflows/* (lacks
+          # the `workflows` scope). Skip cleanly so those PRs wait for manual merge
+          # without failing the check.
+          CHANGED_FILES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
+          if grep -q '^\.github/workflows/' <<< "${CHANGED_FILES}"; then
+            echo "::notice::Skipping auto-merge because this PR modifies .github/workflows/ files (GITHUB_TOKEN lacks workflows scope); merge manually after CI passes."
+            exit 0
+          fi
+
+          # Enable GitHub native auto-merge (squash). The master branch ruleset
+          # enforces all 5 required CI checks before GitHub executes the merge.
+          if ! gh pr merge "${PR_NUMBER}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --auto \
+            --squash \
+            --match-head-commit "${PR_HEAD_SHA}"; then
+            # If all required status checks already passed before this job ran,
+            # GitHub rejects enablePullRequestAutoMerge with "clean status";
+            # fall back to a head-SHA-pinned squash merge only when CLEAN.
+            MERGE_STATE="$(gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json mergeStateStatus --jq '.mergeStateStatus')"
+            if [[ "${MERGE_STATE}" == "CLEAN" ]]; then
+              gh pr merge "${PR_NUMBER}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --squash \
+                --match-head-commit "${PR_HEAD_SHA}"
+            else
+              echo "::error::Failed to enable auto-merge (mergeStateStatus=${MERGE_STATE})"
+              exit 1
+            fi
+          fi
