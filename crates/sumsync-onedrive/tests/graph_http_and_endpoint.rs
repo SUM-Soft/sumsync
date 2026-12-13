@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use secrecy::SecretString;
 use serde_json::json;
-use sumsync_model::{CaseFoldingMode, ExpectedEntryState, HashAlgorithm, RelPath, VerifyPolicy};
+use sumsync_model::{CaseFoldingMode, ExpectedEntryState, HashAlgorithm, RelPath};
 use sumsync_onedrive::mock::{MockGraphServer, MockResponse, RecordingSleeper};
 use sumsync_onedrive::{
     AccessTokenProvider, DEFAULT_GRAPH_BASE_URL, DEFAULT_MAX_CONCURRENT_REQUESTS, GraphClient,
@@ -17,8 +17,7 @@ use sumsync_onedrive::{
     default_user_agent, map_graph_error, parse_graph_error_body, parse_retry_after,
     redact_secret_url_for_log, redact_url_for_log, utf16_len,
 };
-use sumsync_storage::{CheckpointCallback, PreCommitHook, StorageEndpoint, StorageError};
-use tokio::io::empty;
+use sumsync_storage::{StorageEndpoint, StorageError};
 
 const SECRET_TOKEN: &str = "super-secret-oauth-bearer-token-987654321";
 
@@ -1037,25 +1036,7 @@ async fn onedrive_endpoint_remaining_operations_are_stubbed() {
 
     let sample = rel("file.txt");
     let absent = ExpectedEntryState::absent();
-    // Non-empty resumable chunked uploads remain stubbed for milestone 6e (Issue #65).
-    assert!(matches!(
-        endpoint
-            .write_stream(
-                "op-1",
-                &sample,
-                16,
-                0,
-                Box::pin(empty()),
-                Some(&absent),
-                VerifyPolicy::SizeOnly,
-                None,
-                CheckpointCallback::noop(),
-                PreCommitHook::noop(),
-            )
-            .await,
-        Err(StorageError::Unsupported { op, .. }) if op == "write_stream"
-    ));
-    // Symlinks are explicitly unsupported per OneDrive capabilities.
+    // Symlinks and local temp-file operations are explicitly unsupported per OneDrive capabilities.
     assert!(matches!(
         endpoint.create_symlink(&sample, "target", &absent).await,
         Err(StorageError::Unsupported { op, .. }) if op == "create_symlink"

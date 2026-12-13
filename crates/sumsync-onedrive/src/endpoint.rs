@@ -3,11 +3,12 @@
 //! Implements [`StorageEndpoint::id`], [`StorageEndpoint::capabilities`],
 //! [`StorageEndpoint::probe_root`], DAG-clean [`StorageEndpoint::scan`] (`/delta`),
 //! [`StorageEndpoint::enumerate_subtree_by_id`], [`StorageEndpoint::stat`],
-//! [`StorageEndpoint::read_stream`], 0-byte [`StorageEndpoint::write_stream`] carve-out,
+//! [`StorageEndpoint::read_stream`], 0-byte and resumable 320 KiB chunked
+//! [`StorageEndpoint::write_stream`] (with final-chunk source guard, per-chunk
+//! `session_expires_ms` refresh, and post-upload `QuickXorHash` verification),
 //! [`StorageEndpoint::create_dir_all`], [`StorageEndpoint::move_entry_if_unchanged`],
 //! [`StorageEndpoint::delete_entry_if_unchanged`], [`StorageEndpoint::compute_hash`],
-//! explicit [`StorageEndpoint::create_symlink`] unsupported rejection, and `createUploadSession`
-//! `If-Match` plumbing. Non-empty resumable chunked uploads remain stubbed for milestone 6e.
+//! and explicit [`StorageEndpoint::create_symlink`] unsupported rejection.
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
+use secrecy::SecretString;
 use serde::Deserialize;
 use sumsync_model::{
     ContentHash, DeltaItem, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry,
@@ -29,6 +31,7 @@ use crate::delta::{enumerate_subtree, scan_delta, stat_path};
 use crate::http::{AccessTokenProvider, GraphClient, GraphClientConfig, GraphRequest};
 use crate::mutations::{self, UploadSession};
 use crate::retry::Sleeper;
+use crate::upload::{self, DEFAULT_UPLOAD_CHUNK_SIZE, validate_upload_chunk_size};
 use crate::validate::{utf16_len, validate_onedrive_path};
 
 /// Returns the canonical OneDrive Personal [`EndpointCapabilities`] preset with `root_prefix_len`
@@ -50,6 +53,11 @@ pub struct OneDriveEndpointConfig {
     pub root_path: Option<RelPath>,
     /// Underlying Microsoft Graph HTTP client settings.
     pub graph: GraphClientConfig,
+    /// Initial chunk size in bytes for resumable non-empty uploads.
+    ///
+    /// Must be a positive multiple of `320 KiB` (default `32 * 320 KiB = 10 MiB`, adapting
+    /// downward to `4 * 320 KiB = 1.28 MiB` on throttling or transient failures).
+    pub upload_chunk_size: usize,
 }
 
 impl OneDriveEndpointConfig {
@@ -60,6 +68,7 @@ impl OneDriveEndpointConfig {
             drive_id: None,
             root_path: None,
             graph: GraphClientConfig::default(),
+            upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
         }
     }
 
@@ -83,6 +92,14 @@ impl OneDriveEndpointConfig {
         self.graph = graph;
         self
     }
+
+    /// Configures the initial chunk size in bytes for resumable uploads (must be a positive
+    /// multiple of `320 KiB`, up to `60 MiB`).
+    #[must_use]
+    pub fn with_upload_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.upload_chunk_size = chunk_size;
+        self
+    }
 }
 
 /// Microsoft OneDrive storage endpoint backed by Microsoft Graph v1.0.
@@ -95,6 +112,7 @@ pub struct OneDriveEndpoint {
     drive_id: Option<String>,
     root_path: Option<RelPath>,
     capabilities: EndpointCapabilities,
+    upload_chunk_size: usize,
     client: GraphClient,
 }
 
@@ -105,6 +123,7 @@ impl fmt::Debug for OneDriveEndpoint {
             .field("drive_id", &self.drive_id)
             .field("root_path", &self.root_path)
             .field("root_prefix_len", &self.capabilities.root_prefix_len)
+            .field("upload_chunk_size", &self.upload_chunk_size)
             .field("client", &self.client)
             .finish()
     }
@@ -140,6 +159,8 @@ impl OneDriveEndpoint {
             ));
         }
 
+        let _ = validate_upload_chunk_size(config.upload_chunk_size)?;
+
         let root_prefix_len = if let Some(root_path) = &config.root_path {
             validate_onedrive_path(root_path, EntryKind::Directory, 0)?;
             utf16_len(root_path.as_str())
@@ -154,6 +175,7 @@ impl OneDriveEndpoint {
             drive_id: config.drive_id,
             root_path: config.root_path,
             capabilities,
+            upload_chunk_size: config.upload_chunk_size,
             client,
         })
     }
@@ -217,6 +239,25 @@ impl OneDriveEndpoint {
             expected_target,
         )
         .await
+    }
+
+    /// Queries an active resumable upload session via pre-authenticated `GET <uploadUrl>`,
+    /// returning `Ok(None)` when the session has expired (`404`/`410`) or completed.
+    pub async fn query_upload_session(
+        &self,
+        upload_url: &SecretString,
+    ) -> Result<Option<UploadSession>, StorageError> {
+        upload::query_upload_session(&self.client, upload_url, None).await
+    }
+
+    /// Cancels an active resumable upload session via pre-authenticated `DELETE <uploadUrl>`.
+    ///
+    /// Idempotent on `404 Not Found` and `410 Gone`.
+    pub async fn cancel_upload_session(
+        &self,
+        upload_url: &SecretString,
+    ) -> Result<(), StorageError> {
+        upload::cancel_upload_session(&self.client, upload_url, None).await
     }
 
     /// Resolves metadata for `path`, falling back to [`StorageEndpoint::stat`] whenever `cached`
@@ -396,13 +437,13 @@ impl StorageEndpoint for OneDriveEndpoint {
         mtime_ms: i64,
         stream: BoxAsyncRead,
         expected_target: Option<&ExpectedEntryState>,
-        _verify: VerifyPolicy,
-        _resume_ctx: Option<ResumeContext>,
-        _on_checkpoint: CheckpointCallback,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
         before_commit: PreCommitHook,
     ) -> Result<WriteReceipt, StorageError> {
+        let drive_prefix = self.drive_prefix();
         if total_size == 0 {
-            let drive_prefix = self.drive_prefix();
             return mutations::write_empty_file(
                 &self.client,
                 &drive_prefix,
@@ -416,7 +457,23 @@ impl StorageEndpoint for OneDriveEndpoint {
             )
             .await;
         }
-        Err(self.unsupported("write_stream"))
+        upload::write_chunked_file(
+            &self.client,
+            &drive_prefix,
+            self.root_path.as_ref(),
+            self.capabilities.root_prefix_len,
+            self.upload_chunk_size,
+            path,
+            total_size,
+            mtime_ms,
+            stream,
+            expected_target,
+            verify,
+            resume_ctx,
+            on_checkpoint,
+            before_commit,
+        )
+        .await
     }
 
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {

@@ -234,6 +234,11 @@ impl GraphRequest {
         }
     }
 
+    /// Creates a pre-authenticated `GET` request (e.g. querying an upload session's `nextExpectedRanges`).
+    pub fn get_preauthenticated(url: SecretString) -> Self {
+        Self::preauthenticated(Method::GET, url)
+    }
+
     /// Creates a pre-authenticated `PUT` request (e.g. chunk upload to an upload session URL).
     pub fn put_preauthenticated(url: SecretString) -> Self {
         Self::preauthenticated(Method::PUT, url)
@@ -602,6 +607,141 @@ impl GraphClient {
     /// Returns the client's immutable configuration.
     pub fn config(&self) -> &GraphClientConfig {
         &self.config
+    }
+
+    /// Returns the client's configured [`Sleeper`].
+    pub(crate) fn sleeper(&self) -> &Arc<dyn Sleeper> {
+        &self.sleeper
+    }
+
+    /// Executes a single HTTP attempt without automatic `429`/`503`/`5xx`/transport retries.
+    ///
+    /// Preserves all security and concurrency invariants: `rustls` TLS, ISV `User-Agent`,
+    /// same-origin bearer auth check, redirect safety, semaphore permit scoping, and secret-URL
+    /// redaction. Used by resumable chunked uploads (`upload.rs`) so chunk `PUT`s can observe
+    /// `429`/`503`/transient errors directly, honor `Retry-After` + jitter, and adapt chunk size
+    /// downward before retrying.
+    pub(crate) async fn send_once(
+        &self,
+        req: &GraphRequest,
+    ) -> Result<GraphResponse, SingleAttemptError> {
+        let redact_path = !req.include_auth || matches!(req.target, RequestTarget::SecretUrl(_));
+        let raw_target = match &req.target {
+            RequestTarget::Standard(s) => s.as_str(),
+            RequestTarget::SecretUrl(secret) => secret.expose_secret(),
+        };
+        let resolved = resolve_url(&self.config.base_url, raw_target);
+
+        let parsed_url = Url::parse(&resolved).map_err(|_| {
+            SingleAttemptError::Fatal(StorageError::Permanent(format!(
+                "invalid Graph request URL: {}",
+                redact_secret_url_for_log(&resolved)
+            )))
+        })?;
+        let target_origin = UrlOrigin::from_url(&parsed_url).map_err(SingleAttemptError::Fatal)?;
+
+        if req.include_auth && target_origin != self.base_origin {
+            return Err(SingleAttemptError::Fatal(StorageError::Permanent(format!(
+                "refusing to send bearer token to cross-origin or scheme-mismatched URL: {}",
+                redact_secret_url_for_log(&resolved)
+            ))));
+        }
+
+        let builder = self
+            .build_request(&self.http, req, parsed_url)
+            .await
+            .map_err(SingleAttemptError::Fatal)?;
+
+        let permit = self.concurrency.acquire().await.map_err(|_| {
+            SingleAttemptError::Fatal(StorageError::Permanent(
+                "Graph concurrency semaphore closed".to_owned(),
+            ))
+        })?;
+
+        let send_outcome = match builder.send().await {
+            Ok(resp) => {
+                let final_url = resp.url().clone();
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                match resp.bytes().await {
+                    Ok(body) => Ok(GraphResponse {
+                        status,
+                        headers,
+                        body,
+                    }),
+                    Err(err) => Err((err, Some(final_url))),
+                }
+            }
+            Err(err) => Err((err, None)),
+        };
+        drop(permit);
+
+        match send_outcome {
+            Ok(resp) => Ok(resp),
+            Err((err, fallback_url)) => {
+                let is_off_origin = |url: &Url| {
+                    UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
+                };
+                if err.is_redirect() {
+                    return Err(SingleAttemptError::Fatal(StorageError::Permanent(
+                        format_transport_error(
+                            err,
+                            fallback_url.as_ref(),
+                            redact_path,
+                            is_off_origin,
+                        ),
+                    )));
+                }
+                let retryable = is_retryable_transport_error(&err);
+                let msg =
+                    format_transport_error(err, fallback_url.as_ref(), redact_path, is_off_origin);
+                if retryable {
+                    Err(SingleAttemptError::RetryableTransport(msg))
+                } else {
+                    Err(SingleAttemptError::Fatal(StorageError::Transient(msg)))
+                }
+            }
+        }
+    }
+
+    async fn build_request(
+        &self,
+        http: &reqwest::Client,
+        req: &GraphRequest,
+        parsed_url: Url,
+    ) -> Result<reqwest::RequestBuilder, StorageError> {
+        let mut builder = http.request(req.method.clone(), parsed_url);
+
+        if req.include_auth {
+            let token = self.token_provider.access_token().await?;
+            let mut auth_value =
+                HeaderValue::from_str(&format!("Bearer {}", token.expose_secret())).map_err(
+                    |_| {
+                        StorageError::PermissionDenied(
+                            "access token contains invalid HTTP header bytes".to_owned(),
+                        )
+                    },
+                )?;
+            auth_value.set_sensitive(true);
+            builder = builder.header(AUTHORIZATION, auth_value);
+        }
+
+        if let Some(etag) = &req.if_match {
+            let val = HeaderValue::from_str(etag).map_err(|_| {
+                StorageError::Permanent("If-Match eTag contains invalid header bytes".to_owned())
+            })?;
+            builder = builder.header(IF_MATCH, val);
+        }
+
+        for (name, value) in &req.headers {
+            builder = builder.header(name, value);
+        }
+
+        if let Some(body) = &req.body {
+            builder = builder.body(body.clone());
+        }
+
+        Ok(builder)
     }
 
     /// Sends a [`GraphRequest`] and maps any non-`2xx` response into [`StorageError`].
@@ -1167,12 +1307,21 @@ fn resolve_url(base_url: &str, target: &str) -> String {
     }
 }
 
-fn extract_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+/// Outcome of a single non-retried HTTP attempt via [`GraphClient::send_once`].
+#[derive(Debug)]
+pub(crate) enum SingleAttemptError {
+    /// Retryable network/timeout/body transport failure (URL already redacted).
+    RetryableTransport(String),
+    /// Non-retryable configuration, origin, redirect, or auth error.
+    Fatal(StorageError),
+}
+
+pub(crate) fn extract_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
     parse_retry_after(raw, now)
 }
 
-fn is_retryable_status(status: StatusCode) -> bool {
+pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::REQUEST_TIMEOUT

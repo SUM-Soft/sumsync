@@ -19,6 +19,7 @@ pub mod mock;
 pub mod mutations;
 pub mod quickxor;
 pub mod retry;
+pub mod upload;
 pub mod validate;
 
 pub use auth::{
@@ -49,6 +50,11 @@ pub use quickxor::{EMPTY_QUICK_XOR_HASH, QuickXorHash};
 pub use retry::{
     Sleeper, TokioSleeper, compute_backoff_delay, compute_jitter, duration_to_retry_after_secs,
     parse_retry_after,
+};
+pub use upload::{
+    AdaptiveChunkSizer, DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_UNITS,
+    MAX_UPLOAD_CHUNK_UNITS, MIN_ADAPTIVE_CHUNK_SIZE, MIN_ADAPTIVE_CHUNK_UNITS,
+    UPLOAD_CHUNK_ALIGNMENT, parse_next_expected_offset, validate_upload_chunk_size,
 };
 pub use validate::{
     ONEDRIVE_FORBIDDEN_CHARS, ONEDRIVE_MAX_COMPONENT_UTF16, ONEDRIVE_MAX_PATH_UTF16,
