@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fs4::fs_std::FileExt;
+use fs4::{FileExt, TryLockError};
 use sumsync_model::ExecutionEvent;
 use sumsync_state::{JobLease, StateError, StateStore};
 use tokio::task::JoinHandle;
@@ -58,8 +58,8 @@ impl OsJobLock {
                 source,
             })?;
 
-        match FileExt::try_lock_exclusive(&file) {
-            Ok(true) => {
+        match FileExt::try_lock(&file) {
+            Ok(()) => {
                 // Harden any pre-existing lock file (and guarantee umask-proof 0600 on Unix) only
                 // after acquiring the exclusive lock so contending callers never mutate an active
                 // holder's lock file metadata.
@@ -76,15 +76,15 @@ impl OsJobLock {
                     file,
                 })
             }
-            Ok(false) => Err(RunnerError::JobAlreadyRunning {
+            Err(TryLockError::WouldBlock) => Err(RunnerError::JobAlreadyRunning {
                 job_id: job_id.to_owned(),
             }),
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            Err(TryLockError::Error(err)) if err.kind() == ErrorKind::WouldBlock => {
                 Err(RunnerError::JobAlreadyRunning {
                     job_id: job_id.to_owned(),
                 })
             }
-            Err(source) => Err(RunnerError::Io {
+            Err(TryLockError::Error(source)) => Err(RunnerError::Io {
                 path: lock_path,
                 source,
             }),
