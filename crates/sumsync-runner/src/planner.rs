@@ -1,17 +1,24 @@
 //! Fresh endpoint scan and bounded two-pass hash comparison loop feeding `sumsync-engine`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use sumsync_engine::{BaselineMap, ConflictResolutionSpec, PlanInput, PlanOptions};
 use sumsync_model::{
-    DeltaBatch, DeltaItem, DiffPlan, EndpointCapabilities, EndpointSnapshot, EntryKind,
-    ExecutionEvent, FileEntry, HashAlgorithm, JobConfig, RelPath, RootInfo, ScanIssue, Side,
+    DiffPlan, EndpointCapabilities, EndpointSnapshot, ExecutionEvent, HashAlgorithm, JobConfig,
+    RelPath, RootInfo, ScanIssue, Side,
 };
+use sumsync_state::StateStore;
 use sumsync_storage::{ScanResult, StorageEndpoint, StorageError};
 use tokio_util::sync::CancellationToken;
 
+use crate::delta::{
+    reconstruct_full_reset_snapshot, scan_endpoint_with_state_fenced,
+    scan_endpoint_with_state_readonly,
+};
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
+use crate::lock::LeaseMonitor;
 
 /// Complete output of fresh scanning + two-pass pure planning against two endpoints.
 #[derive(Debug, Clone)]
@@ -25,11 +32,15 @@ pub struct PlanOutcome {
     pub right_root: RootInfo,
     pub baseline: BaselineMap,
     pub plan_now_ms: i64,
+    pub(crate) left_cursor_committed: bool,
+    pub(crate) right_cursor_committed: bool,
+    pub(crate) left_full_scan_cursor: Option<String>,
+    pub(crate) right_full_scan_cursor: Option<String>,
 }
 
 /// Probes both endpoints, performs fresh full scans, and runs `sumsync_engine::plan` with
 /// the mandatory two-pass hash comparison loop (`HashIfAvailable` / `ContentHashAlways`).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_endpoints(
     left: &dyn StorageEndpoint,
     right: &dyn StorageEndpoint,
@@ -58,9 +69,214 @@ pub async fn plan_endpoints(
     let right_caps = right.capabilities();
 
     let (left_scan, right_scan) = tokio::try_join!(left.scan(None), right.scan(None))?;
-    let mut left_snapshot = snapshot_from_scan(left.id(), &left_root, left_scan)?;
-    let mut right_snapshot = snapshot_from_scan(right.id(), &right_root, right_scan)?;
+    let left_full_scan_cursor = match &left_scan {
+        ScanResult::Full { new_cursor, .. } => new_cursor.clone(),
+        ScanResult::Delta(_) => None,
+    };
+    let right_full_scan_cursor = match &right_scan {
+        ScanResult::Full { new_cursor, .. } => new_cursor.clone(),
+        ScanResult::Delta(_) => None,
+    };
+    let left_snapshot = snapshot_from_scan(left.id(), &left_root, left_scan)?;
+    let right_snapshot = snapshot_from_scan(right.id(), &right_root, right_scan)?;
 
+    run_two_pass_planning(
+        left,
+        right,
+        left_snapshot,
+        right_snapshot,
+        left_caps,
+        right_caps,
+        left_root,
+        right_root,
+        baseline,
+        config,
+        plan_now_ms,
+        options,
+        cancel,
+        emitter,
+        false,
+        false,
+        left_full_scan_cursor,
+        right_full_scan_cursor,
+    )
+    .await
+}
+
+/// State-backed, fenced variant of [`plan_endpoints`] used during `sync_endpoints` and conflict
+/// resolution: uses persisted `endpoint_cursors` and `remote_item_index` for delta-capable
+/// endpoints, retries `CursorExpired` (`HTTP 410`) with `scan(None)`, backfills newly moved-in
+/// folders via `enumerate_subtree_by_id`, and commits each delta side in one short SQLite
+/// transaction without holding DB locks across HTTP I/O (`docs/specs/onedrive.md` §5.2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_endpoints_with_state_fenced(
+    store: &Arc<Mutex<StateStore>>,
+    lease_monitor: &LeaseMonitor,
+    left: &dyn StorageEndpoint,
+    right: &dyn StorageEndpoint,
+    baseline: BaselineMap,
+    config: &JobConfig,
+    plan_now_ms: i64,
+    options: PlanOptions,
+    cancel: &CancellationToken,
+    emitter: &EventEmitter,
+) -> Result<PlanOutcome, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let _ = config.validate()?;
+
+    let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let left_caps = left.capabilities();
+    let right_caps = right.capabilities();
+
+    let (left_scanned, right_scanned) = tokio::try_join!(
+        scan_endpoint_with_state_fenced(
+            store,
+            lease_monitor,
+            Side::Left,
+            left,
+            &left_root,
+            &left_caps,
+            plan_now_ms,
+            cancel,
+            emitter,
+        ),
+        scan_endpoint_with_state_fenced(
+            store,
+            lease_monitor,
+            Side::Right,
+            right,
+            &right_root,
+            &right_caps,
+            plan_now_ms,
+            cancel,
+            emitter,
+        ),
+    )?;
+
+    run_two_pass_planning(
+        left,
+        right,
+        left_scanned.snapshot,
+        right_scanned.snapshot,
+        left_caps,
+        right_caps,
+        left_root,
+        right_root,
+        baseline,
+        config,
+        plan_now_ms,
+        options,
+        cancel,
+        emitter,
+        left_scanned.cursor_committed,
+        right_scanned.cursor_committed,
+        left_scanned.full_scan_cursor,
+        right_scanned.full_scan_cursor,
+    )
+    .await
+}
+
+/// Read-only state-backed variant of [`plan_endpoints`] for `sumsync plan` dry-run previews:
+/// merges incremental deltas against persisted `remote_item_index` in memory without mutating SQLite.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_endpoints_with_state_readonly(
+    store: &StateStore,
+    job_id: &str,
+    left: &dyn StorageEndpoint,
+    right: &dyn StorageEndpoint,
+    baseline: BaselineMap,
+    config: &JobConfig,
+    plan_now_ms: i64,
+    options: PlanOptions,
+    cancel: &CancellationToken,
+    emitter: &EventEmitter,
+) -> Result<PlanOutcome, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let _ = config.validate()?;
+
+    let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let left_caps = left.capabilities();
+    let right_caps = right.capabilities();
+
+    let (left_snapshot, right_snapshot) = tokio::try_join!(
+        scan_endpoint_with_state_readonly(
+            store,
+            job_id,
+            Side::Left,
+            left,
+            &left_root,
+            &left_caps,
+            cancel,
+        ),
+        scan_endpoint_with_state_readonly(
+            store,
+            job_id,
+            Side::Right,
+            right,
+            &right_root,
+            &right_caps,
+            cancel,
+        ),
+    )?;
+
+    run_two_pass_planning(
+        left,
+        right,
+        left_snapshot,
+        right_snapshot,
+        left_caps,
+        right_caps,
+        left_root,
+        right_root,
+        baseline,
+        config,
+        plan_now_ms,
+        options,
+        cancel,
+        emitter,
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn run_two_pass_planning(
+    left: &dyn StorageEndpoint,
+    right: &dyn StorageEndpoint,
+    mut left_snapshot: EndpointSnapshot,
+    mut right_snapshot: EndpointSnapshot,
+    left_caps: EndpointCapabilities,
+    right_caps: EndpointCapabilities,
+    left_root: RootInfo,
+    right_root: RootInfo,
+    baseline: BaselineMap,
+    config: &JobConfig,
+    plan_now_ms: i64,
+    options: PlanOptions,
+    cancel: &CancellationToken,
+    emitter: &EventEmitter,
+    left_cursor_committed: bool,
+    right_cursor_committed: bool,
+    left_full_scan_cursor: Option<String>,
+    right_full_scan_cursor: Option<String>,
+) -> Result<PlanOutcome, RunnerError> {
     emitter.emit(ExecutionEvent::ScanProgress {
         side: Side::Left,
         entries_scanned: left_snapshot.entries.len(),
@@ -162,6 +378,10 @@ pub async fn plan_endpoints(
         right_root,
         baseline,
         plan_now_ms,
+        left_cursor_committed,
+        right_cursor_committed,
+        left_full_scan_cursor,
+        right_full_scan_cursor,
     })
 }
 
@@ -279,7 +499,18 @@ pub(crate) fn snapshot_from_scan(
     match scan_result {
         ScanResult::Full { snapshot, .. } => Ok(snapshot),
         ScanResult::Delta(batch) if batch.is_full_reset => {
-            Ok(reconstruct_full_reset_delta(root, batch))
+            let Some(root_id) = root.root_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                if batch.items.is_empty() {
+                    return Ok(EndpointSnapshot {
+                        entries: std::collections::BTreeMap::new(),
+                        issues: batch.issues,
+                    });
+                }
+                return Err(RunnerError::Storage(StorageError::RootUnavailable(
+                    format!("delta endpoint '{endpoint_id}' probe_root returned no root_item_id"),
+                )));
+            };
+            Ok(reconstruct_full_reset_snapshot(root_id, batch))
         }
         ScanResult::Delta(_) => Err(RunnerError::UnsupportedEndpoint(format!(
             "incremental delta scan from '{endpoint_id}' requires remote_item_index merge"
@@ -287,163 +518,9 @@ pub(crate) fn snapshot_from_scan(
     }
 }
 
-fn reconstruct_full_reset_delta(root: &RootInfo, batch: DeltaBatch) -> EndpointSnapshot {
-    let mut issues = batch.issues;
-
-    // Deduplicate per `item_id` keeping the LAST state returned across the feed.
-    let mut active_items: HashMap<String, DeltaItem> = HashMap::with_capacity(batch.items.len());
-    for item in batch.items {
-        if item.deleted || item.metadata.is_none() {
-            active_items.remove(&item.item_id);
-        } else {
-            active_items.insert(item.item_id.clone(), item);
-        }
-    }
-
-    let mut item_ids: Vec<String> = active_items.keys().cloned().collect();
-    item_ids.sort();
-
-    let mut resolved: HashMap<String, Option<RelPath>> = HashMap::with_capacity(active_items.len());
-    let mut visiting: HashSet<String> = HashSet::new();
-    let mut by_path: BTreeMap<RelPath, Vec<&DeltaItem>> = BTreeMap::new();
-
-    for item_id in &item_ids {
-        if let Some(rel_path) = resolve_delta_item_path(
-            item_id,
-            root.root_id.as_deref(),
-            &active_items,
-            &mut resolved,
-            &mut visiting,
-            &mut issues,
-        ) {
-            if let Some(item) = active_items.get(item_id) {
-                by_path.entry(rel_path).or_default().push(item);
-            }
-        }
-    }
-
-    // Process shallowest paths first so any colliding parent directory is registered in
-    // `collided_paths` BEFORE inspecting its descendants (preventing spurious duplicate
-    // `NormalizationCollision` issues for identically-named children inside collided dirs).
-    let mut ordered_paths: Vec<(RelPath, Vec<&DeltaItem>)> = by_path.into_iter().collect();
-    ordered_paths.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
-
-    let mut collided_paths: Vec<RelPath> = Vec::new();
-    let mut entries = BTreeMap::new();
-    for (rel_path, group) in ordered_paths {
-        if collided_paths.iter().any(|c| rel_path.is_descendant_of(c)) {
-            continue;
-        }
-        if group.len() > 1 {
-            let mut raw_names: Vec<String> = group.iter().map(|it| it.name.clone()).collect();
-            raw_names.sort();
-            issues.push(ScanIssue::NormalizationCollision {
-                normalized_path: rel_path.clone(),
-                raw_names,
-            });
-            collided_paths.push(rel_path);
-            continue;
-        }
-        let item = group[0];
-        let Some(meta) = &item.metadata else {
-            continue;
-        };
-        entries.insert(
-            rel_path.clone(),
-            FileEntry {
-                path: rel_path,
-                kind: meta.kind,
-                size: meta.size,
-                mtime_ms: meta.mtime_ms,
-                file_id: meta.file_id.clone(),
-                etag: meta.etag.clone(),
-                ctag: meta.ctag.clone(),
-                hash: meta.hash.clone(),
-                symlink_target: meta.symlink_target.clone(),
-                unix_mode: meta.unix_mode,
-            },
-        );
-    }
-
-    EndpointSnapshot { entries, issues }
-}
-
-fn resolve_delta_item_path(
-    item_id: &str,
-    root_id: Option<&str>,
-    active_items: &HashMap<String, DeltaItem>,
-    resolved: &mut HashMap<String, Option<RelPath>>,
-    visiting: &mut HashSet<String>,
-    issues: &mut Vec<ScanIssue>,
-) -> Option<RelPath> {
-    if root_id == Some(item_id) {
-        return None;
-    }
-    if let Some(cached) = resolved.get(item_id) {
-        return cached.clone();
-    }
-    if !visiting.insert(item_id.to_owned()) {
-        resolved.insert(item_id.to_owned(), None);
-        return None;
-    }
-
-    let result = (|| {
-        let item = active_items.get(item_id)?;
-
-        // Resolve the parent chain up to `root_id` FIRST so out-of-scope, ancestor, or cyclic
-        // items (e.g., drive root above a subfolder sync root with an empty/special name) are
-        // cleanly ignored without emitting spurious blocking `ScanIssue::InvalidLocalPath`.
-        let parent_rel: Option<RelPath> = if item.parent_id.as_deref() == root_id {
-            None
-        } else {
-            let parent_id = item.parent_id.as_deref()?;
-            let parent_item = active_items.get(parent_id)?;
-            if parent_item
-                .metadata
-                .as_ref()
-                .is_none_or(|meta| meta.kind != EntryKind::Directory)
-            {
-                return None;
-            }
-            Some(resolve_delta_item_path(
-                parent_id,
-                root_id,
-                active_items,
-                resolved,
-                visiting,
-                issues,
-            )?)
-        };
-
-        let seg_rel = match RelPath::from_segments([item.name.as_str()]) {
-            Ok(seg) => seg,
-            Err(err) => {
-                let raw_path = match &parent_rel {
-                    Some(p) => format!("{p}/{}", item.name),
-                    None => item.name.clone(),
-                };
-                issues.push(ScanIssue::InvalidLocalPath {
-                    raw_path,
-                    reason: err.to_string(),
-                });
-                return None;
-            }
-        };
-
-        Some(match parent_rel {
-            Some(p) => p.join_path(&seg_rel),
-            None => seg_rel,
-        })
-    })();
-
-    visiting.remove(item_id);
-    resolved.insert(item_id.to_owned(), result.clone());
-    result
-}
-
 #[cfg(test)]
 mod tests {
-    use sumsync_model::RemoteItemMetadata;
+    use sumsync_model::{DeltaBatch, DeltaItem, EntryKind, RemoteItemMetadata};
 
     use super::*;
 

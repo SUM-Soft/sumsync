@@ -276,6 +276,13 @@ impl StorageEndpoint for CountingEndpoint {
         self.inner.scan(cursor).await
     }
 
+    async fn enumerate_subtree_by_id(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<sumsync_model::DeltaItem>, StorageError> {
+        self.inner.enumerate_subtree_by_id(item_id).await
+    }
+
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         self.inner.stat(path).await
     }
@@ -470,6 +477,33 @@ impl StorageEndpoint for PreHashedMemoryEndpoint {
                 Ok(ScanResult::Delta(batch))
             }
         }
+    }
+
+    async fn enumerate_subtree_by_id(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<sumsync_model::DeltaItem>, StorageError> {
+        let mut items = self.inner.enumerate_subtree_by_id(item_id).await?;
+        let snap = self.inner.snapshot()?;
+        let mut hash_by_id: HashMap<String, ContentHash> = HashMap::new();
+        for (path, entry) in &snap.entries {
+            if entry.kind == EntryKind::File {
+                if let Some(ref fid) = entry.file_id {
+                    let bytes = read_all_bytes(self.inner.as_ref(), path).await;
+                    hash_by_id.insert(fid.clone(), compute_bytes_hash(&bytes, self.scan_hash_alg));
+                }
+            }
+        }
+        for item in &mut items {
+            if let Some(ref mut meta) = item.metadata {
+                if meta.kind == EntryKind::File {
+                    if let Some(h) = hash_by_id.get(&item.item_id) {
+                        meta.hash = Some(h.clone());
+                    }
+                }
+            }
+        }
+        Ok(items)
     }
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
@@ -706,6 +740,13 @@ impl StorageEndpoint for PauseableEndpoint {
             self.trigger_pause().await;
         }
         res
+    }
+
+    async fn enumerate_subtree_by_id(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<sumsync_model::DeltaItem>, StorageError> {
+        self.inner.enumerate_subtree_by_id(item_id).await
     }
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {

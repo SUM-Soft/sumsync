@@ -18,6 +18,7 @@
 
 pub mod conflicts;
 pub mod crypto;
+pub mod delta;
 pub mod endpoint_config;
 pub mod error;
 pub mod events;
@@ -45,6 +46,7 @@ pub use crypto::{
     AdoptedUploadSession, CryptoError, EnvelopeHeader, UPLOAD_SESSION_KEYRING_SECRET_KEY,
     UploadSessionCipher,
 };
+pub use delta::{DeltaMergeResult, IndexedRemoteItem, PreparedDeltaMerge, prepare_delta_merge};
 pub use endpoint_config::EndpointConfig;
 pub use error::RunnerError;
 pub use events::{EventCallback, EventEmitter};
