@@ -13,12 +13,14 @@ authors.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+keyring.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 sumsync-model = { path = "../sumsync-model" }
 thiserror.workspace = true
 tokio.workspace = true
 unicode-normalization.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

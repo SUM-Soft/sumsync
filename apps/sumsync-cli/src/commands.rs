@@ -3,32 +3,46 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
     FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode, VersioningPolicy,
 };
+use sumsync_onedrive::{
+    OAuthClient, OAuthConfig, OAuthTokenProvider, OneDriveAuthError, is_headless_environment,
+    refresh_token_secret_key, validate_account_name,
+};
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
-    ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, list_job_conflicts,
-    list_job_versions, plan_job, resolve_job, resolve_job_conflicts, restore_job_version, sync_job,
+    ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, VaultError,
+    list_job_conflicts, list_job_versions, plan_job, resolve_job, resolve_job_conflicts,
+    restore_job_version, sync_job,
 };
 use sumsync_state::{NewJob, RunStatus, StateError, StateStore};
+use sumsync_storage::StorageError;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth_store::{
+    AuthAccountMetadata, PROVIDER_ONEDRIVE, load_accounts, remove_account, resolve_secret_store,
+    try_open_browser, upsert_account,
+};
 use crate::cli::{
-    AuditArgs, Command, ConflictsCommand, ConflictsListArgs, ConflictsResolveArgs, JobCommand,
-    JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs, JobUpdateArgs, PlanArgs, SyncArgs,
-    VersionsCommand, VersionsListArgs, VersionsRestoreArgs, parse_versioning_spec,
+    AuditArgs, AuthCommand, AuthLoginOnedriveArgs, AuthLoginProvider, AuthLogoutOnedriveArgs,
+    AuthLogoutProvider, AuthStatusArgs, Command, ConflictsCommand, ConflictsListArgs,
+    ConflictsResolveArgs, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
+    JobUpdateArgs, PlanArgs, SyncArgs, VersionsCommand, VersionsListArgs, VersionsRestoreArgs,
+    parse_versioning_spec,
 };
 use crate::format::{
-    AuditJournalRow, AuditReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
-    format_audit_report, format_conflict_list, format_conflict_resolve, format_execution_event,
-    format_job_delete, format_job_list, format_job_show, format_plan_report, format_sync_outcome,
-    format_version_list, format_version_restore, summarize_plan,
+    AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
+    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
+    format_audit_report, format_auth_login, format_auth_logout, format_auth_status,
+    format_conflict_list, format_conflict_resolve, format_execution_event, format_job_delete,
+    format_job_list, format_job_show, format_plan_report, format_sync_outcome, format_version_list,
+    format_version_restore, summarize_plan,
 };
 
 /// Typed errors surfaced by CLI command handlers.
@@ -60,6 +74,15 @@ pub enum CliError {
 
     #[error(transparent)]
     State(#[from] StateError),
+
+    #[error(transparent)]
+    Auth(#[from] OneDriveAuthError),
+
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+
+    #[error(transparent)]
+    Vault(#[from] VaultError),
 
     #[error("JSON formatting error: {0}")]
     Json(#[from] serde_json::Error),
@@ -96,6 +119,19 @@ pub async fn dispatch(
             VersionsCommand::Restore(args) => {
                 cmd_versions_restore(state_db_path, args, cancel).await
             }
+        },
+        Command::Auth { action } => match action {
+            AuthCommand::Login { provider } => match provider {
+                AuthLoginProvider::Onedrive(args) => {
+                    cmd_auth_login_onedrive(state_db_path, args, cancel).await
+                }
+            },
+            AuthCommand::Logout { provider } => match provider {
+                AuthLogoutProvider::Onedrive(args) => {
+                    cmd_auth_logout_onedrive(state_db_path, &args).await
+                }
+            },
+            AuthCommand::Status(args) => cmd_auth_status(state_db_path, &args).await,
         },
     }
 }
@@ -1050,6 +1086,248 @@ async fn cmd_versions_restore(
         Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
     } else {
         Ok(format_version_restore(&outcome))
+    }
+}
+
+async fn cmd_auth_login_onedrive(
+    state_db_path: &Path,
+    args: AuthLoginOnedriveArgs,
+    cancel: CancellationToken,
+) -> Result<String, CliError> {
+    validate_account_name(&args.name)?;
+    if args.timeout_secs == 0 {
+        return Err(CliError::Usage(
+            "--timeout-secs must be at least 1 second".to_owned(),
+        ));
+    }
+
+    let mut config = OAuthConfig::personal()
+        .with_tenant(&args.tenant)
+        .with_callback_timeout(Duration::from_secs(args.timeout_secs));
+    if let Some(client_id) = &args.client_id {
+        config = config.with_client_id(client_id);
+    }
+    if let Some(authority_url) = &args.authority_url {
+        config = config.with_authority_base_url(authority_url);
+    }
+    config.validate()?;
+
+    // Open and validate the target SecretStore BEFORE starting interactive sign-in.
+    let resolved_store = resolve_secret_store(
+        state_db_path,
+        args.vault.as_deref(),
+        args.keyfile.as_deref(),
+    )?;
+
+    let oauth = OAuthClient::new(config.clone())?;
+    let (flow_name, tokens) =
+        run_onedrive_oauth_flow(&oauth, args.device_code, args.no_browser, cancel).await?;
+
+    let access_token_expires_at_ms = tokens.expires_at_ms;
+    let granted_scopes = tokens
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || config.scopes.clone(),
+            |raw| raw.split_whitespace().map(str::to_owned).collect(),
+        );
+
+    let provider = OAuthTokenProvider::new(&args.name, oauth, Arc::clone(&resolved_store.store))?;
+    provider.store_initial_tokens(tokens).await?;
+
+    let metadata = AuthAccountMetadata {
+        name: args.name.clone(),
+        provider: PROVIDER_ONEDRIVE.to_owned(),
+        tenant: config.tenant.clone(),
+        client_id: config.client_id.clone(),
+        authority_url: config.normalized_authority_base().to_owned(),
+        scopes: granted_scopes.clone(),
+        secret_backend: resolved_store.backend_name.to_owned(),
+        last_authenticated_at_ms: current_unix_ms(),
+        access_token_expires_at_ms,
+    };
+    upsert_account(state_db_path, metadata)?;
+
+    let report = AuthLoginReport {
+        provider: PROVIDER_ONEDRIVE.to_owned(),
+        account_name: args.name,
+        flow: flow_name.to_owned(),
+        tenant: config.tenant,
+        client_id: config.client_id,
+        scopes: granted_scopes,
+        secret_backend: resolved_store.backend_name.to_owned(),
+        authenticated: true,
+        access_token_expires_at_ms,
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_auth_login(&report))
+    }
+}
+
+async fn run_onedrive_oauth_flow(
+    oauth: &OAuthClient,
+    force_device_code: bool,
+    no_browser: bool,
+    cancel: CancellationToken,
+) -> Result<(&'static str, sumsync_onedrive::OAuthTokenSet), CliError> {
+    let headless = is_headless_environment();
+    if force_device_code || headless {
+        if !force_device_code && headless {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "Headless environment detected; selecting OAuth 2.0 Device Code Flow."
+            );
+            let _ = stderr.flush();
+        }
+        let tokens = oauth
+            .login_device_code(cancel, |challenge| {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "{}", challenge.display_instructions());
+                let _ = writeln!(stderr, "  Verification URL: {}", challenge.verification_uri);
+                let _ = writeln!(stderr, "  User code:        {}", challenge.user_code);
+                let _ = writeln!(stderr, "Waiting for authorization...");
+                let _ = stderr.flush();
+            })
+            .await
+            .map_err(map_auth_cancel)?;
+        Ok(("device_code", tokens))
+    } else {
+        let tokens = oauth
+            .login_pkce(cancel, |authorize_url| {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "Open the following URL in your browser to sign in to OneDrive:"
+                );
+                let _ = writeln!(stderr, "  {authorize_url}");
+                if !no_browser && !try_open_browser(authorize_url) {
+                    let _ = writeln!(
+                        stderr,
+                        "Could not open browser automatically; please open the URL above manually."
+                    );
+                }
+                let _ = writeln!(stderr, "Waiting for loopback OAuth callback...");
+                let _ = stderr.flush();
+            })
+            .await
+            .map_err(map_auth_cancel)?;
+        Ok(("pkce", tokens))
+    }
+}
+
+async fn cmd_auth_logout_onedrive(
+    state_db_path: &Path,
+    args: &AuthLogoutOnedriveArgs,
+) -> Result<String, CliError> {
+    let secret_key = refresh_token_secret_key(&args.name)?;
+    let resolved_store = resolve_secret_store(
+        state_db_path,
+        args.vault.as_deref(),
+        args.keyfile.as_deref(),
+    )?;
+
+    let token_removed = resolved_store
+        .store
+        .get_secret(&secret_key)
+        .await?
+        .is_some();
+    resolved_store.store.delete_secret(&secret_key).await?;
+    let metadata_removed = remove_account(state_db_path, PROVIDER_ONEDRIVE, &args.name)?;
+
+    let report = AuthLogoutReport {
+        provider: PROVIDER_ONEDRIVE.to_owned(),
+        account_name: args.name.clone(),
+        secret_backend: resolved_store.backend_name.to_owned(),
+        token_removed,
+        metadata_removed,
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_auth_logout(&report))
+    }
+}
+
+async fn cmd_auth_status(state_db_path: &Path, args: &AuthStatusArgs) -> Result<String, CliError> {
+    if let Some(name) = &args.name {
+        validate_account_name(name)?;
+    }
+
+    let mut accounts = load_accounts(state_db_path)?;
+    if let Some(provider_filter) = &args.provider {
+        accounts.retain(|a| a.provider.eq_ignore_ascii_case(provider_filter));
+    }
+    if let Some(name_filter) = &args.name {
+        accounts.retain(|a| a.name == *name_filter);
+    }
+
+    let (secret_backend, store_opt, mut store_error) = match resolve_secret_store(
+        state_db_path,
+        args.vault.as_deref(),
+        args.keyfile.as_deref(),
+    ) {
+        Ok(resolved) => (resolved.backend_name.to_owned(), Some(resolved.store), None),
+        Err(err) => ("unavailable".to_owned(), None, Some(err.to_string())),
+    };
+
+    let mut statuses = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+        let (authenticated, token_status) = if let Some(store) = &store_opt {
+            match refresh_token_secret_key(&acc.name) {
+                Ok(key) => match store.get_secret(&key).await {
+                    Ok(Some(_)) => (true, "authenticated".to_owned()),
+                    Ok(None) => (false, "missing_token".to_owned()),
+                    Err(err) => {
+                        if store_error.is_none() {
+                            store_error = Some(err.to_string());
+                        }
+                        (false, "store_unavailable".to_owned())
+                    }
+                },
+                Err(_) => (false, "invalid_account".to_owned()),
+            }
+        } else {
+            (false, "store_unavailable".to_owned())
+        };
+
+        statuses.push(AuthAccountStatus {
+            provider: acc.provider,
+            name: acc.name,
+            tenant: acc.tenant,
+            client_id: acc.client_id,
+            scopes: acc.scopes,
+            secret_backend: acc.secret_backend,
+            token_status,
+            authenticated,
+            last_authenticated_at_ms: acc.last_authenticated_at_ms,
+            access_token_expires_at_ms: acc.access_token_expires_at_ms,
+        });
+    }
+
+    let report = AuthStatusReport {
+        secret_backend,
+        secret_store_error: store_error,
+        accounts: statuses,
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_auth_status(&report))
+    }
+}
+
+fn map_auth_cancel(err: OneDriveAuthError) -> CliError {
+    match err {
+        OneDriveAuthError::Cancelled => CliError::Cancelled,
+        other => CliError::Auth(other),
     }
 }
 

@@ -39,6 +39,9 @@ sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-i
 # Authenticate Microsoft account (v0.3+: PKCE or --device-code)
 sumsync auth login onedrive --name home
 sumsync auth login onedrive --name work --tenant <tenant-id> --client-id <optional-byo-id>
+sumsync auth login onedrive --name server --device-code
+sumsync auth status [--name <name>] [--provider onedrive] [--json]
+sumsync auth logout onedrive --name home [--json]
 
 # Daemon mode (runs scheduled & real-time jobs; systemd-ready)
 sumsync daemon --config ~/.config/sumsync/config.toml
@@ -238,5 +241,24 @@ sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-i
     - `preserved_existing_path`: relative path inside `<version_folder>` or `null`
     - `original_snapshot_intact`: boolean (`true`)
   - Exits `0` on successful verified restore; exits non-zero on invalid flags/paths, `JobNotFound`, `VersionNotFound`, `AmbiguousVersionSide`, `AmbiguousVersionSelection`, `DestinationExists`, `UnsupportedSnapshotKind`, `JobAlreadyRunning`, `JobLocked`, containment/case-aliasing rejection, cancellation, or storage/verification failure.
+
+### 11.5 OneDrive Authentication (`sumsync auth login` / `logout` / `status`)
+
+```bash
+sumsync auth login onedrive [--name <name>] [--tenant <tenant>] [--client-id <client-id>] [--device-code] [--no-browser] [--timeout-secs <secs>] [--authority-url <url>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync auth logout onedrive [--name <name>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync auth status [--name <name>] [--provider <provider>] [--vault <path>] [--keyfile <path>] [--json]
+```
+
+- **Flow Selection:**
+  - Desktop environments default to **OAuth 2.0 Authorization Code + PKCE (`S256`)** with a single-shot loopback listener (`http://127.0.0.1:<ephemeral_port>/callback`), strict constant-time `state` validation, and bounded callback timeout (`--timeout-secs`, default 300s).
+  - Passing `--device-code`, OR running in a headless environment (`SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` on any OS, or Linux/Unix without `DISPLAY` or `WAYLAND_DISPLAY`), automatically selects **OAuth 2.0 Device Code Flow** (`POST /{tenant}/oauth2/v2.0/devicecode`), displaying `verification_uri` + `user_code` on `stderr` and polling while honoring `interval`, `authorization_pending`, `slow_down` (`+5s`), and `expired_token`.
+- **Least-Privilege Scopes & Authority Flexibility:**
+  - Defaults to Personal OneDrive (`--tenant consumers`, SUMsoft multi-tenant App ID) requesting ONLY `offline_access` and `Files.ReadWrite` (rejecting `.All` scopes on `consumers`).
+  - Supports `--tenant common`, `--tenant organizations`, explicit Entra tenant IDs/domains, and BYO `--client-id` (`SUMSYNC_ONEDRIVE_CLIENT_ID`).
+- **Secret Store & Non-Secret Registry Split:**
+  - Refresh tokens are persisted exclusively in the active `SecretStore` under `sumsync:onedrive:refresh_token:v1:<name>`: `EncryptedFileSecretStore` (`vault.ssv`) when `--keyfile`, `$SUMSYNC_KEYFILE`, or `$CREDENTIALS_DIRECTORY/sumsync-vault-key` is configured, or `OsKeyringSecretStore` otherwise.
+  - Only non-secret account metadata (`name`, `provider`, `tenant`, `client_id`, `authority_url`, `scopes`, `secret_backend`, `last_authenticated_at_ms`, `access_token_expires_at_ms`) is persisted atomically in owner-only `<state_dir>/accounts.json` — ZERO tokens ever appear in `accounts.json`, SQLite job tables, stdout, stderr, or logs.
+- **Actionable Diagnostics:** Distinguishes `AADSTS65001` / `consent_required` (missing consent -> tenant admin approval or BYO `--client-id`/`--tenant`), `AADSTS50105` (user not assigned to enterprise app -> ask IT admin for assignment), and `invalid_grant` (expired/revoked grant -> re-login via `sumsync auth login onedrive`).
 
 

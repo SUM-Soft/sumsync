@@ -33,7 +33,11 @@
        - Algorithm: `ChaCha20-Poly1305` (256-bit derived master key).
        - **Mandatory Associated Data (AAD):** the 9-byte versioned header `magic || version` (`"SSVAULT1" || 0x01`), authenticating both magic and format version against tampering.
        - Stores encrypted `SecretStore` key-value entries, including persistent `UploadSessionCipher` keyring serialization under key `sumsync:upload_session_keyring:v1`.
-   - **Deferred to `v0.3`:** OS keyring (`keyring` crate) primary backend wiring, interactive Argon2id passphrase prompting/unlock when no OS keyring is available, and `sumsync auth` / `sumsync daemon` CLI subcommands (wired when `sumsync-onedrive` introduces live OAuth tokens and resumable upload sessions).
+   - **OS Keyring Backend (`v0.3`, `sumsync-storage` `OsKeyringSecretStore`):**
+     - Implements `sumsync_storage::SecretStore` backed by the native platform keyring (`keyring` crate: Windows Credential Manager via `windows-native`, macOS Keychain via `apple-native`, and Linux Freedesktop Secret Service via pure-Rust D-Bus `async-secret-service` + `crypto-rust` with zero OpenSSL/`libdbus` C dependencies).
+     - Runs blocking OS keyring operations on Tokio's blocking thread pool (`spawn_blocking`) serialized per store instance, stores raw UTF-8 secret bytes (`set_secret`/`get_secret` to maximize Windows Credential Manager's 2,560-byte blob limit), zeroizes transient byte buffers via `Zeroizing`, and never exposes raw secret bytes in errors or `Debug`.
+     - Used by default on desktop environments when neither `--keyfile` nor `$CREDENTIALS_DIRECTORY/<name>` / `$SUMSYNC_KEYFILE` is configured; on headless systems without a desktop keyring (`NoStorageAccess`), surfaces actionable guidance to configure the encrypted local vault.
+   - **Deferred to later `v0.3`+ milestones:** Interactive Argon2id passphrase prompting/unlock when no OS keyring is available and `sumsync daemon` CLI subcommands.
 3. **Formal AEAD Envelope for `transfer_journal.upload_session_url_enc`:**
    - Algorithm: `ChaCha20-Poly1305` (256-bit key stored in OS keyring / headless vault).
    - Binary envelope layout:

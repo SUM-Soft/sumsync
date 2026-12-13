@@ -15,16 +15,22 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sumsync-engine = { path = "../../crates/sumsync-engine" }
 sumsync-model = { path = "../../crates/sumsync-model" }
+sumsync-onedrive = { path = "../../crates/sumsync-onedrive" }
 sumsync-runner = { path = "../../crates/sumsync-runner" }
 sumsync-state = { path = "../../crates/sumsync-state" }
+sumsync-storage = { path = "../../crates/sumsync-storage" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
 
 [lints]
 workspace = true

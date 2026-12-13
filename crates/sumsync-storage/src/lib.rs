@@ -20,7 +20,7 @@ pub use error::StorageError;
 pub use hash::{ContentHasher, QuickXorHasher, Sha256Hasher, compute_bytes_hash};
 pub use local::{LocalEndpoint, LockRetryConfig};
 pub use memory::MemoryEndpoint;
-pub use secret::{MemorySecretStore, SecretStore};
+pub use secret::{DEFAULT_KEYRING_SERVICE, MemorySecretStore, OsKeyringSecretStore, SecretStore};
 pub use temp::{
     CASE_PREFIX, SWAP_PREFIX, TMP_PREFIX, case_file_name, is_matching_temp_file, job_prefix,
     swap_file_name, temp_file_name,

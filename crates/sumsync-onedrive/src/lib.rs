@@ -10,6 +10,7 @@
 //! (`HashStrength::ProviderChecksum`). It must never be presented or relied upon as a
 //! cryptographic integrity proof.
 
+pub mod auth;
 pub mod endpoint;
 pub mod error;
 pub mod http;
@@ -18,6 +19,17 @@ pub mod quickxor;
 pub mod retry;
 pub mod validate;
 
+pub use auth::{
+    Clock, DEFAULT_AUTHORITY_BASE_URL, DEFAULT_DEVICE_POLL_INTERVAL, DEFAULT_ONEDRIVE_SCOPES,
+    DEFAULT_PKCE_CALLBACK_TIMEOUT, DEFAULT_REFRESH_SKEW, DEFAULT_SUMSOFT_CLIENT_ID,
+    DeviceCodeChallenge, ManualClock, OAuthClient, OAuthConfig, OAuthErrorResponse,
+    OAuthTokenProvider, OAuthTokenSet, ONEDRIVE_REFRESH_TOKEN_KEY_PREFIX, OneDriveAuthError,
+    PkceAuthSession, PkceCallbackResult, PkceChallenge, SCOPE_FILES_READWRITE,
+    SCOPE_OFFLINE_ACCESS, SLOW_DOWN_INCREMENT, SystemClock, TENANT_COMMON, TENANT_CONSUMERS,
+    TENANT_ORGANIZATIONS, classify_oauth_error, classify_oauth_error_response,
+    compute_s256_challenge, is_headless_environment, is_headless_environment_with_env,
+    refresh_token_secret_key, validate_account_name,
+};
 pub use endpoint::{OneDriveEndpoint, OneDriveEndpointConfig, onedrive_personal_capabilities};
 pub use error::{
     GraphErrorBody, GraphErrorEnvelope, GraphInnerError, map_graph_error, parse_graph_error_body,

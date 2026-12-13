@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Headless CLI frontend (`sumsync`) for **SumSync** (`docs/specs/cli.md`).
 
+mod auth_store;
 mod cli;
 mod commands;
 mod format;
