@@ -12,8 +12,8 @@ use sumsync_model::{
 };
 use sumsync_onedrive::{
     GraphClientConfig, OAuthClient, OAuthConfig, OAuthTokenProvider, OneDriveAuthError,
-    OneDriveEndpoint, OneDriveEndpointConfig, is_headless_environment, refresh_token_secret_key,
-    validate_account_name, validate_onedrive_path,
+    OneDriveEndpoint, OneDriveEndpointConfig, SCOPE_OFFLINE_ACCESS, is_headless_environment,
+    refresh_token_secret_key, validate_account_name, validate_onedrive_path,
 };
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
@@ -1466,6 +1466,16 @@ fn build_single_endpoint(
                 .with_authority_base_url(&meta.authority_url);
             if !meta.scopes.is_empty() {
                 oauth_cfg.scopes.clone_from(&meta.scopes);
+            }
+            // Microsoft Entra ID v2.0 omits `offline_access` from token response `scope` claims
+            // persisted in `accounts.json`; always retain `offline_access` on refresh requests so
+            // refresh-token rotation works on real Personal OneDrive accounts.
+            if !oauth_cfg
+                .scopes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(SCOPE_OFFLINE_ACCESS))
+            {
+                oauth_cfg.scopes.insert(0, SCOPE_OFFLINE_ACCESS.to_owned());
             }
             oauth_cfg.validate()?;
 

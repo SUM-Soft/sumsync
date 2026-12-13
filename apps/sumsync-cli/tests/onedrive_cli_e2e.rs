@@ -82,7 +82,8 @@ impl OneDriveCliTestEnv {
                 "tenant": "consumers",
                 "client_id": "72e8a092-6b02-481d-a718-93d832dfde33",
                 "authority_url": authority_origin,
-                "scopes": ["offline_access", "Files.ReadWrite"],
+                // Simulate real Microsoft Entra ID v2.0 token response `scope` claim, which omits `offline_access`.
+                "scopes": ["Files.ReadWrite"],
                 "secret_backend": "encrypted-vault",
                 "last_authenticated_at_ms": 1_700_000_000_000i64,
                 "access_token_expires_at_ms": 1_700_000_000_000i64
@@ -219,6 +220,19 @@ async fn cli_onedrive_job_create_plan_dry_run_sync_and_conflict_resolve_e2e() {
     assert_eq!(plan_json["summary"]["copies"], 3);
     assert!(!plan_stdout.contains(access_secret));
     assert!(!plan_stdout.contains(refresh_secret));
+
+    // Verify refresh-token exchange sent `offline_access` even though `accounts.json` only
+    // persisted Microsoft Entra ID's echoed `["Files.ReadWrite"]` scope claim.
+    let token_reqs = identity.recorded_requests();
+    assert!(
+        token_reqs.iter().any(|r| {
+            let body = r.body_text();
+            body.contains("grant_type=refresh_token")
+                && body.contains("offline_access")
+                && body.contains("Files.ReadWrite")
+        }),
+        "expected refresh_token request to include offline_access + Files.ReadWrite; got: {token_reqs:?}"
+    );
 
     // 5. `sumsync sync --dry-run` (human-readable preview, mutates nothing!)
     let dry_out = env
