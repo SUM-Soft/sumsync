@@ -34,7 +34,9 @@ use crate::endpoint_config::EndpointConfig;
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
 use crate::lock::{FencedJobLock, LeaseMonitor, current_unix_ms};
-use crate::planner::{PlanOutcome, plan_endpoints};
+use crate::planner::{
+    PlanOutcome, plan_endpoints_with_state_fenced, plan_endpoints_with_state_readonly,
+};
 use crate::reconcile::{is_swap_temp_path, reconcile_startup_state};
 use crate::stream::{HashingProgressStream, StreamHashState};
 use crate::versioning::{ActiveVersioning, move_to_version_folder, prune_local_version_root};
@@ -171,7 +173,9 @@ pub async fn plan_job(
     let baseline = store.load_baseline(&job.job_id)?;
     let now_ms = current_unix_ms();
 
-    let outcome = plan_endpoints(
+    let outcome = plan_endpoints_with_state_readonly(
+        store,
+        &job.job_id,
         left.as_ref(),
         right.as_ref(),
         baseline,
@@ -383,8 +387,11 @@ async fn run_under_lease(
         guard.load_baseline(&job.job_id)?
     };
 
-    // Phase 1 + 2: Fresh scan & two-pass hash comparison loop strictly under the job lock.
-    let plan_res = plan_endpoints(
+    // Phase 1 + 2: Fresh scan (with DAG-clean delta merge & cursor recovery) + two-pass hash
+    // comparison loop strictly under the job lock.
+    let plan_res = plan_endpoints_with_state_fenced(
+        store,
+        lease_monitor,
         left.as_ref(),
         right.as_ref(),
         baseline,
@@ -511,12 +518,17 @@ pub(crate) async fn execute_plan_under_lease(
         safety_violations: diff_plan.safety_violations.len(),
     });
 
-    // Record endpoint root fingerprints / full-scan timestamps.
+    // Record endpoint root fingerprints / full-scan timestamps for sides not already
+    // atomically committed during delta merge.
     record_endpoint_cursors(
         store,
         lease_monitor,
         &plan_outcome.left_root,
+        plan_outcome.left_cursor_committed,
+        plan_outcome.left_full_scan_cursor.as_deref(),
         &plan_outcome.right_root,
+        plan_outcome.right_cursor_committed,
+        plan_outcome.right_full_scan_cursor.as_deref(),
         run_started_ms,
         &options.emitter,
     )?;
@@ -3681,23 +3693,49 @@ fn abort_unplanned_prior_resumable_ops(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_endpoint_cursors(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
     left_root: &sumsync_model::RootInfo,
+    left_already_committed: bool,
+    left_full_scan_cursor: Option<&str>,
     right_root: &sumsync_model::RootInfo,
+    right_already_committed: bool,
+    right_full_scan_cursor: Option<&str>,
     now_ms: i64,
     emitter: &EventEmitter,
 ) -> Result<(), RunnerError> {
+    if left_already_committed && right_already_committed {
+        return Ok(());
+    }
     lease_monitor.verify(store, emitter)?;
     let lease = lease_monitor.lease();
     let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-    for (side, root) in [(Side::Left, left_root), (Side::Right, right_root)] {
+    for (side, root, already_committed, full_cursor) in [
+        (
+            Side::Left,
+            left_root,
+            left_already_committed,
+            left_full_scan_cursor,
+        ),
+        (
+            Side::Right,
+            right_root,
+            right_already_committed,
+            right_full_scan_cursor,
+        ),
+    ] {
+        if already_committed {
+            continue;
+        }
         let existing = guard.get_endpoint_cursor(&lease.job_id, side)?;
         let cursor = EndpointCursor {
             job_id: lease.job_id.clone(),
             side,
-            delta_cursor: existing.and_then(|c| c.delta_cursor),
+            delta_cursor: full_cursor
+                .map(str::to_owned)
+                .or_else(|| existing.and_then(|c| c.delta_cursor)),
             root_item_id: root.root_id.clone(),
             root_fingerprint: Some(root.fingerprint.clone()),
             last_full_scan_ms: Some(now_ms),

@@ -1,8 +1,10 @@
-//! `OneDriveEndpoint` skeleton implementing [`StorageEndpoint`] (`docs/specs/onedrive.md` §5.2).
+//! `OneDriveEndpoint` implementing [`StorageEndpoint`] (`docs/specs/onedrive.md` §5.2).
 //!
-//! Step 6a implements [`StorageEndpoint::id`], [`StorageEndpoint::capabilities`] (OneDrive
-//! Personal preset), and [`StorageEndpoint::probe_root`] (drive + root item fingerprint).
-//! Remaining operations are stubbed with [`StorageError::Unsupported`] for milestones 6c–#65.
+//! Implements [`StorageEndpoint::id`], [`StorageEndpoint::capabilities`],
+//! [`StorageEndpoint::probe_root`], DAG-clean [`StorageEndpoint::scan`] (`/delta`),
+//! [`StorageEndpoint::enumerate_subtree_by_id`], and [`StorageEndpoint::stat`].
+//! Remaining transfer/mutation operations are stubbed with [`StorageError::Unsupported`] for
+//! milestones 6d–6e.
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -20,6 +22,7 @@ use sumsync_storage::{
     StorageError, WriteReceipt,
 };
 
+use crate::delta::{enumerate_subtree, scan_delta, stat_path};
 use crate::http::{AccessTokenProvider, GraphClient, GraphClientConfig, GraphRequest};
 use crate::retry::Sleeper;
 use crate::validate::{utf16_len, validate_onedrive_path};
@@ -296,19 +299,20 @@ impl StorageEndpoint for OneDriveEndpoint {
         })
     }
 
-    async fn scan(&self, _cursor: Option<&str>) -> Result<ScanResult, StorageError> {
-        Err(self.unsupported("scan"))
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        let batch = scan_delta(&self.client, &drive_prefix, cursor).await?;
+        Ok(ScanResult::Delta(batch))
     }
 
-    async fn enumerate_subtree_by_id(
-        &self,
-        _item_id: &str,
-    ) -> Result<Vec<DeltaItem>, StorageError> {
-        Err(self.unsupported("enumerate_subtree_by_id"))
+    async fn enumerate_subtree_by_id(&self, item_id: &str) -> Result<Vec<DeltaItem>, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        enumerate_subtree(&self.client, &drive_prefix, item_id).await
     }
 
-    async fn stat(&self, _path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
-        Err(self.unsupported("stat"))
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        stat_path(&self.client, &drive_prefix, self.root_path.as_ref(), path).await
     }
 
     async fn read_stream(

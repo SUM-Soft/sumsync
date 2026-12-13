@@ -1038,18 +1038,6 @@ async fn onedrive_endpoint_remaining_operations_are_stubbed() {
     let sample = rel("file.txt");
     let absent = ExpectedEntryState::absent();
     assert!(matches!(
-        endpoint.scan(None).await,
-        Err(StorageError::Unsupported { op, .. }) if op == "scan"
-    ));
-    assert!(matches!(
-        endpoint.enumerate_subtree_by_id("id-1").await,
-        Err(StorageError::Unsupported { op, .. }) if op == "enumerate_subtree_by_id"
-    ));
-    assert!(matches!(
-        endpoint.stat(&sample).await,
-        Err(StorageError::Unsupported { op, .. }) if op == "stat"
-    ));
-    assert!(matches!(
         endpoint.read_stream(&sample, 0).await,
         Err(StorageError::Unsupported { op, .. }) if op == "read_stream"
     ));

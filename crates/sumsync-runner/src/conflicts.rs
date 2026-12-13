@@ -27,7 +27,7 @@ use crate::executor::{
     execute_plan_under_lease, finalize_run_record, format_safety_violation, resolve_job,
 };
 use crate::lock::{FencedJobLock, LeaseMonitor, current_unix_ms};
-use crate::planner::{plan_conflict_resolution_from_outcome, plan_endpoints};
+use crate::planner::{plan_conflict_resolution_from_outcome, plan_endpoints_with_state_fenced};
 use crate::reconcile::reconcile_startup_state;
 
 /// User-selected conflict resolution strategy (`sumsync conflicts resolve --choose`).
@@ -404,7 +404,9 @@ async fn run_conflict_resolution_under_lease(
         verbose_decisions: false,
     };
 
-    let mut detection_outcome = match plan_endpoints(
+    let mut detection_outcome = match plan_endpoints_with_state_fenced(
+        store,
+        lease_monitor,
         left.as_ref(),
         right.as_ref(),
         baseline,

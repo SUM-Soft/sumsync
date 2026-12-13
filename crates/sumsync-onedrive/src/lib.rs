@@ -11,6 +11,7 @@
 //! cryptographic integrity proof.
 
 pub mod auth;
+pub mod delta;
 pub mod endpoint;
 pub mod error;
 pub mod http;
@@ -30,6 +31,7 @@ pub use auth::{
     compute_s256_challenge, is_headless_environment, is_headless_environment_with_env,
     refresh_token_secret_key, validate_account_name,
 };
+pub use delta::parse_rfc3339_to_unix_ms;
 pub use endpoint::{OneDriveEndpoint, OneDriveEndpointConfig, onedrive_personal_capabilities};
 pub use error::{
     GraphErrorBody, GraphErrorEnvelope, GraphInnerError, map_graph_error, parse_graph_error_body,
