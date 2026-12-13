@@ -269,6 +269,26 @@ pub async fn resolve_job_conflicts(
     resolve_endpoints_inner(store, &job, left, right, local_roots, options).await
 }
 
+/// Resolves a single conflict path or all live conflicts for `job` against caller-constructed
+/// [`StorageEndpoint`] instances (e.g. `LocalEndpoint <-> OneDriveEndpoint`), deriving local
+/// version-pruning roots from `job.{left,right}_endpoint_json` for any `Local` side.
+pub async fn resolve_job_conflicts_with_endpoints(
+    store: Arc<Mutex<StateStore>>,
+    job: &JobRecord,
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+    options: ResolveConflictsOptions,
+) -> Result<ConflictResolveOutcome, RunnerError> {
+    options.validate()?;
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+    let local_roots = (
+        left_cfg.local_path().map(PathBuf::from),
+        right_cfg.local_path().map(PathBuf::from),
+    );
+    resolve_endpoints_inner(store, job, left, right, local_roots, options).await
+}
+
 /// Resolves a single conflict path or all live conflicts for `job` against arbitrary
 /// [`StorageEndpoint`] instances (used by both [`resolve_job_conflicts`] and chaos/proptest suites).
 pub async fn resolve_endpoint_conflicts(

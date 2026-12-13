@@ -141,6 +141,46 @@ sumsync versions restore "Docs-Sync" Reports/q3.xlsx --to Reports/q3-restored.xl
 - Unattended runs (`--non-interactive`) never delete files unless the job was created with `--allow-unattended-deletes`, and strictly forbid `--force-delete-override` and `--confirm-empty-root`.
 - State is persisted in your OS user data directory by default; override with `--state-db <PATH>` or `SUMSYNC_STATE_DB`.
 
+## OneDrive Personal Setup (`v0.3`)
+
+SumSync supports native **Local ↔ OneDrive Personal** synchronization via Microsoft Graph v1.0 using least-privilege delegated scopes (`offline_access` + `Files.ReadWrite`), pure-Rust `QuickXorHash` verification (**I9**), transactional `/delta` cursors, and AEAD-encrypted resumable 320 KiB chunked uploads.
+
+```bash
+# 1. Authenticate a Microsoft Personal account (PKCE browser flow on desktop;
+#    pass --device-code or run over SSH/headless Linux for Device Code Flow)
+sumsync auth login onedrive --name home
+sumsync auth status
+
+# 2. Create a Local <-> OneDrive Personal sync job (drive root: onedrive://home,
+#    or a subfolder root: onedrive://home/Docs)
+sumsync job create "Cloud-Docs" \
+  --mode two-way \
+  --left local:///home/user/Docs \
+  --right onedrive://home/Docs \
+  --versioning trash:30d
+
+# 3. Preview the deterministic diff plan without modifying local or cloud files
+sumsync plan "Cloud-Docs"
+sumsync sync "Cloud-Docs" --dry-run
+
+# 4. Execute the sync (initial full scan, then incremental /delta on subsequent runs)
+sumsync sync "Cloud-Docs"
+
+# 5. Sign out and remove the stored refresh token when no longer needed
+sumsync auth logout onedrive --name home
+```
+
+- **Headless / Server Vault:** On headless Linux servers without a desktop keyring, supply a `0600` keyfile via `--keyfile <PATH>`, `SUMSYNC_KEYFILE`, or systemd `LoadCredential=sumsync-vault-key` to store OAuth refresh tokens and the upload-session AEAD keyring in an encrypted local vault (`vault.ssv`).
+- **BYO Entra ID App:** Pass `--client-id <ID>` (or `SUMSYNC_ONEDRIVE_CLIENT_ID`) and `--tenant <TENANT>` (or `SUMSYNC_ONEDRIVE_TENANT`, default `consumers`) to `sumsync auth login onedrive` if you prefer your own Entra ID public client registration.
+- **Opt-In Live Smoke Test:** To run the live integration smoke test against a dedicated Personal OneDrive test folder (never the drive root; cleans up its unique `run-<uuid>` subfolder automatically):
+
+  ```bash
+  SUMSYNC_ONEDRIVE_LIVE_TEST=1 \
+  SUMSYNC_ONEDRIVE_LIVE_REFRESH_TOKEN="<refresh-token>" \
+  SUMSYNC_ONEDRIVE_LIVE_ROOT="_sumsync-live-smoke-tests" \
+  cargo test --locked -p sumsync-runner --test onedrive_live_smoke -- --ignored --nocapture
+  ```
+
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Building & Testing

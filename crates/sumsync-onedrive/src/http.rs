@@ -548,10 +548,9 @@ impl GraphClient {
             ));
         }
 
-        // Normalize trailing slashes on base_url so joining relative paths is unambiguous.
-        while config.base_url.ends_with('/') {
-            config.base_url.pop();
-        }
+        // Normalize surrounding whitespace and trailing slashes on base_url so joining relative paths is unambiguous.
+        let normalized_base = config.base_url.trim().trim_end_matches('/').to_owned();
+        config.base_url = normalized_base;
 
         let parsed_base = Url::parse(&config.base_url).map_err(|_| {
             StorageError::Permanent(format!(
@@ -559,7 +558,18 @@ impl GraphClient {
                 redact_url_for_log(&config.base_url)
             ))
         })?;
+        if parsed_base.query().is_some() || parsed_base.fragment().is_some() {
+            return Err(StorageError::Permanent(
+                "GraphClientConfig::base_url must not contain query parameters or fragments"
+                    .to_owned(),
+            ));
+        }
         let base_origin = UrlOrigin::from_url(&parsed_base)?;
+        if base_origin.scheme == "http" && !is_loopback_host(&base_origin.host) {
+            return Err(StorageError::Permanent(
+                "GraphClientConfig::base_url must use https:// for non-loopback hosts".to_owned(),
+            ));
+        }
 
         let http = reqwest::Client::builder()
             .use_rustls_tls()
@@ -1362,9 +1372,46 @@ fn check_redirect_allowed(previous: &[Url], next: &Url) -> Result<(), &'static s
     Ok(())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_client_rejects_non_loopback_http_query_fragment_and_userinfo() {
+        let token = Arc::new(StaticTokenProvider::new("secret-token"));
+        for bad in [
+            "http://graph.microsoft.com/v1.0",
+            "http://evil.example.com/v1.0",
+            "https://graph.microsoft.com/v1.0?foo=bar",
+            "https://graph.microsoft.com/v1.0#frag",
+            "https://user:pass@graph.microsoft.com/v1.0",
+            "ftp://graph.microsoft.com/v1.0",
+        ] {
+            assert!(
+                GraphClient::new(GraphClientConfig::with_base_url(bad), token.clone()).is_err(),
+                "expected GraphClient::new to reject unsafe base_url '{bad}'"
+            );
+        }
+
+        for good in [
+            "https://graph.microsoft.com/v1.0",
+            "http://127.0.0.1:8080/v1.0",
+            "http://localhost:8080/v1.0",
+            "http://[::1]:8080/v1.0",
+        ] {
+            assert!(
+                GraphClient::new(GraphClientConfig::with_base_url(good), token.clone()).is_ok(),
+                "expected GraphClient::new to accept valid base_url '{good}'"
+            );
+        }
+    }
 
     #[test]
     fn redirect_policy_blocks_https_downgrade_non_http_and_excess_hops() {

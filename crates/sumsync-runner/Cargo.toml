@@ -34,7 +34,9 @@ libc.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
+sumsync-onedrive = { path = "../sumsync-onedrive" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

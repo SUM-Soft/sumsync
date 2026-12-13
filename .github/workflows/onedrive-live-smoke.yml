@@ -1,0 +1,42 @@
+name: OneDrive Live Smoke Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      live_root:
+        description: "Dedicated parent folder on OneDrive Personal (never drive root)"
+        required: false
+        default: "_sumsync-live-smoke-tests"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onedrive-live-smoke
+  cancel-in-progress: false
+
+jobs:
+  live-smoke:
+    name: Personal OneDrive Live Smoke Test
+    # Never run on forks or when the opt-in repository secret is absent.
+    if: github.repository == 'SUM-Soft/sumsync'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run opt-in live Personal OneDrive smoke test
+        env:
+          SUMSYNC_ONEDRIVE_LIVE_TEST: "1"
+          SUMSYNC_ONEDRIVE_LIVE_REFRESH_TOKEN: ${{ secrets.SUMSYNC_ONEDRIVE_LIVE_REFRESH_TOKEN }}
+          SUMSYNC_ONEDRIVE_LIVE_ROOT: ${{ inputs.live_root }}
+        run: |
+          if [[ -z "${SUMSYNC_ONEDRIVE_LIVE_REFRESH_TOKEN:-}" ]]; then
+            echo "SUMSYNC_ONEDRIVE_LIVE_REFRESH_TOKEN secret is not configured; skipping live smoke test."
+            exit 0
+          fi
+          cargo test --locked -p sumsync-runner --test onedrive_live_smoke -- --ignored --nocapture

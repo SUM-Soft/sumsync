@@ -7,20 +7,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
-    FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode, VersioningPolicy,
+    EntryKind, FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode,
+    VersioningPolicy,
 };
 use sumsync_onedrive::{
-    OAuthClient, OAuthConfig, OAuthTokenProvider, OneDriveAuthError, is_headless_environment,
-    refresh_token_secret_key, validate_account_name,
+    GraphClientConfig, OAuthClient, OAuthConfig, OAuthTokenProvider, OneDriveAuthError,
+    OneDriveEndpoint, OneDriveEndpointConfig, SCOPE_OFFLINE_ACCESS, is_headless_environment,
+    refresh_token_secret_key, validate_account_name, validate_onedrive_path,
 };
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
-    ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, VaultError,
-    list_job_conflicts, list_job_versions, plan_job, resolve_job, resolve_job_conflicts,
-    restore_job_version, sync_job,
+    ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, UploadSessionCipher,
+    UploadSessionProtector, VaultError, list_job_conflicts, list_job_versions,
+    plan_job_with_endpoints, resolve_job, resolve_job_conflicts_with_endpoints,
+    restore_job_version, sync_job_with_endpoints,
 };
-use sumsync_state::{NewJob, RunStatus, StateError, StateStore};
-use sumsync_storage::StorageError;
+use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore};
+use sumsync_storage::{StorageEndpoint, StorageError};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -141,6 +144,8 @@ fn cmd_job_create(state_db_path: &Path, args: JobCreateArgs) -> Result<String, C
 
     let left_cfg = EndpointConfig::parse_uri(&args.left)?;
     let right_cfg = EndpointConfig::parse_uri(&args.right)?;
+    validate_endpoint_config_for_job(&left_cfg)?;
+    validate_endpoint_config_for_job(&right_cfg)?;
 
     let versioning = parse_versioning_spec(&args.versioning).map_err(CliError::Usage)?;
 
@@ -820,13 +825,24 @@ async fn cmd_plan(
     cancel: CancellationToken,
 ) -> Result<String, CliError> {
     let store = StateStore::open(state_db_path)?;
+    let job = resolve_job(&store, &args.job)?;
+    let built = build_job_endpoints(
+        state_db_path,
+        &job,
+        args.vault.as_deref(),
+        args.keyfile.as_deref(),
+        false,
+    )
+    .await?;
     let plan_options = PlanOptions {
         unattended: args.non_interactive,
         verbose_decisions: args.verbose,
     };
-    let (job, outcome) = plan_job(
+    let outcome = plan_job_with_endpoints(
         &store,
-        &args.job,
+        &job,
+        built.left.as_ref(),
+        built.right.as_ref(),
         plan_options,
         &cancel,
         &EventEmitter::noop(),
@@ -876,6 +892,8 @@ async fn cmd_sync(
                 job: args.job,
                 non_interactive: args.non_interactive,
                 verbose: args.verbose,
+                vault: args.vault,
+                keyfile: args.keyfile,
                 json: args.json,
             },
             cancel,
@@ -884,7 +902,15 @@ async fn cmd_sync(
     }
 
     let store = StateStore::open(state_db_path)?;
-    let job_name = resolve_job(&store, &args.job)?.name;
+    let job = resolve_job(&store, &args.job)?;
+    let built = build_job_endpoints(
+        state_db_path,
+        &job,
+        args.vault.as_deref(),
+        args.keyfile.as_deref(),
+        true,
+    )
+    .await?;
     let shared_store = Arc::new(Mutex::new(store));
 
     let emitter = if args.json {
@@ -904,14 +930,16 @@ async fn cmd_sync(
         verbose_decisions: args.verbose,
         cancel,
         emitter,
+        session_protector: built.session_protector,
         ..SyncOptions::default()
     };
 
-    let outcome = sync_job(shared_store, &args.job, options).await?;
+    let outcome =
+        sync_job_with_endpoints(shared_store, &job, built.left, built.right, options).await?;
     let rendered = if args.json {
         format!("{}\n", serde_json::to_string_pretty(&outcome)?)
     } else {
-        format_sync_outcome(&job_name, &outcome)
+        format_sync_outcome(&job.name, &outcome)
     };
 
     if outcome.run.status != RunStatus::Completed {
@@ -997,6 +1025,15 @@ async fn cmd_conflicts_resolve(
     };
 
     let store = StateStore::open(state_db_path)?;
+    let job = resolve_job(&store, &args.job)?;
+    let built = build_job_endpoints(
+        state_db_path,
+        &job,
+        args.vault.as_deref(),
+        args.keyfile.as_deref(),
+        true,
+    )
+    .await?;
     let shared_store = Arc::new(Mutex::new(store));
 
     let emitter = if args.json {
@@ -1014,8 +1051,11 @@ async fn cmd_conflicts_resolve(
     options.force_delete_override = args.force_delete_override;
     options.cancel = cancel;
     options.emitter = emitter;
+    options.session_protector = built.session_protector;
 
-    let outcome = resolve_job_conflicts(shared_store, &args.job, options).await?;
+    let outcome =
+        resolve_job_conflicts_with_endpoints(shared_store, &job, built.left, built.right, options)
+            .await?;
     let rendered = if args.json {
         format!("{}\n", serde_json::to_string_pretty(&outcome)?)
     } else {
@@ -1321,6 +1361,144 @@ async fn cmd_auth_status(state_db_path: &Path, args: &AuthStatusArgs) -> Result<
         Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
     } else {
         Ok(format_auth_status(&report))
+    }
+}
+
+fn validate_endpoint_config_for_job(cfg: &EndpointConfig) -> Result<(), CliError> {
+    if let EndpointConfig::OneDrive {
+        account,
+        root_path: Some(root_path),
+        ..
+    } = cfg
+    {
+        validate_account_name(account)?;
+        validate_onedrive_path(root_path, EntryKind::Directory, 0)
+            .map_err(|err| CliError::Usage(err.to_string()))?;
+    } else if let EndpointConfig::OneDrive { account, .. } = cfg {
+        validate_account_name(account)?;
+    }
+    Ok(())
+}
+
+struct BuiltJobEndpoints {
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+    session_protector: Option<Arc<dyn UploadSessionProtector>>,
+}
+
+async fn build_job_endpoints(
+    state_db_path: &Path,
+    job: &JobRecord,
+    vault_override: Option<&Path>,
+    keyfile_override: Option<&Path>,
+    need_session_protector: bool,
+) -> Result<BuiltJobEndpoints, CliError> {
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+
+    if !left_cfg.is_onedrive() && !right_cfg.is_onedrive() {
+        let left = left_cfg.build_endpoint("left", &job.job_id, job.config.symlink_policy)?;
+        let right = right_cfg.build_endpoint("right", &job.job_id, job.config.symlink_policy)?;
+        return Ok(BuiltJobEndpoints {
+            left,
+            right,
+            session_protector: None,
+        });
+    }
+
+    let resolved_store = resolve_secret_store(state_db_path, vault_override, keyfile_override)?;
+    let accounts = load_accounts(state_db_path)?;
+
+    let left = build_single_endpoint("left", &left_cfg, job, &accounts, &resolved_store.store)?;
+    let right = build_single_endpoint("right", &right_cfg, job, &accounts, &resolved_store.store)?;
+
+    let session_protector = if need_session_protector {
+        let cipher = if let Some(existing) =
+            UploadSessionCipher::load_from_store(resolved_store.store.as_ref()).await?
+        {
+            existing
+        } else {
+            let fresh = UploadSessionCipher::generate().map_err(RunnerError::from)?;
+            fresh.save_to_store(resolved_store.store.as_ref()).await?;
+            fresh
+        };
+        Some(Arc::new(cipher) as Arc<dyn UploadSessionProtector>)
+    } else {
+        None
+    };
+
+    Ok(BuiltJobEndpoints {
+        left,
+        right,
+        session_protector,
+    })
+}
+
+fn build_single_endpoint(
+    endpoint_id: &str,
+    cfg: &EndpointConfig,
+    job: &JobRecord,
+    accounts: &[AuthAccountMetadata],
+    secret_store: &Arc<dyn sumsync_storage::SecretStore>,
+) -> Result<Arc<dyn StorageEndpoint>, CliError> {
+    match cfg {
+        EndpointConfig::Local { .. } => {
+            Ok(cfg.build_endpoint(endpoint_id, &job.job_id, job.config.symlink_policy)?)
+        }
+        EndpointConfig::OneDrive {
+            account,
+            root_path,
+            drive_id,
+        } => {
+            validate_account_name(account)?;
+            let meta = accounts
+                .iter()
+                .find(|a| a.provider == PROVIDER_ONEDRIVE && a.name == *account)
+                .ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "OneDrive account '{account}' is not configured. Run `sumsync auth login onedrive --name {account}` first."
+                    ))
+                })?;
+
+            let mut oauth_cfg = OAuthConfig::personal()
+                .with_tenant(&meta.tenant)
+                .with_client_id(&meta.client_id)
+                .with_authority_base_url(&meta.authority_url);
+            if !meta.scopes.is_empty() {
+                oauth_cfg.scopes.clone_from(&meta.scopes);
+            }
+            // Microsoft Entra ID v2.0 omits `offline_access` from token response `scope` claims
+            // persisted in `accounts.json`; always retain `offline_access` on refresh requests so
+            // refresh-token rotation works on real Personal OneDrive accounts.
+            if !oauth_cfg
+                .scopes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(SCOPE_OFFLINE_ACCESS))
+            {
+                oauth_cfg.scopes.insert(0, SCOPE_OFFLINE_ACCESS.to_owned());
+            }
+            oauth_cfg.validate()?;
+
+            let oauth = OAuthClient::new(oauth_cfg)?;
+            let token_provider = OAuthTokenProvider::new(account, oauth, Arc::clone(secret_store))?;
+
+            let graph_cfg = match std::env::var("SUMSYNC_ONEDRIVE_GRAPH_URL") {
+                Ok(url) if !url.trim().is_empty() => GraphClientConfig::with_base_url(url.trim()),
+                _ => GraphClientConfig::default(),
+            };
+
+            let mut od_cfg =
+                OneDriveEndpointConfig::personal_root(endpoint_id).with_graph_config(graph_cfg);
+            if let Some(root) = root_path {
+                od_cfg = od_cfg.with_root_path(root.clone());
+            }
+            if let Some(drv) = drive_id {
+                od_cfg = od_cfg.with_drive_id(drv.clone());
+            }
+
+            let endpoint = OneDriveEndpoint::new(od_cfg, Arc::new(token_provider))?;
+            Ok(Arc::new(endpoint))
+        }
     }
 }
 

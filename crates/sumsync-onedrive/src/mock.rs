@@ -20,6 +20,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+pub use crate::stateful_mock::{
+    FaultRule, MockDriveItemSnapshot, MockUploadEvent, StatefulMockGraphServer,
+};
+
 use crate::retry::Sleeper;
 
 /// Captured HTTP request observed by [`MockGraphServer`].

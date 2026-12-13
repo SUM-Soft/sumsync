@@ -35,6 +35,7 @@ mod versioning;
 pub use conflicts::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, ListedConflict,
     ResolveConflictsOptions, list_job_conflicts, resolve_endpoint_conflicts, resolve_job_conflicts,
+    resolve_job_conflicts_with_endpoints,
 };
 pub use versions::{
     ListVersionsOptions, RestoreVersionOptions, VersionListOutcome, VersionRestoreOutcome,
@@ -51,8 +52,8 @@ pub use endpoint_config::EndpointConfig;
 pub use error::RunnerError;
 pub use events::{EventCallback, EventEmitter};
 pub use executor::{
-    SyncOptions, SyncOutcome, UploadSessionProtector, plan_job, resolve_job, sync_endpoints,
-    sync_job,
+    SyncOptions, SyncOutcome, UploadSessionProtector, plan_job, plan_job_with_endpoints,
+    resolve_job, sync_endpoints, sync_job, sync_job_with_endpoints,
 };
 pub use lock::OsJobLock;
 pub use planner::{PlanOutcome, plan_endpoints};
