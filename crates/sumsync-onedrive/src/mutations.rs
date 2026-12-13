@@ -728,7 +728,12 @@ pub(crate) async fn move_entry(
     }
 
     // Resolve source item_id, concrete eTag, and kind.
-    let (source_id, source_etag, source_kind) = if let (Some(kind), Some(id), Some(etag)) = (
+    // Gate the unverified fast path strictly on `!expected_target.exists`: whenever replacing an
+    // existing target (which must be conditionally deleted before PATCHing `from`), always verify
+    // `from` via `lookup_path` + `verify_expected_state` first so a stale or missing source never
+    // deletes `to` (Invariant I2).
+    let (source_id, source_etag, source_kind) = if let (false, Some(kind), Some(id), Some(etag)) = (
+        expected_target.exists,
         expected_source.kind,
         expected_source
             .file_id
@@ -739,7 +744,9 @@ pub(crate) async fn move_entry(
         let valid_etag = validate_if_match_etag(from, Some(etag))?;
         (id.to_owned(), valid_etag.to_owned(), kind)
     } else {
-        if expected_source.etag.is_none() && !has_concrete_precondition(expected_source) {
+        if let Some(etag) = expected_source.etag.as_deref() {
+            let _ = validate_if_match_etag(from, Some(etag))?;
+        } else if !has_concrete_precondition(expected_source) {
             return Err(StorageError::PreconditionFailed {
                 path: from.clone(),
                 reason: "expected_source must specify eTag or concrete item metadata (no unconditional move)"
@@ -807,6 +814,12 @@ pub(crate) async fn move_entry(
             return Err(StorageError::PreconditionFailed {
                 path: to.clone(),
                 reason: "cannot replace a non-directory entry with a directory via move".to_owned(),
+            });
+        }
+        if target_actual.item_id == source_id {
+            return Err(StorageError::PreconditionFailed {
+                path: to.clone(),
+                reason: "move source and target resolved to the same item_id".to_owned(),
             });
         }
         let target_etag = validate_if_match_etag(

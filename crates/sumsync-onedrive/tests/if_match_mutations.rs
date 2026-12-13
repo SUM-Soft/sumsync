@@ -377,7 +377,17 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
     let src_exp = file_expected("src-1", "\"src-etag-1\"", 5, 1_700_000_000_000);
     let dst_exp = file_expected("dst-1", "\"dst-etag-1\"", 9, 1_700_000_001_000);
 
-    // 1. expected_target.exists == true: verifies target -> DELETE target with If-Match -> PATCH source with If-Match.
+    // 1. expected_target.exists == true: verifies source FIRST -> verifies target -> DELETE target
+    //    with If-Match -> PATCH source with If-Match.
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "src-1",
+        "name": "a.txt",
+        "parentReference": { "path": "/drive/root:" },
+        "file": {},
+        "size": 5,
+        "eTag": "\"src-etag-1\"",
+        "fileSystemInfo": { "lastModifiedDateTime": "2023-11-14T22:13:20Z" }
+    })));
     server.enqueue(MockResponse::ok_json(&json!({
         "id": "dst-1",
         "name": "b.txt",
@@ -402,16 +412,115 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
         .expect("conditional overwrite move ok");
     assert_eq!(entry.etag.as_deref(), Some("\"src-etag-2\""));
     let reqs = server.recorded_requests();
-    assert_eq!(reqs.len(), 3);
-    assert_eq!(reqs[1].method, "DELETE");
-    assert_eq!(reqs[1].path, "/v1.0/me/drive/items/dst-1");
-    assert_eq!(reqs[1].header("if-match"), Some("\"dst-etag-1\""));
-    assert_eq!(reqs[2].method, "PATCH");
-    assert_eq!(reqs[2].path, "/v1.0/me/drive/items/src-1");
-    assert_eq!(reqs[2].header("if-match"), Some("\"src-etag-1\""));
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, "/v1.0/me/drive/root:/a.txt:");
+    assert_eq!(reqs[1].method, "GET");
+    assert_eq!(reqs[1].path, "/v1.0/me/drive/root:/b.txt:");
+    assert_eq!(reqs[2].method, "DELETE");
+    assert_eq!(reqs[2].path, "/v1.0/me/drive/items/dst-1");
+    assert_eq!(reqs[2].header("if-match"), Some("\"dst-etag-1\""));
+    assert_eq!(reqs[3].method, "PATCH");
+    assert_eq!(reqs[3].path, "/v1.0/me/drive/items/src-1");
+    assert_eq!(reqs[3].header("if-match"), Some("\"src-etag-1\""));
 
-    // 2. Target DELETE returns 412 -> PreconditionFailed on `to`, source NOT patched!
+    // 2. When expected_target.exists == true and source is STALE (eTag changed), MUST fail closed
+    //    with ZERO DELETE calls so `to` is never lost (Invariant I2).
     server.reset_recorded();
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "src-1",
+        "name": "a.txt",
+        "parentReference": { "path": "/drive/root:" },
+        "file": {},
+        "size": 5,
+        "eTag": "\"src-etag-CONCURRENTLY-CHANGED\"",
+        "fileSystemInfo": { "lastModifiedDateTime": "2023-11-14T22:13:20Z" }
+    })));
+    let err = endpoint
+        .move_entry_if_unchanged(&rel("a.txt"), &rel("b.txt"), &src_exp, &dst_exp)
+        .await
+        .expect_err("stale source must abort before deleting target");
+    assert!(matches!(
+        err,
+        StorageError::PreconditionFailed { path, .. } if path == rel("a.txt")
+    ));
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs.iter()
+            .all(|r| r.method != "DELETE" && r.method != "PATCH")
+    );
+
+    // 3. When expected_target.exists == true and source is MISSING (404), MUST fail closed with
+    //    ZERO DELETE calls so `to` is never lost (Invariant I2).
+    server.reset_recorded();
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::NOT_FOUND,
+        "itemNotFound",
+        "source disappeared",
+    ));
+    let err = endpoint
+        .move_entry_if_unchanged(&rel("a.txt"), &rel("b.txt"), &src_exp, &dst_exp)
+        .await
+        .expect_err("missing source must abort before deleting target");
+    assert!(matches!(
+        err,
+        StorageError::PreconditionFailed { path, .. } if path == rel("a.txt")
+    ));
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs.iter()
+            .all(|r| r.method != "DELETE" && r.method != "PATCH")
+    );
+
+    // 4. When source and target unexpectedly resolve to the SAME item_id, refuse with ZERO DELETEs.
+    server.reset_recorded();
+    let same_id_dst = file_expected("src-1", "\"src-etag-1\"", 5, 1_700_000_000_000);
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "src-1",
+        "name": "a.txt",
+        "parentReference": { "path": "/drive/root:" },
+        "file": {},
+        "size": 5,
+        "eTag": "\"src-etag-1\"",
+        "fileSystemInfo": { "lastModifiedDateTime": "2023-11-14T22:13:20Z" }
+    })));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "src-1",
+        "name": "b.txt",
+        "parentReference": { "path": "/drive/root:" },
+        "file": {},
+        "size": 5,
+        "eTag": "\"src-etag-1\"",
+        "fileSystemInfo": { "lastModifiedDateTime": "2023-11-14T22:13:20Z" }
+    })));
+    let err = endpoint
+        .move_entry_if_unchanged(&rel("a.txt"), &rel("b.txt"), &src_exp, &same_id_dst)
+        .await
+        .expect_err("same item_id must refuse to delete itself");
+    assert!(matches!(
+        err,
+        StorageError::PreconditionFailed { path, .. } if path == rel("b.txt")
+    ));
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs.iter()
+            .all(|r| r.method != "DELETE" && r.method != "PATCH")
+    );
+
+    // 5. Target DELETE returns 412 -> PreconditionFailed on `to`, source NOT patched!
+    server.reset_recorded();
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "src-1",
+        "name": "a.txt",
+        "parentReference": { "path": "/drive/root:" },
+        "file": {},
+        "size": 5,
+        "eTag": "\"src-etag-1\"",
+        "fileSystemInfo": { "lastModifiedDateTime": "2023-11-14T22:13:20Z" }
+    })));
     server.enqueue(MockResponse::ok_json(&json!({
         "id": "dst-1",
         "name": "b.txt",
@@ -434,9 +543,9 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
         err,
         StorageError::PreconditionFailed { path, .. } if path == rel("b.txt")
     ));
-    assert_eq!(server.request_count(), 2);
+    assert_eq!(server.request_count(), 3);
 
-    // 3. Case-only rename rejected as Unsupported (`supports_case_only_rename == false`).
+    // 6. Case-only rename rejected as Unsupported (`supports_case_only_rename == false`).
     server.reset_recorded();
     assert!(matches!(
         endpoint
@@ -450,7 +559,7 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
         Err(StorageError::Unsupported { op, .. }) if op == "case_only_rename"
     ));
 
-    // 4. Moving directory into its own descendant rejected as Permanent.
+    // 7. Moving directory into its own descendant rejected as Permanent.
     let dir_exp = ExpectedEntryState {
         exists: true,
         kind: Some(EntryKind::Directory),
@@ -472,7 +581,7 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
         Err(StorageError::Permanent(_))
     ));
 
-    // 5. Wildcard eTag and unconstrained source precondition rejected locally with 0 HTTP calls.
+    // 8. Wildcard eTag and unconstrained source precondition rejected locally with 0 HTTP calls.
     let wildcard_src = file_expected("src-1", "*", 5, 1_700_000_000_000);
     assert!(matches!(
         endpoint
