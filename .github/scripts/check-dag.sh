@@ -59,16 +59,49 @@ check_direct_allowlist() {
 
 check_no_state_dep() {
   local crate="$1"
+  local required="${2:-false}"
   if [[ ! -f "crates/${crate}/Cargo.toml" ]]; then
+    if [[ "${required}" == "true" ]]; then
+      echo "::error::Expected workspace crate crates/${crate}/Cargo.toml is missing!"
+      exit 1
+    fi
     echo "Skipping ${crate} state-isolation check (not yet present in workspace)"
     return 0
   fi
 
-  echo "Checking ${crate} does not depend on sumsync-state..."
+  echo "Checking ${crate} does not depend on sumsync-state (normal/build/dev edges)..."
   local tree
-  tree="$(cargo tree -p "${crate}" --edges normal --locked --prefix none | tr -d '\r')"
+  tree="$(cargo tree -p "${crate}" --edges normal,build,dev --locked --prefix none | tr -d '\r')"
   if echo "${tree}" | grep -E '^sumsync-state v'; then
     echo "::error::DAG violation: ${crate} must NOT depend on sumsync-state!"
+    exit 1
+  fi
+}
+
+check_workspace_dep_allowlist() {
+  local crate="$1"
+  local allowed_regex="$2"
+  local description="$3"
+
+  echo "Checking internal workspace dependencies of ${crate} (normal/build/dev edges)..."
+  local ws_deps
+  ws_deps="$(cargo tree -p "${crate}" --edges normal,build,dev --locked --prefix none | tr -d '\r' | grep -E '^sumsync-' || true)"
+  echo "${ws_deps}"
+
+  if echo "${ws_deps}" | grep -vE "^((${allowed_regex}) v)"; then
+    echo "::error::DAG violation: ${crate} workspace dependencies must be limited to ${description}!"
+    exit 1
+  fi
+}
+
+check_pure_rust_tls() {
+  local crate="$1"
+
+  echo "Checking ${crate} uses pure-Rust TLS (no openssl-sys / native-tls)..."
+  local tree
+  tree="$(cargo tree -p "${crate}" --edges normal,build,dev --locked --prefix none | tr -d '\r')"
+  if echo "${tree}" | grep -E '^(openssl-sys|native-tls|tokio-native-tls|hyper-tls) v'; then
+    echo "::error::TLS violation: ${crate} must use pure-Rust rustls (not OpenSSL / native-tls)!"
     exit 1
   fi
 }
@@ -86,8 +119,15 @@ check_direct_allowlist \
   "sumsync-model" \
   "sumsync-model"
 
-check_no_state_dep "sumsync-storage"
-check_no_state_dep "sumsync-onedrive"
-check_no_state_dep "sumsync-remote"
+check_no_state_dep "sumsync-storage" "true"
+check_no_state_dep "sumsync-onedrive" "true"
+check_no_state_dep "sumsync-remote" "false"
+
+check_workspace_dep_allowlist \
+  "sumsync-onedrive" \
+  "sumsync-onedrive|sumsync-model|sumsync-storage" \
+  "sumsync-model and sumsync-storage (never sumsync-state)"
+
+check_pure_rust_tls "sumsync-onedrive"
 
 echo "Strict DAG and zero-I/O purity checks passed."

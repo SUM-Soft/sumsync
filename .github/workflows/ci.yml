@@ -40,7 +40,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
-      - name: Enforce Zero-I/O Strict Dependency DAG (sumsync-model & sumsync-engine)
+      - name: Enforce Strict Dependency DAG (Zero-I/O, State Isolation & Pure-Rust TLS)
         shell: bash
         run: bash .github/scripts/check-dag.sh
 
