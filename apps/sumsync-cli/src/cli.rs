@@ -46,6 +46,136 @@ pub enum Command {
         #[command(subcommand)]
         action: VersionsCommand,
     },
+    /// Authenticate, inspect, and sign out of cloud storage accounts (e.g., OneDrive).
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+}
+
+/// `sumsync auth <subcommand>` actions.
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Authenticate a cloud storage provider account and persist its refresh token securely.
+    Login {
+        #[command(subcommand)]
+        provider: AuthLoginProvider,
+    },
+    /// Remove persisted credentials and local metadata for a cloud storage account.
+    Logout {
+        #[command(subcommand)]
+        provider: AuthLogoutProvider,
+    },
+    /// Show configured cloud storage accounts and credential status (never displays tokens).
+    Status(AuthStatusArgs),
+}
+
+/// Providers supported by `sumsync auth login <provider>`.
+#[derive(Debug, Subcommand)]
+pub enum AuthLoginProvider {
+    /// Authenticate a Microsoft OneDrive account via OAuth 2.0 PKCE or Device Code Flow.
+    Onedrive(AuthLoginOnedriveArgs),
+}
+
+/// Providers supported by `sumsync auth logout <provider>`.
+#[derive(Debug, Subcommand)]
+pub enum AuthLogoutProvider {
+    /// Sign out of a Microsoft OneDrive account and delete its stored refresh token.
+    Onedrive(AuthLogoutOnedriveArgs),
+}
+
+/// Arguments for `sumsync auth login onedrive`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AuthLoginOnedriveArgs {
+    /// Logical SumSync account name (e.g. `home`, `work`; default: `default`).
+    #[arg(long, default_value = "default", value_name = "NAME")]
+    pub name: String,
+
+    /// Microsoft identity tenant (`consumers`, `common`, `organizations`, or Entra tenant ID).
+    #[arg(
+        long,
+        default_value = "consumers",
+        env = "SUMSYNC_ONEDRIVE_TENANT",
+        value_name = "TENANT"
+    )]
+    pub tenant: String,
+
+    /// Optional bring-your-own Microsoft Entra ID Application (client) ID.
+    #[arg(long, env = "SUMSYNC_ONEDRIVE_CLIENT_ID", value_name = "CLIENT_ID")]
+    pub client_id: Option<String>,
+
+    /// Force OAuth 2.0 Device Code Flow (auto-selected automatically on headless Linux / SSH).
+    #[arg(long)]
+    pub device_code: bool,
+
+    /// Do not attempt to launch the system browser during PKCE login; print the URL only.
+    #[arg(long, env = "SUMSYNC_AUTH_NO_BROWSER")]
+    pub no_browser: bool,
+
+    /// Maximum seconds to wait for the single-shot PKCE loopback callback (default: 300).
+    #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+    pub timeout_secs: u64,
+
+    /// Override Microsoft identity authority base URL (defaults to `https://login.microsoftonline.com`).
+    #[arg(long, env = "SUMSYNC_ONEDRIVE_AUTHORITY_URL", value_name = "URL")]
+    pub authority_url: Option<String>,
+
+    /// Path to an encrypted local secret vault file (used with `--keyfile`, `$SUMSYNC_KEYFILE`, or systemd `LoadCredential=`).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output (never contains tokens).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync auth logout onedrive`.
+#[derive(Debug, Args)]
+pub struct AuthLogoutOnedriveArgs {
+    /// Logical SumSync account name to sign out (default: `default`).
+    #[arg(long, default_value = "default", value_name = "NAME")]
+    pub name: String,
+
+    /// Path to an encrypted local secret vault file.
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync auth status`.
+#[derive(Debug, Args)]
+pub struct AuthStatusArgs {
+    /// Optional logical account name filter.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Optional provider filter (e.g. `onedrive`).
+    #[arg(long, value_name = "PROVIDER")]
+    pub provider: Option<String>,
+
+    /// Path to an encrypted local secret vault file.
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output (never contains tokens).
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// `sumsync versions <subcommand>` actions.

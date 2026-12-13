@@ -796,6 +796,118 @@ fn describe_action(action: &Action) -> String {
     }
 }
 
+/// Structured JSON payload for `sumsync auth login onedrive --json` (contains ZERO secrets).
+#[derive(Debug, Serialize)]
+pub struct AuthLoginReport {
+    pub provider: String,
+    pub account_name: String,
+    pub flow: String,
+    pub tenant: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub secret_backend: String,
+    pub authenticated: bool,
+    pub access_token_expires_at_ms: i64,
+}
+
+/// Structured JSON payload for `sumsync auth logout onedrive --json`.
+#[derive(Debug, Serialize)]
+pub struct AuthLogoutReport {
+    pub provider: String,
+    pub account_name: String,
+    pub secret_backend: String,
+    pub token_removed: bool,
+    pub metadata_removed: bool,
+}
+
+/// Per-account status entry for `sumsync auth status --json` (contains ZERO secrets).
+#[derive(Debug, Serialize)]
+pub struct AuthAccountStatus {
+    pub provider: String,
+    pub name: String,
+    pub tenant: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub secret_backend: String,
+    pub token_status: String,
+    pub authenticated: bool,
+    pub last_authenticated_at_ms: i64,
+    pub access_token_expires_at_ms: i64,
+}
+
+/// Structured JSON payload for `sumsync auth status --json`.
+#[derive(Debug, Serialize)]
+pub struct AuthStatusReport {
+    pub secret_backend: String,
+    pub secret_store_error: Option<String>,
+    pub accounts: Vec<AuthAccountStatus>,
+}
+
+/// Formats human-readable output for `sumsync auth login onedrive`.
+pub fn format_auth_login(report: &AuthLoginReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Authenticated {} account '{}' via {}.",
+        report.provider, report.account_name, report.flow
+    );
+    let _ = writeln!(out, "  Tenant:         {}", report.tenant);
+    let _ = writeln!(out, "  Client ID:      {}", report.client_id);
+    let _ = writeln!(out, "  Scopes:         {}", report.scopes.join(" "));
+    let _ = writeln!(out, "  Secret backend: {}", report.secret_backend);
+    out
+}
+
+/// Formats human-readable output for `sumsync auth logout onedrive`.
+pub fn format_auth_logout(report: &AuthLogoutReport) -> String {
+    if report.token_removed || report.metadata_removed {
+        format!(
+            "Signed out of {} account '{}' (secret_backend={}, token_removed={}, metadata_removed={}).\n",
+            report.provider,
+            report.account_name,
+            report.secret_backend,
+            report.token_removed,
+            report.metadata_removed
+        )
+    } else {
+        format!(
+            "No stored credentials or metadata found for {} account '{}' (secret_backend={}).\n",
+            report.provider, report.account_name, report.secret_backend
+        )
+    }
+}
+
+/// Formats human-readable output for `sumsync auth status`.
+pub fn format_auth_status(report: &AuthStatusReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Secret backend: {}", report.secret_backend);
+    if let Some(err) = &report.secret_store_error {
+        let _ = writeln!(out, "Secret store warning: {err}");
+    }
+    if report.accounts.is_empty() {
+        let _ = writeln!(out, "No authenticated accounts configured.");
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "{:<10} {:<16} {:<16} {:<16} SCOPES",
+        "PROVIDER", "ACCOUNT", "TENANT", "STATUS"
+    );
+    for acc in &report.accounts {
+        let _ = writeln!(
+            out,
+            "{:<10} {:<16} {:<16} {:<16} {}",
+            acc.provider,
+            acc.name,
+            acc.tenant,
+            acc.token_status,
+            acc.scopes.join(" ")
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use sumsync_model::{Action, DiffPlan, RelPath, SyncMode};
