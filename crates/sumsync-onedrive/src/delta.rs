@@ -64,7 +64,7 @@ pub(crate) struct GraphDriveItem {
     #[serde(rename = "cTag", default)]
     pub(crate) ctag: Option<String>,
     #[serde(default)]
-    pub(crate) size: Option<u64>,
+    pub(crate) size: Option<i64>,
     #[serde(rename = "fileSystemInfo", default)]
     pub(crate) file_system_info: Option<GraphFileSystemInfo>,
     #[serde(rename = "lastModifiedDateTime", default)]
@@ -74,7 +74,7 @@ pub(crate) struct GraphDriveItem {
 #[derive(Debug, Deserialize)]
 pub(crate) struct GraphFolderFacet {
     #[serde(rename = "childCount", default)]
-    pub(crate) child_count: Option<u64>,
+    pub(crate) child_count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,7 +335,11 @@ pub(crate) fn classify_path_item(
         ));
     }
 
-    let folder_child_count = item.folder.as_ref().and_then(|f| f.child_count);
+    let folder_child_count = item
+        .folder
+        .as_ref()
+        .and_then(|f| f.child_count)
+        .and_then(|c| u64::try_from(c).ok());
     let item_id = item.id.clone();
 
     let Some(raw_name) = item
@@ -409,7 +413,11 @@ pub(crate) fn map_drive_item_to_resolved(
             "Graph mutation for '{path}' unexpectedly returned a deleted DriveItem"
         )));
     }
-    let folder_child_count = item.folder.as_ref().and_then(|f| f.child_count);
+    let folder_child_count = item
+        .folder
+        .as_ref()
+        .and_then(|f| f.child_count)
+        .and_then(|c| u64::try_from(c).ok());
     let item_id = item.id.clone();
     let Some(delta_item) = map_drive_item_to_delta(item, None)? else {
         return Err(StorageError::Permanent(format!(
@@ -582,7 +590,15 @@ fn map_drive_item_to_delta(
     let (size, ctag, hash) = match kind {
         EntryKind::Directory => (0, None, None),
         EntryKind::File => {
-            let size = item.size.unwrap_or(0);
+            let size = match item.size {
+                Some(raw_size) => u64::try_from(raw_size).map_err(|_| {
+                    StorageError::Permanent(format!(
+                        "Graph file item '{}' reported negative size {raw_size}",
+                        item.id
+                    ))
+                })?,
+                None => 0,
+            };
             // `cTag` is optional metadata; missing `cTag` stays `None` and NEVER means unchanged.
             let ctag = item.ctag.filter(|s| !s.is_empty());
             let hash = match item
@@ -829,5 +845,46 @@ mod tests {
         assert!(parse_rfc3339_to_unix_ms("not-a-timestamp").is_err());
         assert!(parse_rfc3339_to_unix_ms("2024-02-28T12:00:00.").is_err());
         assert!(parse_rfc3339_to_unix_ms("2024-02-28T12:00:00").is_err());
+    }
+
+    #[test]
+    fn directory_with_negative_graph_size_and_child_count_deserializes_cleanly() {
+        let json = r#"{
+            "id": "dir-1",
+            "name": "test",
+            "size": -14995,
+            "folder": { "childCount": -1 },
+            "parentReference": { "path": "/drive/root:/sumsync-test" },
+            "lastModifiedDateTime": "2026-12-14T19:00:00Z"
+        }"#;
+        let item: GraphDriveItem = serde_json::from_str(json).expect("should deserialize");
+        let full_path = RelPath::from_segments(["sumsync-test", "test"]).unwrap();
+        let rel_path = RelPath::from_segments(["test"]).unwrap();
+        let lookup = classify_path_item(item, &full_path, &rel_path).expect("should classify");
+        match lookup {
+            PathLookup::Exact(resolved) => {
+                assert_eq!(resolved.entry.kind, EntryKind::Directory);
+                assert_eq!(resolved.entry.size, 0);
+                assert_eq!(resolved.folder_child_count, None);
+            }
+            other => panic!("expected Exact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_with_negative_graph_size_returns_permanent_error() {
+        let json = r#"{
+            "id": "file-1",
+            "name": "index.html",
+            "size": -14995,
+            "file": {},
+            "parentReference": { "path": "/drive/root:/sumsync-test/test" },
+            "lastModifiedDateTime": "2026-12-14T19:00:00Z"
+        }"#;
+        let item: GraphDriveItem = serde_json::from_str(json).expect("should deserialize");
+        let full_path = RelPath::from_segments(["sumsync-test", "test", "index.html"]).unwrap();
+        let rel_path = RelPath::from_segments(["test", "index.html"]).unwrap();
+        let err = classify_path_item(item, &full_path, &rel_path).unwrap_err();
+        assert!(matches!(err, StorageError::Permanent(_)));
     }
 }
