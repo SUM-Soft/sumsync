@@ -14,7 +14,7 @@ body:
     attributes:
       label: SumSync version
       description: Output of `sumsync --version`
-      placeholder: "sumsync 0.3.0"
+      placeholder: "sumsync 0.3.x"
     validations:
       required: true
 
