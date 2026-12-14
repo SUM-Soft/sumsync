@@ -10,9 +10,9 @@
 > *(Note: SumSync is a file synchronization engine with protective version snapshots — not a replacement for dedicated off-site or archival backups.)*
 
 <p align="center">
-  <img src="docs/assets/sumsync-demo.gif" alt="SumSync CLI demo: dry-run plan, conflict-safe sync, and atomic version restore" width="800" />
+  <img src="docs/assets/sumsync-demo.gif" alt="SumSync v0.3.0 CLI demo: OneDrive Personal dry-run plan, QuickXorHash-verified conflict-safe sync, and atomic version restore" width="800" />
   <br />
-  <em>Preview with <code>sumsync plan</code> · Hold conflicts untouched during <code>sumsync sync</code> · Restore atomically with <code>sumsync versions restore</code> (<a href="https://www.sumsoftsolutions.com/products/sumsync/#demo">watch 40s narrated demo</a>)</em>
+  <em>Preview Local ↔ OneDrive Personal changes with <code>sumsync plan</code> · Hold conflicts untouched during verified <code>sumsync sync</code> · Restore atomically with <code>sumsync versions restore</code> (<a href="https://www.sumsoftsolutions.com/products/sumsync/#demo">watch 40s narrated demo</a>)</em>
 </p>
 
 ---
