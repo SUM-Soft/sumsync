@@ -1,7 +1,7 @@
 # SumSync Spec — CLI Surface (`sumsync-cli`)
 
 > **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §11)  
-> **Scope & Context:** Headless CLI & daemon frontend; see [`../SPEC.md`](../SPEC.md) & [`runner.md`](runner.md)
+> **Scope & Context:** Headless, automation-ready CLI frontend; see [`../SPEC.md`](../SPEC.md) & [`runner.md`](runner.md)
 
 ---
 
@@ -43,8 +43,8 @@ sumsync auth login onedrive --name server --device-code
 sumsync auth status [--name <name>] [--provider onedrive] [--json]
 sumsync auth logout onedrive --name home [--json]
 
-# Daemon mode (runs scheduled & real-time jobs; systemd-ready)
-sumsync daemon --config ~/.config/sumsync/config.toml
+# Unattended scheduled runs (invoke via systemd timers, cron, launchd, or Windows Task Scheduler)
+sumsync sync "Home-Backup" --non-interactive --json
 ```
 
 ### 11.1 Safe Job Deletion (`sumsync job delete`)

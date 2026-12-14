@@ -36,7 +36,7 @@ To keep specifications maintainable as SumSync grows across `v0.1`–`v0.5`, nor
    [0. Lock, Fence & Reconcile] -> [1. Scan Left & Right] -> [2. Pure 3-Way Planner] -> [3. Safety & Preview Gate] -> [4. Journaled Executor]
        (OS Lock + Recovery)            (Async I/O)            (Zero I/O, Pure Rust)       (Circuit Breakers + UI)      (Atomic + Verified)
    ```
-3. **Linux First-Class:** Headless CLI & `systemd`-friendly daemon run 100% of the core engine—no display server required (any frontend stays a thin shell over the same crates).
+3. **Linux First-Class:** Headless, automation-ready CLI runs 100% of the core engine—no display server required, designed for unattended scheduling via `systemd` timers, `cron`, `launchd`, or Windows Task Scheduler (any frontend or background service stays a thin shell over the same crates).
 4. **Cross-OS Correctness:** Explicit handling of case-sensitivity (`ext4` vs `NTFS`/OneDrive), case-only renames, timestamp granularity (`FAT32` 2s vs `NTFS`/`ext4`), Unicode normalization (`NFC` + NFC collision detection), full Unicode case folding (`icu_casemap`), Windows long paths (`\\?\`) and reserved device names, symlink containment, and OneDrive filename/path-length rules.
 5. **Safe-by-Default Execution:** Dry-run planning (`sumsync plan`) is the default workflow. Unattended/automated runs NEVER perform destructive actions when any `SafetyViolation` or blocking `PlanIssue` exists, or when unattended deletes are not explicitly enabled.
 6. **Simulation-Verified:** Every sync invariant (**I1–I12**) is continuously verified via deterministic in-memory chaos simulation (`MemoryEndpoint` + `proptest`) on local & simulated endpoints **before** touching real cloud APIs, complemented by real OS integration tests on Linux (`ext4`) and Windows (`NTFS`). *(Property-based testing provides strong empirical assurance across adversarial interleavings, not a formal mathematical proof.)*
@@ -67,7 +67,7 @@ sumsync/                             # Public repository (MIT OR Apache-2.0)
 │   ├── sumsync-onedrive/             # Microsoft Graph API (PKCE + Device Code, /delta, QuickXorHash)
 │   └── sumsync-remote/               # Pure-Rust NAS/Cloud: SFTP (russh-sftp), SMB2/3 (smb2), S3/WebDAV (opendal)
 └── apps/
-    └── sumsync-cli/                  # Headless CLI + daemon mode (`sumsync` binary)
+    └── sumsync-cli/                  # Headless, automation-ready CLI (`sumsync` binary)
 ```
 
 ### 2.2 Strict Dependency DAG (Enforced by Code Review & CI)
@@ -121,7 +121,7 @@ Every PR touching `sumsync-model`, `sumsync-engine`, `sumsync-state`, or `sumsyn
 4. **Step 4:** `sumsync-state` (SQLite WAL + `synchronous = FULL`, `user_version` migrations with online backup + downgrade guard, monotonic `fencing_token` `job_locks`, `baseline_entries` incl. `symlink_target`, `transfer_journal` incl. `action_group_id` & `resumed_from_op_id`, `run_audit_events` + CRUD tests).
 5. **Step 5:** `sumsync-runner` (OS exclusive file lock + fenced SQLite lease + heartbeat, Startup Reconciliation Cases A/B/C + compound group recovery + clean `resumable` adoption, DAG-clean delta merge, two-pass hash loop, two-sided TOCTOU, `VerifyPolicy`, collision-free versioning + **all `proptest` invariants I1–I8, I10–I12** + real Linux/Windows OS integration tests).
 6. **Step 6:** `sumsync-onedrive` (`QuickXorHash` + **I9**, least-privilege `Files.ReadWrite` PKCE/Device Code + `AADSTS65001`/`AADSTS50105` diagnostics, pure `DeltaBatch` returning last-occurrence deduplicated items, verified Graph `If-Match` matrix, optional `cTag`, AEAD-encrypted resumable 320 KiB chunked upload with per-chunk `session_expires_ms` refresh + final-chunk source guard + post-upload verification + mock HTTP tests).
-7. **Step 7:** `sumsync-cli` (`job`, `plan`, `sync`, `audit`, `conflicts`, `versions`, `auth`, `daemon` — Local CLI delivered first for `v0.1`/`v0.2`, OneDrive commands wired in `v0.3`).
+7. **Step 7:** `sumsync-cli` (`job`, `plan`, `sync`, `audit`, `conflicts`, `versions`, `auth` — Local CLI delivered in `v0.1`/`v0.2`, OneDrive commands wired in `v0.3`; unattended scheduling integrates with `systemd` timers, `cron`, `launchd`, and Windows Task Scheduler via `--non-interactive`).
 8. **Step 8:** `sumsync-remote` (`smb2` + `russh-sftp` + `opendal` for NAS & S3/WebDAV backups).
 
 ### 12.3 Hard Engineering Rules

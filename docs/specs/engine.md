@@ -146,7 +146,7 @@ For every non-excluded, non-blocked `path` in `Union(Left, Right, Baseline)`:
 
 #### Formal Semantics of `--force-delete-override`
 - Strictly an **interactive, single-run CLI override** that overrides **ONLY** `SafetyViolation::DeleteThresholdExceeded`.
-- **Forbidden** in `--non-interactive` and `daemon` modes (CLI MUST reject combining `--non-interactive` with `--force-delete-override`).
+- **Forbidden** in unattended (`--non-interactive`) runs (CLI MUST reject combining `--non-interactive` with `--force-delete-override`).
 - **NEVER** overrides `SafetyViolation::PossibleUnmountedRoot` (requires separate explicit `--confirm-empty-root`) and **NEVER** overrides any `PlanIssue` with `can_be_overridden == false`.
 
 ### 6.7 Step 5 — Mandatory 5-Stage Dependency-Safe Action Ordering

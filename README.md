@@ -27,7 +27,7 @@
   - Two-sided TOCTOU checks (source stability mid-read + target stability pre-overwrite/delete)
   - Collision-free version snapshots before destructive operations (`.sumsync-versions/<timestamp>_<run_id>/<op_id>/<path>`)
   - Empty-root unmounted NAS/USB circuit breaker, delete-threshold circuit breaker, case-collision & Unicode NFC collision guards
-- **Linux First-Class & Cross-OS Correct:** Headless CLI running identically across Linux, Windows, and macOS (`sumsync daemon` background scheduling planned for an upcoming release).
+- **Linux First-Class & Cross-OS Correct:** Headless, automation-ready CLI running identically across Linux, Windows, and macOS — ready for unattended scheduling via `systemd` timers, `cron`, `launchd`, or Windows Task Scheduler (`--non-interactive`, OS lock overlap protection, and encrypted `LoadCredential`/keyfile vault).
 
 ## How SumSync Compares
 

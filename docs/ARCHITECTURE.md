@@ -37,7 +37,7 @@ sumsync/
 │   ├── sumsync-onedrive/      # Pure-Rust Microsoft Graph client (PKCE/Device Code, /delta, QuickXorHash)
 │   └── sumsync-remote/        # Pure-Rust SMB2/3, SFTP (russh-sftp), S3 & WebDAV (OpenDAL)
 └── apps/
-    └── sumsync-cli/           # Headless CLI & systemd-ready daemon (`sumsync` binary)
+    └── sumsync-cli/           # Headless, automation-ready CLI (`sumsync` binary)
 ```
 
 ### Dependency Rules

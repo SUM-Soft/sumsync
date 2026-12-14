@@ -10,7 +10,7 @@
 1. **Zero Secrets in Config or Job Tables:** `jobs` and TOML configs store only opaque `account_id` references.
 2. **Credential Storage & Headless Daemon Unlock:**
    - **Headless Daemon Unlock (`v0.2`, `sumsync-runner` `DaemonUnlockSource` + `EncryptedFileSecretStore`):**
-     - Implements `sumsync_storage::SecretStore` backed by an encrypted local vault file (`ChaCha20-Poly1305`, `0600`) for headless Linux servers without D-Bus and unattended daemon runs.
+     - Implements `sumsync_storage::SecretStore` backed by an encrypted local vault file (`ChaCha20-Poly1305`, `0600`) for headless Linux servers without D-Bus and unattended scheduled runs.
      - **Unlock Sources & Defaults:**
        - `systemd` `LoadCredential=`: `$CREDENTIALS_DIRECTORY/<name>`, defaulting to credential name **`sumsync-vault-key`** (`<name>` must be a single path segment; empty names, `.`, `..`, `/`, `\`, and NUL are rejected).
        - Explicit `0600` keyfile: **`$SUMSYNC_KEYFILE`** environment variable or an explicit filesystem path.
@@ -37,7 +37,7 @@
      - Implements `sumsync_storage::SecretStore` backed by the native platform keyring (`keyring` crate: Windows Credential Manager via `windows-native`, macOS Keychain via `apple-native`, and Linux Freedesktop Secret Service via pure-Rust D-Bus `async-secret-service` + `crypto-rust` with zero OpenSSL/`libdbus` C dependencies).
      - Runs blocking OS keyring operations on Tokio's blocking thread pool (`spawn_blocking`) serialized per store instance, stores raw UTF-8 secret bytes (`set_secret`/`get_secret` to maximize Windows Credential Manager's 2,560-byte blob limit), zeroizes transient byte buffers via `Zeroizing`, and never exposes raw secret bytes in errors or `Debug`.
      - Used by default on desktop environments when neither `--keyfile` nor `$CREDENTIALS_DIRECTORY/<name>` / `$SUMSYNC_KEYFILE` is configured; on headless systems without a desktop keyring (`NoStorageAccess`), surfaces actionable guidance to configure the encrypted local vault.
-   - **Deferred to later `v0.3`+ milestones:** Interactive Argon2id passphrase prompting/unlock when no OS keyring is available and `sumsync daemon` CLI subcommands.
+   - **Deferred to later milestones:** Interactive Argon2id passphrase prompting/unlock when no OS keyring is available.
 3. **Formal AEAD Envelope for `transfer_journal.upload_session_url_enc`:**
    - Algorithm: `ChaCha20-Poly1305` (256-bit key stored in OS keyring / headless vault).
    - Binary envelope layout:
