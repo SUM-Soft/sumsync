@@ -59,36 +59,36 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 ## Installation
 
-> **Latest release (`v0.3.0`):** Delivers native **Local ↔ OneDrive Personal** synchronization (`sumsync-onedrive` over Microsoft Graph v1.0 with OAuth 2.0 PKCE & Device Code auth, pure-Rust `QuickXorHash` **I9**, transactional `/delta`, and AEAD-encrypted resumable 320 KiB chunked uploads) alongside the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. OneDrive for Business & SharePoint Document Libraries ship in `v0.4`.
+> **Latest release:** See [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases/latest) and [CHANGELOG.md](CHANGELOG.md). The `v0.3` series delivers native **Local ↔ OneDrive Personal** synchronization (`sumsync-onedrive` over Microsoft Graph v1.0 with OAuth 2.0 PKCE & Device Code auth, pure-Rust `QuickXorHash` **I9**, transactional `/delta`, and AEAD-encrypted resumable 320 KiB chunked uploads) alongside the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. OneDrive for Business & SharePoint Document Libraries ship in `v0.4`.
 
 ### Pre-built Binaries (GitHub Releases)
 
-Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases):
+Download the archive for your platform along with `SHA256SUMS` from the [latest GitHub Release](https://github.com/SUM-Soft/sumsync/releases/latest) (where `<version>` is the release tag, e.g. `v0.3.x`):
 
-- **Linux (`x86_64`):** `sumsync-v0.3.0-linux-x86_64.tar.gz`
-- **Windows (`x86_64`):** `sumsync-v0.3.0-windows-x86_64.zip`
-- **macOS (Apple Silicon):** `sumsync-v0.3.0-macos-arm64.tar.gz`
-- **macOS (Intel):** `sumsync-v0.3.0-macos-x86_64.tar.gz`
+- **Linux (`x86_64`):** `sumsync-<version>-linux-x86_64.tar.gz`
+- **Windows (`x86_64`):** `sumsync-<version>-windows-x86_64.zip`
+- **macOS (Apple Silicon):** `sumsync-<version>-macos-arm64.tar.gz`
+- **macOS (Intel):** `sumsync-<version>-macos-x86_64.tar.gz`
 
 Verify the checksum, extract, and confirm the binary runs:
 
 ```bash
-# Linux
+# Linux (set VERSION to the release tag)
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf sumsync-v0.3.0-linux-x86_64.tar.gz
-./sumsync-v0.3.0-linux-x86_64/sumsync --version
+tar -xzf "sumsync-${VERSION}-linux-x86_64.tar.gz"
+"./sumsync-${VERSION}-linux-x86_64/sumsync" --version
 
 # macOS (replace <platform> with macos-arm64 or macos-x86_64)
-grep "sumsync-v0.3.0-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
-tar -xzf sumsync-v0.3.0-<platform>.tar.gz
-./sumsync-v0.3.0-<platform>/sumsync --version
+grep "sumsync-${VERSION}-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf "sumsync-${VERSION}-<platform>.tar.gz"
+"./sumsync-${VERSION}-<platform>/sumsync" --version
 ```
 
 ```powershell
-# Windows (PowerShell)
-Get-FileHash .\sumsync-v0.3.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\sumsync-v0.3.0-windows-x86_64.zip -DestinationPath .
-.\sumsync-v0.3.0-windows-x86_64\sumsync.exe --version
+# Windows (PowerShell; set $Version to the release tag)
+Get-FileHash ".\sumsync-$Version-windows-x86_64.zip" -Algorithm SHA256
+Expand-Archive ".\sumsync-$Version-windows-x86_64.zip" -DestinationPath .
+".\sumsync-$Version-windows-x86_64\sumsync.exe" --version
 ```
 
 ### Build from Source
