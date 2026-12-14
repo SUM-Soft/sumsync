@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-14
+
+### Fixed
+
+- Deserialized Microsoft Graph `DriveItem.size` and `folder.childCount` as `Option<i64>` in `sumsync-onedrive` so negative folder size counters returned by OneDrive Personal (after moving/deleting files out of a folder) no longer fail `GraphResponse::json` deserialization; directory `size` remains `0`, negative `childCount` falls back to explicit `/children?$top=1` probing, and negative file sizes fail closed with `StorageError::Permanent`.
+
 ## [0.3.0] - 2026-12-14
 
 **`v0.3` — OneDrive Personal Backend (`sumsync-onedrive`)** (tracked under [#7](https://github.com/SUM-Soft/sumsync/issues/7)): native pure-Rust **Local ↔ OneDrive Personal** synchronization over Microsoft Graph v1.0 (`rustls-tls`, zero OpenSSL / `native-tls`, strictly DAG-isolated from `sumsync-state`), pure-Rust 160-bit `QuickXorHash` (**I9**), OAuth 2.0 PKCE & headless Device Code auth with OS keyring and encrypted vault support, transactional `/delta` cursors with `remote_item_index` merging, verified Graph `If-Match` preconditions, AEAD-encrypted resumable 320 KiB chunked uploads with final-chunk source mutation guards, full `I1–I12` mocked Graph E2E/invariant coverage, and live Personal OneDrive verification. Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
