@@ -1,6 +1,6 @@
 [package]
 name = "sumsync-cli"
-description = "Headless CLI frontend (`sumsync`) for local-to-local synchronization, diff previews, and audit trails"
+description = "Headless CLI frontend (`sumsync`) for safe local and OneDrive Personal synchronization, diff previews, conflict/version recovery, and audit trails"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

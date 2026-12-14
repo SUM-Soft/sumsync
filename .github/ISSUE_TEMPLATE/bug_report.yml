@@ -14,7 +14,7 @@ body:
     attributes:
       label: SumSync version
       description: Output of `sumsync --version`
-      placeholder: "sumsync 0.2.0"
+      placeholder: "sumsync 0.3.0"
     validations:
       required: true
 
@@ -36,8 +36,8 @@ body:
     id: filesystems
     attributes:
       label: Left / Right filesystems
-      description: Filesystems involved (e.g., ext4 ↔ exFAT USB, NTFS ↔ NTFS, APFS ↔ FAT32)
-      placeholder: "ext4 -> NTFS"
+      description: Filesystems or endpoints involved (e.g., ext4 ↔ OneDrive Personal, ext4 ↔ exFAT USB, NTFS ↔ NTFS, APFS ↔ FAT32)
+      placeholder: "ext4 -> OneDrive Personal"
     validations:
       required: false
 

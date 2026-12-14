@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+**`v0.3` — OneDrive Personal Backend (`sumsync-onedrive`)** (tracked under [#7](https://github.com/SUM-Soft/sumsync/issues/7)): native pure-Rust **Local ↔ OneDrive Personal** synchronization over Microsoft Graph v1.0 (`rustls-tls`, zero OpenSSL / `native-tls`, strictly DAG-isolated from `sumsync-state`), pure-Rust 160-bit `QuickXorHash` (**I9**), OAuth 2.0 PKCE & headless Device Code auth with OS keyring and encrypted vault support, transactional `/delta` cursors with `remote_item_index` merging, verified Graph `If-Match` preconditions, AEAD-encrypted resumable 320 KiB chunked uploads with final-chunk source mutation guards, full `I1–I12` mocked Graph E2E/invariant coverage, and live Personal OneDrive verification. Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
+
+### Added
+
+- **OneDrive Personal Graph HTTP foundation (`sumsync-onedrive`):** Pure-Rust Microsoft Graph v1.0 client (`reqwest` + `rustls-tls`, zero `sumsync-state` dependency enforced in `.github/scripts/check-dag.sh`) with `User-Agent: ISV|SUMsoft|SumSync/<version>`, default max 4 concurrent requests per endpoint, `429`/`503` `Retry-After` (seconds & HTTP-date) + CSPRNG jitter backoff, same-origin bearer token guard, anti-downgrade redirect policy, secret URL redaction, and full OneDrive filename + 400-UTF-16-code-unit path validation ([#61](https://github.com/SUM-Soft/sumsync/issues/61)).
+- **Pure-Rust `QuickXorHash` (Invariant I9, `sumsync-onedrive`):** Streaming 160-bit `QuickXorHash` (`HashStrength::ProviderChecksum`), verified against Microsoft's official reference test vectors (empty `AAAAAAAAAAAAAAAAAAAAAAAAAAA=`, `<20B`, exact `20B`, `160B` period, `>1 MiB`), an independent `u64[3]` reference, and chunking-independence `proptest` suites ([#61](https://github.com/SUM-Soft/sumsync/issues/61)).
+- **OAuth 2.0 PKCE + Device Code auth, OS keyring & `sumsync auth` CLI (`sumsync-onedrive` + `sumsync-storage` + `sumsync-cli`):** Desktop Authorization Code + PKCE (`S256`) loopback listener (`127.0.0.1:<ephemeral_port>/callback`) with constant-time `state` validation, headless/SSH Device Code Flow (`--device-code` or automatic when no display is present), least-privilege `offline_access` + `Files.ReadWrite` scopes (default SUMsoft Entra ID client ID with `--client-id` / `--tenant` BYO override), `OsKeyringSecretStore` (Windows Credential Manager, macOS Keychain, pure-Rust Linux Freedesktop Secret Service) alongside the headless encrypted local vault (`vault.ssv`), proactive token refresh with atomic refresh-token rotation, actionable `AADSTS65001` / `AADSTS50105` / `invalid_grant` diagnostics, and `sumsync auth login onedrive` / `logout onedrive` / `status` commands with owner-only non-secret `accounts.json` metadata ([#62](https://github.com/SUM-Soft/sumsync/issues/62)).
+- **DAG-clean `/delta` scan & `remote_item_index` merge (`sumsync-onedrive` + `sumsync-runner`):** Full `@odata.nextLink` -> `@odata.deltaLink` pagination on `/drive/root/delta` with keep-last deduplication, `HTTP 410 Gone` (`CursorExpired`) full-reset recovery, recursive `enumerate_subtree_by_id` backfill for moved-in folders, in-memory `remote_item_index` merging and top-down `RelPath` reconstruction with zero SQLite write locks held during HTTP I/O, and single short fenced SQLite commits of index + cursor updates ([#63](https://github.com/SUM-Soft/sumsync/issues/63)).
+- **Verified Graph `If-Match` mutation matrix & 0-byte `PUT` carve-out (`sumsync-onedrive`):** Conditional `If-Match: <eTag>` on `PATCH /items/{id}`, `DELETE /items/{id}` (with non-empty directory protection), and `POST .../createUploadSession`; 0-byte `PUT .../content` + `PATCH` mtime carve-out verifying empty `QuickXorHash`; strict `eTag` vs. optional `cTag` semantics (missing `cTag` never treated as unchanged); and streaming `/content` downloads with cross-origin auth/referer stripping ([#64](https://github.com/SUM-Soft/sumsync/issues/64)).
+- **Resumable 320 KiB chunked uploads, final-chunk source guard & `QuickXorHash` verification (`sumsync-onedrive`):** Adaptive 320 KiB-aligned chunk sizing (`10 MiB` default, halving down to `1.28 MiB` on throttling/transient errors), per-chunk `session_expires_ms` refresh persisted via `CheckpointCallback`, mid-file `nextExpectedRanges` resume + `416` range recovery, `PreCommitHook` source-stability verification strictly before transmitting the buffered final chunk (`DELETE uploadUrl` on mid-read mutation — Invariant **I12**), and mandatory post-upload `QuickXorHash` verification failing closed with `VerificationMismatch` ([#65](https://github.com/SUM-Soft/sumsync/issues/65)).
+- **Local ↔ OneDrive CLI wiring, E2E/invariant suites & live smoke test (`sumsync-runner` + `sumsync-cli` + CI):** Non-secret `onedrive://<account>[/<subfolder>]` URI support across `job create`, `plan`, `sync`, and `conflicts resolve` with `--vault` / `--keyfile` and automatic AEAD `UploadSessionCipher` sealing; in-process `StatefulMockGraphServer` driving Local ↔ OneDrive E2E (`TwoWay`, `Mirror`, `Update`, crash/resume, `410`/`412`/`429`/`503`) and `I1–I12` invariant suites; plus an opt-in `#[ignore]` live Personal OneDrive smoke test (`onedrive_live_smoke`) and manual GitHub Actions workflow ([#66](https://github.com/SUM-Soft/sumsync/issues/66)).
+
+### Changed
+
+- Updated workspace dependencies (`rusqlite` 0.40, `fs4` 1.1, `base64` 0.23, `sha2` 0.11, and minor/patch updates) while preserving Rust MSRV **1.85** (`edition = "2024"`).
+
+### Fixed
+
+- Preserved `offline_access` on OAuth refresh-token exchanges so rotated tokens remain long-lived across refreshes ([#66](https://github.com/SUM-Soft/sumsync/issues/66)).
+- Handled optional `/delta` `cTag` hydration cleanly in runner snapshot comparison (`entry_matches_snapshot`) so omitted Graph `cTag` metadata never causes false mismatches ([#66](https://github.com/SUM-Soft/sumsync/issues/66)).
+- Hardened `GraphClient::with_sleeper` and `SUMSYNC_ONEDRIVE_GRAPH_URL` validation to accept only `https://` or loopback `http://` endpoints without query parameters, fragments, or embedded credentials ([#66](https://github.com/SUM-Soft/sumsync/issues/66)).
+- Checked mtime tolerance accurately in the `sumsync-runner` conflict-resolution `proptest`.
+
 ## [0.2.0] - 2026-12-10
 
 > **First Release:** `v0.2.0` is the first full (non-pre-release) release of SumSync, delivering the hardened Local ↔ Local CLI with complete crash recovery. Only SemVer pre-release tags (e.g. `v0.3.0-rc.1`) publish as GitHub pre-releases from now on. OneDrive Personal (`sumsync-onedrive`, [#7](https://github.com/SUM-Soft/sumsync/issues/7)) ships in `v0.3`. Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
@@ -60,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Full startup crash-recovery reconciliation, `fencing_token` split-brain hardening, `sumsync conflicts` / `sumsync versions` CLI commands, and the `proptest` chaos (`I1–I8, I10–I12`) & Linux/Windows real-OS integration suites are scheduled for `v0.2` ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
 - OneDrive Personal/Business (`sumsync-onedrive`), NAS/Cloud backends (`sumsync-remote`), and `sumsync daemon` mode are scheduled for `v0.3`–`v0.5`.
 
-[Unreleased]: https://github.com/SUM-Soft/sumsync/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/SUM-Soft/sumsync/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/SUM-Soft/sumsync/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SUM-Soft/sumsync/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SUM-Soft/sumsync/releases/tag/v0.1.0

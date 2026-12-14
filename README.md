@@ -34,9 +34,9 @@
 SumSync focuses specifically on **deterministic dry-run planning, crash-recoverable dual-write state, and explicit conflict/version safety** in a single zero-FFI Rust binary:
 
 - **vs. `rsync`:** `rsync` excels at one-way mirroring over SSH, but does not maintain a 3-way baseline for bidirectional conflict detection or atomic crash-reconciled version recovery.
-- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync aims for single-binary local, OneDrive (`v0.3`–`v0.4`), and NAS/cloud (`v0.5`) sync.
+- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync ships single-binary local and OneDrive Personal (`v0.3`) sync today, with OneDrive for Business/SharePoint (`v0.4`) and NAS/cloud (`v0.5`) next.
 - **vs. `rclone bisync`:** `rclone` supports dozens of remotes today, whereas SumSync trades breadth for a strictly verified, pure zero-I/O 3-way planner (`proptest` invariants **I1–I12**), fenced OS+SQLite locks, and built-in collision-free version snapshots.
-- **vs. `Syncthing`:** `Syncthing` is ideal for continuous peer-to-peer mesh sync between always-on devices; SumSync targets explicit, previewable job-based sync (`plan` → `sync` → `audit`) across local drives, removable media, and (upcoming) OneDrive/NAS endpoints.
+- **vs. `Syncthing`:** `Syncthing` is ideal for continuous peer-to-peer mesh sync between always-on devices; SumSync targets explicit, previewable job-based sync (`plan` → `sync` → `audit`) across local drives, removable media, OneDrive Personal, and upcoming OneDrive Business/NAS endpoints.
 
 ## Architecture Overview
 
@@ -59,36 +59,36 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 ## Installation
 
-> **Latest release (`v0.2.0`):** The first full release of SumSync delivers the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, `conflicts` / `versions` inspection & restore commands, and the `proptest` chaos + real-OS integration suites. OneDrive Personal ships in `v0.3`.
+> **Latest release (`v0.3.0`):** Delivers native **Local ↔ OneDrive Personal** synchronization (`sumsync-onedrive` over Microsoft Graph v1.0 with OAuth 2.0 PKCE & Device Code auth, pure-Rust `QuickXorHash` **I9**, transactional `/delta`, and AEAD-encrypted resumable 320 KiB chunked uploads) alongside the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. OneDrive for Business & SharePoint Document Libraries ship in `v0.4`.
 
 ### Pre-built Binaries (GitHub Releases)
 
 Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases):
 
-- **Linux (`x86_64`):** `sumsync-v0.2.0-linux-x86_64.tar.gz`
-- **Windows (`x86_64`):** `sumsync-v0.2.0-windows-x86_64.zip`
-- **macOS (Apple Silicon):** `sumsync-v0.2.0-macos-arm64.tar.gz`
-- **macOS (Intel):** `sumsync-v0.2.0-macos-x86_64.tar.gz`
+- **Linux (`x86_64`):** `sumsync-v0.3.0-linux-x86_64.tar.gz`
+- **Windows (`x86_64`):** `sumsync-v0.3.0-windows-x86_64.zip`
+- **macOS (Apple Silicon):** `sumsync-v0.3.0-macos-arm64.tar.gz`
+- **macOS (Intel):** `sumsync-v0.3.0-macos-x86_64.tar.gz`
 
 Verify the checksum, extract, and confirm the binary runs:
 
 ```bash
 # Linux
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf sumsync-v0.2.0-linux-x86_64.tar.gz
-./sumsync-v0.2.0-linux-x86_64/sumsync --version
+tar -xzf sumsync-v0.3.0-linux-x86_64.tar.gz
+./sumsync-v0.3.0-linux-x86_64/sumsync --version
 
 # macOS (replace <platform> with macos-arm64 or macos-x86_64)
-grep "sumsync-v0.2.0-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
-tar -xzf sumsync-v0.2.0-<platform>.tar.gz
-./sumsync-v0.2.0-<platform>/sumsync --version
+grep "sumsync-v0.3.0-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf sumsync-v0.3.0-<platform>.tar.gz
+./sumsync-v0.3.0-<platform>/sumsync --version
 ```
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\sumsync-v0.2.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\sumsync-v0.2.0-windows-x86_64.zip -DestinationPath .
-.\sumsync-v0.2.0-windows-x86_64\sumsync.exe --version
+Get-FileHash .\sumsync-v0.3.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\sumsync-v0.3.0-windows-x86_64.zip -DestinationPath .
+.\sumsync-v0.3.0-windows-x86_64\sumsync.exe --version
 ```
 
 ### Build from Source
@@ -100,7 +100,7 @@ cargo install --path apps/sumsync-cli --locked
 sumsync --version
 ```
 
-## CLI Quickstart (`v0.2` Local ↔ Local)
+## CLI Quickstart (Local ↔ Local)
 
 ```bash
 # 1. Create a two-way local sync job with 30-day version snapshots

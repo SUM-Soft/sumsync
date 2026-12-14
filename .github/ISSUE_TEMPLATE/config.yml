@@ -2,7 +2,7 @@ blank_issues_enabled: true
 contact_links:
   - name: GitHub Discussions (Questions, Ideas & Architecture Feedback)
     url: https://github.com/SUM-Soft/sumsync/discussions
-    about: Ask usage questions, share feedback on v0.2.0, or discuss design and roadmap ideas.
+    about: Ask usage questions, share feedback on v0.3.0, or discuss design and roadmap ideas.
   - name: Security Policy
     url: https://github.com/SUM-Soft/sumsync/blob/master/SECURITY.md
     about: Report security vulnerabilities privately via GitHub Security Advisories.
