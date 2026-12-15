@@ -47,6 +47,8 @@ sumsync auth logout onedrive --name home [--json]
 sumsync sync "Home-Backup" --non-interactive --json
 ```
 
+> **Exclude Glob Semantics:** `--exclude "**/node_modules/**"` excludes the directory `node_modules` at any depth **and its entire subtree** — the bare directory itself is never created on the target endpoint, even when empty (the directory-only derived match documented in `docs/specs/model.md` §3.3). File-level semantics are unchanged: a plain *file* is only excluded when it literally matches the pattern.
+
 ### 11.1 Safe Job Deletion (`sumsync job delete`)
 
 ```bash

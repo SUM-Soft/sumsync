@@ -154,6 +154,8 @@ fn cli_job_crud_plan_sync_and_audit_end_to_end() {
     assert_eq!(sync_json["run"]["counters"]["files_copied"], 1);
     assert_eq!(fs::read(env.right.join("notes.txt")).unwrap(), b"hello cli");
     assert!(!env.right.join("node_modules/ignored.js").exists());
+    // Issue #88: the excluded directory itself must never be created on the target.
+    assert!(!env.right.join("node_modules").exists());
 
     // 6. `audit <run-id> --json` and human-readable `audit <run-id>`.
     let audit_json_out = env.run(&["audit", &run_id, "--json"]);
@@ -183,6 +185,60 @@ fn cli_job_crud_plan_sync_and_audit_end_to_end() {
     assert!(second_plan_out.status.success());
     let second_plan_json: Value = serde_json::from_slice(&second_plan_out.stdout).unwrap();
     assert_eq!(second_plan_json["summary"]["actions"], 0);
+}
+
+#[test]
+fn cli_exclude_slash_suffix_patterns_never_create_empty_excluded_dirs() {
+    // Issue #88: `**/dir/**` excludes must suppress the directory itself on the target,
+    // not just its descendants. Covers both the canonical `**/dir/**` form and the
+    // bare-directory `**/dir` form documented in `docs/specs/cli.md` §11.
+    let env = CliTestEnv::new("exclude-dir-subtree");
+    write_file(&env.left, "keep.txt", b"keep");
+    write_file(&env.left, "node_modules/pkg/index.js", b"dep");
+    write_file(&env.left, ".git/HEAD", b"ref: refs/heads/main");
+    write_file(&env.left, "vendor/lib.rb", b"lib");
+
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    let create = env.run(&[
+        "job",
+        "create",
+        "Exclude-Dir-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &left_uri,
+        "--right",
+        &right_uri,
+        "--exclude",
+        "**/node_modules/**",
+        "--exclude",
+        "**/.git/**",
+        "--exclude",
+        "**/vendor",
+        "--versioning",
+        "trash:30d",
+        "--json",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let sync = env.run(&["sync", "Exclude-Dir-Job", "--json"]);
+    assert!(
+        sync.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+
+    // Only `keep.txt` reaches the target.
+    assert_eq!(fs::read(env.right.join("keep.txt")).unwrap(), b"keep");
+    // No excluded directory (empty or otherwise) is created on the target.
+    assert!(!env.right.join("node_modules").exists());
+    assert!(!env.right.join(".git").exists());
+    assert!(!env.right.join("vendor").exists());
 }
 
 #[test]

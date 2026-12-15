@@ -484,6 +484,123 @@ fn step0_post_baseline_user_filter_never_deletes() {
 }
 
 #[test]
+fn step0_slash_suffix_exclude_never_creates_empty_excluded_directory() {
+    // Issue #88: `**/node_modules/**` must exclude the bare `node_modules` directory
+    // itself, so no empty `CreateDir` leaks onto the target even when the subtree holds
+    // only excluded files.
+    let left = snap(vec![
+        dir_entry("node_modules", 1000, Some("L1")),
+        file_entry(
+            "node_modules/pkg/index.js",
+            20,
+            1000,
+            Some("L2"),
+            Some(b3(1)),
+        ),
+        file_entry("keep.txt", 10, 1000, Some("L3"), Some(b3(2))),
+    ]);
+    let right = snap(vec![]);
+    let baseline = base_map(vec![]);
+    let caps = EndpointCapabilities::linux_ext4();
+    let cfg = JobConfig {
+        filters: FilterRules {
+            exclude_globs: vec!["**/node_modules/**".to_owned()],
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+
+    let res = run_plan(&left, &right, &baseline, &caps, &caps, &cfg);
+    assert_eq!(
+        decision_for(&res, "node_modules").reason,
+        DecisionReason::ExcludedByUserFilter
+    );
+    assert_eq!(
+        decision_for(&res, "node_modules/pkg/index.js").reason,
+        DecisionReason::ExcludedByUserFilter
+    );
+    assert!(
+        res.actions
+            .iter()
+            .all(|a| !a.primary_path().as_str().starts_with("node_modules")),
+        "no action may target the excluded subtree"
+    );
+    assert!(
+        res.actions
+            .iter()
+            .all(|a| !matches!(a, Action::CreateDir { .. })),
+        "no directory may be created for the excluded subtree"
+    );
+    // Only `keep.txt` is copied.
+    assert_eq!(res.actions.len(), 1);
+    assert!(matches!(
+        &res.actions[0],
+        Action::Copy { path, .. } if path.as_str() == "keep.txt"
+    ));
+}
+
+#[test]
+fn step0_post_baseline_dir_subtree_exclude_protects_baseline_dirs() {
+    // Adding `**/node_modules/**` post-baseline must protect the already-synced
+    // `node_modules` directory and its descendants under `ExcludedByUserFilter`
+    // (never `Delete`).
+    let left = snap(vec![
+        dir_entry("node_modules", 1000, Some("L1")),
+        file_entry(
+            "node_modules/pkg/index.js",
+            20,
+            1000,
+            Some("L2"),
+            Some(b3(1)),
+        ),
+    ]);
+    let right = snap(vec![
+        dir_entry("node_modules", 1000, Some("R1")),
+        file_entry(
+            "node_modules/pkg/index.js",
+            20,
+            1000,
+            Some("R2"),
+            Some(b3(1)),
+        ),
+    ]);
+    let baseline = base_map(vec![
+        base_dir("node_modules", 1000, Some("L1"), Some("R1")),
+        base_file(
+            "node_modules/pkg/index.js",
+            20,
+            1000,
+            Some("L2"),
+            Some("R2"),
+            Some(b3(1)),
+        ),
+    ]);
+    let caps = EndpointCapabilities::linux_ext4();
+    let cfg = JobConfig {
+        filters: FilterRules {
+            exclude_globs: vec!["**/node_modules/**".to_owned()],
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+
+    let res = run_plan(&left, &right, &baseline, &caps, &caps, &cfg);
+    assert!(
+        res.actions.is_empty(),
+        "excluded baseline dirs/files must never generate Delete, got {} actions",
+        res.actions.len()
+    );
+    assert_eq!(
+        decision_for(&res, "node_modules").reason,
+        DecisionReason::ExcludedByUserFilter
+    );
+    assert_eq!(
+        decision_for(&res, "node_modules/pkg/index.js").reason,
+        DecisionReason::ExcludedByUserFilter
+    );
+}
+
+#[test]
 fn step0_cross_side_size_boundary_protection() {
     let left = snap(vec![
         // Grew past max_size = 1000 after being in baseline at 500

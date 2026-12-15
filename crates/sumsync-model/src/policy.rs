@@ -184,6 +184,11 @@ pub struct FilterRules {
 
 impl FilterRules {
     /// Compiles glob patterns and validates size bounds into a reusable [`CompiledFilterRules`].
+    ///
+    /// Each `exclude_globs` entry ending in `/**` additionally contributes its stripped form
+    /// (e.g. `**/node_modules/**` -> `**/node_modules`) to a directory-only exclusion set, so
+    /// bare directory paths are excluded too and never leave empty excluded directories on the
+    /// target (issue #88). The original patterns are never mutated.
     pub fn compile(
         &self,
         extra_trash_folder: Option<&str>,
@@ -200,6 +205,22 @@ impl FilterRules {
         let include_set = build_glob_set(&self.include_globs)?;
         let exclude_set = build_glob_set(&self.exclude_globs)?;
 
+        // Directory-aware derived exclusions (issue #88): globset never matches a bare
+        // directory path like `node_modules` against `**/node_modules/**` (the trailing
+        // `/**` requires at least one descendant segment), so an empty excluded directory
+        // would otherwise survive pre-filtering and get `CreateDir` on the target. For
+        // every exclude pattern ending in `/**`, also match the stripped pattern, but
+        // ONLY for `EntryKind::Directory` entries so file-level semantics of `**/dir/**`
+        // are unchanged (a *file* named `node_modules` is never excluded by it).
+        let dir_exclude_patterns: Vec<String> = self
+            .exclude_globs
+            .iter()
+            .filter_map(|pattern| pattern.strip_suffix("/**"))
+            .filter(|stripped| !stripped.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let dir_exclude_set = build_glob_set(&dir_exclude_patterns)?;
+
         let mut reserved_folders = vec![DEFAULT_VERSIONS_FOLDER.to_owned()];
         if let Some(custom) = extra_trash_folder {
             if custom != DEFAULT_VERSIONS_FOLDER {
@@ -211,6 +232,7 @@ impl FilterRules {
             include_set,
             has_includes: !self.include_globs.is_empty(),
             exclude_set,
+            dir_exclude_set,
             min_size: self.min_size,
             max_size: self.max_size,
             reserved_folders,
@@ -247,6 +269,10 @@ pub struct CompiledFilterRules {
     include_set: GlobSet,
     has_includes: bool,
     exclude_set: GlobSet,
+    /// Derived from `exclude_globs` entries ending in `/**` (trailing `/**` stripped);
+    /// consulted ONLY for `EntryKind::Directory` so `**/dir/**` also excludes the bare
+    /// directory `dir` itself without changing file-level semantics (issue #88).
+    dir_exclude_set: GlobSet,
     min_size: Option<u64>,
     max_size: Option<u64>,
     reserved_folders: Vec<String>,
@@ -266,12 +292,21 @@ impl CompiledFilterRules {
 
     /// Evaluates path-based rules only (system exclusions and include/exclude globs),
     /// ignoring `min_size` / `max_size` so `sumsync-engine` can perform cross-side size boundary checks.
+    ///
+    /// For `EntryKind::Directory`, exclude patterns ending in `/**` are additionally matched
+    /// with the trailing `/**` stripped (directory-only derived set), so `**/node_modules/**`
+    /// excludes the bare `node_modules` directory itself and never leaves an empty excluded
+    /// directory on the target (issue #88). File-level semantics are unchanged.
     pub fn evaluate_path(&self, path: &RelPath, kind: EntryKind) -> FilterDecision {
         if self.is_system_excluded(path) {
             return FilterDecision::ExcludedBySystemRule;
         }
 
         if self.exclude_set.is_match(path.as_str()) {
+            return FilterDecision::ExcludedByUserFilter;
+        }
+
+        if kind == EntryKind::Directory && self.dir_exclude_set.is_match(path.as_str()) {
             return FilterDecision::ExcludedByUserFilter;
         }
 
@@ -293,8 +328,9 @@ impl CompiledFilterRules {
     /// Evaluates system exclusions, user exclude/include globs, and file size filters for a single entry.
     ///
     /// Size bounds and `include_globs` apply to non-directory entries only; directories are kept
-    /// unless explicitly matched by `exclude_globs` or system rules so nested included files stay
-    /// reachable.
+    /// unless explicitly matched by `exclude_globs` (including the directory-only derived set for
+    /// `/**`-suffixed patterns, see [`Self::evaluate_path`]) or system rules so nested included
+    /// files stay reachable.
     pub fn evaluate(&self, path: &RelPath, kind: EntryKind, size: Option<u64>) -> FilterDecision {
         let path_decision = self.evaluate_path(path, kind);
         if path_decision != FilterDecision::Included {
