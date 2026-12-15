@@ -687,6 +687,74 @@ fn filter_rules_enforce_non_overridable_system_exclusions_and_split_size_eval() 
 }
 
 #[test]
+fn filter_rules_slash_suffix_excludes_bare_directory_itself_but_not_files() {
+    // Issue #88: `**/dir/**` must exclude the bare directory `dir` itself (so an empty
+    // excluded directory never gets `CreateDir` on the target), while the file-level
+    // semantics of the pattern stay unchanged (directory-only derived match).
+    let rules = FilterRules {
+        exclude_globs: vec![
+            "**/node_modules/**".to_owned(),
+            "**/*.tmp/**".to_owned(),
+            "**/vendor".to_owned(),
+        ],
+        ..FilterRules::default()
+    };
+    let compiled = rules.compile(None).unwrap();
+
+    // Bare directories matched via the derived set are excluded at any depth.
+    for dir in ["node_modules", "packages/app/node_modules", "vendor"] {
+        assert_eq!(
+            compiled.evaluate_path(&RelPath::new(dir).unwrap(), EntryKind::Directory),
+            FilterDecision::ExcludedByUserFilter,
+            "directory {dir} must be excluded"
+        );
+    }
+
+    // Descendant files remain excluded exactly as before.
+    assert_eq!(
+        compiled.evaluate_path(
+            &RelPath::new("node_modules/pkg/index.js").unwrap(),
+            EntryKind::File
+        ),
+        FilterDecision::ExcludedByUserFilter
+    );
+
+    // Directory-only semantics: `**/*.tmp/**` excludes a DIRECTORY named `build.tmp`
+    // but must NOT exclude a plain FILE named `release.tmp`.
+    assert_eq!(
+        compiled.evaluate_path(&RelPath::new("build.tmp").unwrap(), EntryKind::Directory),
+        FilterDecision::ExcludedByUserFilter
+    );
+    assert_eq!(
+        compiled.evaluate_path(&RelPath::new("release.tmp").unwrap(), EntryKind::File),
+        FilterDecision::Included
+    );
+
+    // Unrelated directories and look-alike names remain included.
+    assert_eq!(
+        compiled.evaluate_path(&RelPath::new("src").unwrap(), EntryKind::Directory),
+        FilterDecision::Included
+    );
+    assert_eq!(
+        compiled.evaluate_path(
+            &RelPath::new("node_modulesx").unwrap(),
+            EntryKind::Directory
+        ),
+        FilterDecision::Included
+    );
+
+    // The stored config keeps the user's original patterns verbatim.
+    assert_eq!(
+        rules.exclude_globs,
+        vec![
+            "**/node_modules/**".to_owned(),
+            "**/*.tmp/**".to_owned(),
+            "**/vendor".to_owned()
+        ]
+    );
+}
+
+#[test]
 fn job_config_defaults_and_validation_match_spec_v0_3_2() {
     let default_cfg = JobConfig::default();
     assert!(default_cfg.validate().is_ok());

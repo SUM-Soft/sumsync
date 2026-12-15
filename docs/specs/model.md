@@ -241,6 +241,8 @@ pub struct JobConfig {
 
 > **Validation Rule:** On config load/deserialization, `SafetyPolicy::max_delete_percent` MUST be validated to be finite (`!is_nan()`, `!is_infinite()`) and within `0.0..=100.0`, rejecting invalid configs early.
 
+> **Filter Compilation Rule (directory-aware `/**` excludes):** `FilterRules::compile` derives a directory-only exclusion set from every `exclude_globs` entry ending in `/**` by stripping the trailing `/**` (e.g. `**/node_modules/**` additionally matches the bare directory `node_modules` itself; `**/vendor` patterns are untouched). The derived set is consulted **only** for `EntryKind::Directory` entries, so file-level semantics of `**/dir/**` patterns are unchanged — a *file* named `node_modules` is never excluded by `**/node_modules/**`, only directories and their descendants are. This guarantees `--exclude "**/node_modules/**"` never creates an empty `node_modules/` (or `.git/`) directory on the target endpoint and that subtree exclusion via ancestor matching in `sumsync-engine` fires for the directory itself (issue #88). The stored `FilterRules` config keeps the user's original patterns verbatim.
+
 ### 3.4 Formal Planning, Conflict, Issue, Safety & Audit Contracts
 
 ```rust
