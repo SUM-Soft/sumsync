@@ -176,6 +176,9 @@ jobs:
           STDER="${RUNNER_TEMP}/smoke-stderr.log"
           for IMAGE in debian:12 ubuntu:22.04; do
             echo "--- smoke-testing in ${IMAGE} ---"
+            # Pull first: `docker run` writes image-pull progress to stderr,
+            # which must never land in the container-stderr assertion file.
+            docker pull -q "${IMAGE}"
             # Minimal base images may lack libgcc_s.so.1 (a DT_NEEDED of the
             # binary); install it defensively if the first load attempt fails.
             # Only the final run's stderr is asserted to be empty: a genuine
