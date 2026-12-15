@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use sumsync_engine::{BaselineMap, ConflictResolutionSpec, PlanInput, PlanOptions};
 use sumsync_model::{
-    DiffPlan, EndpointCapabilities, EndpointSnapshot, ExecutionEvent, HashAlgorithm, JobConfig,
-    RelPath, RootInfo, ScanIssue, Side,
+    CompiledFilterRules, DiffPlan, EndpointCapabilities, EndpointSnapshot, ExecutionEvent,
+    HashAlgorithm, JobConfig, RelPath, RootInfo, ScanIssue, Side,
 };
 use sumsync_state::StateStore;
 use sumsync_storage::{ScanResult, StorageEndpoint, StorageError};
@@ -56,7 +56,7 @@ pub async fn plan_endpoints(
     }
 
     // Validate policy configuration upfront before touching endpoints.
-    let _ = config.validate()?;
+    let compiled_filters = config.validate()?;
 
     // Probe roots first so dynamic capabilities (e.g. macOS APFS case-sensitivity probing)
     // and root availability/fingerprints are established before scanning.
@@ -91,6 +91,7 @@ pub async fn plan_endpoints(
         right_root,
         baseline,
         config,
+        &compiled_filters,
         plan_now_ms,
         options,
         cancel,
@@ -125,7 +126,7 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
         return Err(RunnerError::Cancelled);
     }
 
-    let _ = config.validate()?;
+    let compiled_filters = config.validate()?;
 
     let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
     if cancel.is_cancelled() {
@@ -171,6 +172,7 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
         right_root,
         baseline,
         config,
+        &compiled_filters,
         plan_now_ms,
         options,
         cancel,
@@ -202,7 +204,7 @@ pub(crate) async fn plan_endpoints_with_state_readonly(
         return Err(RunnerError::Cancelled);
     }
 
-    let _ = config.validate()?;
+    let compiled_filters = config.validate()?;
 
     let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
     if cancel.is_cancelled() {
@@ -244,6 +246,7 @@ pub(crate) async fn plan_endpoints_with_state_readonly(
         right_root,
         baseline,
         config,
+        &compiled_filters,
         plan_now_ms,
         options,
         cancel,
@@ -268,6 +271,7 @@ async fn run_two_pass_planning(
     right_root: RootInfo,
     baseline: BaselineMap,
     config: &JobConfig,
+    compiled_filters: &CompiledFilterRules,
     plan_now_ms: i64,
     options: PlanOptions,
     cancel: &CancellationToken,
@@ -277,13 +281,16 @@ async fn run_two_pass_planning(
     left_full_scan_cursor: Option<String>,
     right_full_scan_cursor: Option<String>,
 ) -> Result<PlanOutcome, RunnerError> {
+    // Report only planner-visible entries: hard system-excluded paths (`.sumsync-versions`
+    // snapshots, reserved temp prefixes; `docs/specs/engine.md` §6.1) are never counted so
+    // SumSync's own artifacts cannot inflate the scan counts shown by the CLI.
     emitter.emit(ExecutionEvent::ScanProgress {
         side: Side::Left,
-        entries_scanned: left_snapshot.entries.len(),
+        entries_scanned: count_visible_entries(&left_snapshot, compiled_filters),
     });
     emitter.emit(ExecutionEvent::ScanProgress {
         side: Side::Right,
-        entries_scanned: right_snapshot.entries.len(),
+        entries_scanned: count_visible_entries(&right_snapshot, compiled_filters),
     });
 
     if cancel.is_cancelled() {
@@ -518,9 +525,24 @@ pub(crate) fn snapshot_from_scan(
     }
 }
 
+/// Counts snapshot entries visible to the planner: entries whose path contains no hard
+/// system exclusion (`.sumsync-versions` snapshots or reserved temp prefixes;
+/// `docs/specs/engine.md` §6.1). SumSync's own artifacts must never inflate the
+/// `ScanProgress` counts reported by the CLI.
+fn count_visible_entries(
+    snapshot: &EndpointSnapshot,
+    compiled_filters: &CompiledFilterRules,
+) -> usize {
+    snapshot
+        .entries
+        .keys()
+        .filter(|path| !compiled_filters.is_system_excluded(path))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
-    use sumsync_model::{DeltaBatch, DeltaItem, EntryKind, RemoteItemMetadata};
+    use sumsync_model::{DeltaBatch, DeltaItem, EntryKind, FileEntry, RemoteItemMetadata};
 
     use super::*;
 
@@ -730,5 +752,50 @@ mod tests {
             snapshot_from_scan("od", &root, ScanResult::Delta(batch)),
             Err(RunnerError::UnsupportedEndpoint(_))
         ));
+    }
+
+    #[test]
+    fn count_visible_entries_excludes_hard_system_excluded_paths() {
+        let compiled = JobConfig::default()
+            .validate()
+            .expect("default config validates");
+
+        let mut entries = std::collections::BTreeMap::new();
+        for (path, kind) in [
+            ("docs", EntryKind::Directory),
+            ("docs/guide.md", EntryKind::File),
+            (".sumsync-versions", EntryKind::Directory),
+            (
+                ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/old.txt",
+                EntryKind::File,
+            ),
+            (".sumsync.tmp.12345678.op-1", EntryKind::File),
+            (".sumsync.swap.job-op", EntryKind::File),
+        ] {
+            let rel = RelPath::new(path).expect("valid test RelPath");
+            entries.insert(
+                rel.clone(),
+                FileEntry {
+                    path: rel,
+                    kind,
+                    size: 0,
+                    mtime_ms: 1_700_000_000_000,
+                    file_id: None,
+                    etag: None,
+                    ctag: None,
+                    hash: None,
+                    symlink_target: None,
+                    unix_mode: None,
+                },
+            );
+        }
+        let snapshot = EndpointSnapshot {
+            entries,
+            issues: Vec::new(),
+        };
+
+        // Only `docs` and `docs/guide.md` are planner-visible; the version trash tree and
+        // reserved temp prefixes must never inflate the ScanProgress counts.
+        assert_eq!(count_visible_entries(&snapshot, &compiled), 2);
     }
 }

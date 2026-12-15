@@ -65,3 +65,6 @@ pub enum ExecutionEvent {
     RunFinished { run_id: String, status: String, files_copied: usize, files_moved: usize, files_deleted: usize, conflicts: usize },
 }
 ```
+
+- `ScanProgress.entries_scanned` counts only **planner-visible** entries: paths matching a hard system exclusion (`.sumsync-versions` / configured trash folder, or reserved `.sumsync.tmp.*` / `.sumsync.case.*` / `.sumsync.swap.*` prefixes — `docs/specs/engine.md` §6.1) are never counted, so SumSync's own snapshots and temp artifacts cannot inflate the scan counts shown by the CLI. User include/exclude filters do NOT affect the count (those entries are legitimately scanned).
+
