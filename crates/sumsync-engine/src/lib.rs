@@ -53,7 +53,10 @@ pub struct PlanOptions {
     /// `config.safety.allow_unattended_deletes` is explicitly `true`.
     pub unattended: bool,
     /// When `true`, materialize [`sumsync_model::PathDecision`] rows for `UnchangedBothSides`
-    /// entries in addition to incrementing `DiffPlan::unchanged_count`.
+    /// entries (in addition to incrementing `DiffPlan::unchanged_count`) and plain
+    /// `ExcludedBySystemRule` entries (SumSync's own `.sumsync-versions` / reserved temp
+    /// artifacts) that are otherwise omitted from `DiffPlan.decisions` by default
+    /// (`docs/SPEC.md` §13 Memory & Scale Budgets).
     pub verbose_decisions: bool,
 }
 

@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
-    AuditOutcome, CompareMethod, ConflictPolicy, EndpointCapabilities, EntryKind, ExecutionEvent,
-    JobConfig, RelPath, SafetyPolicy, SafetyViolation, Side, SyncMode, VerifyPolicy,
-    VersioningPolicy,
+    AuditOutcome, CompareMethod, ConflictPolicy, DecisionReason, EndpointCapabilities, EntryKind,
+    ExecutionEvent, JobConfig, RelPath, SafetyPolicy, SafetyViolation, Side, SyncMode,
+    VerifyPolicy, VersioningPolicy,
 };
 use sumsync_runner::{
     EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, plan_job, sync_endpoints,
@@ -376,6 +376,74 @@ async fn scan_progress_counts_exclude_system_excluded_versions_entries() {
         ws.right
             .join(".sumsync-versions/2025-01-02_00-00-00_run-old/op-2/beta.txt")
             .exists()
+    );
+}
+
+#[tokio::test]
+async fn audit_events_omit_system_excluded_decisions_unless_verbose() {
+    let ws = TempWorkspace::new("audit-system-excluded");
+    write_file(&ws.left, "alpha.txt", b"hello from left");
+    // Pre-existing version snapshot trees on both sides (SumSync's own artifacts).
+    write_file(
+        &ws.left,
+        ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/alpha.txt",
+        b"old alpha",
+    );
+    write_file(
+        &ws.right,
+        ".sumsync-versions/2025-01-02_00-00-00_run-old/op-2/beta.txt",
+        b"old beta",
+    );
+
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "audit-sys", JobConfig::default());
+
+    // Default (non-verbose) run: no `excluded_by_system_rule` audit rows are persisted.
+    let r1 = sync_job(
+        Arc::clone(&store),
+        &job.name,
+        SyncOptions {
+            now_ms_override: Some(1_736_900_000_000),
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.run.status, RunStatus::Completed);
+    let default_events = store
+        .lock()
+        .unwrap()
+        .list_audit_events(&r1.run.run_id, None)
+        .unwrap();
+    assert!(
+        !default_events
+            .iter()
+            .any(|e| e.decision_reason == DecisionReason::ExcludedBySystemRule),
+        "non-verbose run must persist zero excluded_by_system_rule rows, got {default_events:?}",
+    );
+
+    // Verbose run: the version-tree decisions materialize as audit rows.
+    let r2 = sync_job(
+        Arc::clone(&store),
+        &job.name,
+        SyncOptions {
+            now_ms_override: Some(1_736_900_060_000),
+            verbose_decisions: true,
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let verbose_events = store
+        .lock()
+        .unwrap()
+        .list_audit_events(&r2.run.run_id, None)
+        .unwrap();
+    assert!(
+        verbose_events
+            .iter()
+            .any(|e| e.decision_reason == DecisionReason::ExcludedBySystemRule),
+        "verbose run must persist excluded_by_system_rule rows"
     );
 }
 

@@ -82,7 +82,9 @@ pub struct SyncOptions {
     /// Interactive-only single-run confirmation for [`SafetyViolation::PossibleUnmountedRoot`].
     /// Forbidden when `non_interactive == true`.
     pub confirm_empty_root: bool,
-    /// Materialize `UnchangedBothSides` rows into `DiffPlan::decisions` and `run_audit_events`.
+    /// Materialize `UnchangedBothSides` and plain `ExcludedBySystemRule` rows into
+    /// `DiffPlan::decisions` and `run_audit_events` (both are omitted by default;
+    /// `docs/SPEC.md` §13).
     pub verbose_decisions: bool,
     /// Optional explicit directory for Layer-1 OS lock files (defaults to `<db_dir>/locks`).
     pub locks_dir_override: Option<PathBuf>,

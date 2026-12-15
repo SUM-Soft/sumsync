@@ -145,8 +145,9 @@ CREATE TABLE transfer_journal (
 CREATE INDEX idx_journal_resumable ON transfer_journal(job_id, status, rel_path);
 CREATE INDEX idx_journal_group ON transfer_journal(run_id, action_group_id);
 
--- By default, persists ONLY non-UnchangedBothSides decisions (unless verbose diagnostics requested);
--- unchanged totals are recorded in `sync_runs.unchanged_count`.
+-- By default, persists ONLY non-UnchangedBothSides and non-plain-ExcludedBySystemRule
+-- decisions (unless verbose diagnostics requested); unchanged totals are recorded in
+-- `sync_runs.unchanged_count`.
 CREATE TABLE run_audit_events (
     run_id              TEXT NOT NULL REFERENCES sync_runs(run_id) ON DELETE CASCADE,
     seq                 INTEGER NOT NULL,

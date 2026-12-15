@@ -5,10 +5,11 @@ This document describes the empirical verification harness for the `v0.2`
 
 > Streaming I/O with bounded chunk buffers (`<= 10 MiB` per worker) and bounded
 > concurrency semaphore; file contents never buffered whole in RAM; `run_audit_events`
-> omits `UnchangedBothSides` by default (summary count stored in
-> `sync_runs.unchanged_count`, and `DiffPlan.decisions` omits unchanged rows unless
-> verbose diagnostics are requested) to keep 500k-entry jobs fast and bounded on disk
-> and RAM. Target baseline: `>= 500,000` entries per job.
+> omits `UnchangedBothSides` and plain `ExcludedBySystemRule` rows by default
+> (summary count stored in `sync_runs.unchanged_count`, and `DiffPlan.decisions`
+> omits unchanged and system-excluded rows unless verbose diagnostics are requested)
+> to keep 500k-entry jobs fast and bounded on disk and RAM. Target baseline:
+> `>= 500,000` entries per job.
 
 ---
 
@@ -22,7 +23,9 @@ These run in every CI gate — no flags required:
 | `bounded_chunk_readback_of_33mib_file_from_memory_endpoint` | `sumsync-storage` — `tests/stream_budget.rs` | A `> 32 MiB` file is read back through a 1 MiB worker buffer with no single read exceeding the buffer, and the streaming hash reproduces the stored content digest. |
 | `unchanged_rows_omitted_from_plan_decisions_and_audit_by_default` | `sumsync-runner` — `tests/scale_budget.rs` | `DiffPlan.decisions` omits `UnchangedBothSides` rows by default, `sync_runs.unchanged_count` records the exact summary, `run_audit_events` persists no unchanged rows, and verbose diagnostics (`SyncOptions::verbose_decisions`) materialize them. |
 
-Related existing coverage: `sumsync-engine` `large_plan_summarizes_unchanged_without_materializing_decisions`
+Related existing coverage: `sumsync-engine` `large_plan_summarizes_unchanged_without_materializing_decisions`,
+`sumsync-engine` `step0_plain_system_excluded_decisions_omitted_unless_verbose`,
+`sumsync-runner` `audit_events_omit_system_excluded_decisions_unless_verbose`,
 and `sumsync-state` default audit-omission tests.
 
 ## 2. Opt-in 500,000-entry scale harnesses (`#[ignore]`)

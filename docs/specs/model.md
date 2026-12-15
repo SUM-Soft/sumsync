@@ -443,7 +443,9 @@ pub struct DiffPlan {
     pub issues: Vec<PlanIssue>,
     pub safety_violations: Vec<SafetyViolation>,
     /// By default, `UnchangedBothSides` entries are summarized via `unchanged_count`
-    /// rather than materializing 500k `PathDecision` rows unless verbose diagnostics are requested.
+    /// and plain `ExcludedBySystemRule` entries (SumSync's own `.sumsync-versions` /
+    /// reserved temp artifacts) are omitted entirely, rather than materializing 500k
+    /// `PathDecision` rows, unless verbose diagnostics are requested.
     pub unchanged_count: usize,
     pub decisions: Vec<PathDecision>,
 }
