@@ -14,6 +14,7 @@ pub mod auth;
 pub mod delta;
 pub mod endpoint;
 pub mod error;
+mod folder_cache;
 pub mod http;
 pub mod mock;
 pub mod mutations;

@@ -853,11 +853,12 @@ pub(crate) async fn write_chunked_file(
                     adaptive_chunk_bytes = next_size,
                     "throttled during OneDrive chunk PUT; honoring Retry-After + jitter and shrinking chunk size"
                 );
-                client.sleeper().sleep(delay).await;
+                client.sleep_for_throttle(delay).await;
                 chunk_attempt += 1;
                 continue;
             }
 
+            client.record_exhausted_throttle(base_wait);
             if !checkpoint_persisted {
                 best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
             }

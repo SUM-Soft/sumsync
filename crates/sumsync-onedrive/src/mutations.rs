@@ -35,6 +35,7 @@ use crate::delta::{
 };
 use crate::endpoint::{encode_rel_path, percent_encode_segment};
 use crate::error::{map_graph_error, parse_graph_error_body};
+use crate::folder_cache::{FolderIdCache, ParentKey};
 use crate::http::{GraphClient, GraphRequest};
 use crate::quickxor::EMPTY_QUICK_XOR_HASH;
 use crate::upload::validate_upload_session_url;
@@ -673,6 +674,7 @@ pub(crate) async fn move_entry(
     drive_prefix: &str,
     root_path: Option<&RelPath>,
     capabilities: &EndpointCapabilities,
+    folder_cache: &FolderIdCache,
     from: &RelPath,
     to: &RelPath,
     expected_source: &ExpectedEntryState,
@@ -765,10 +767,20 @@ pub(crate) async fn move_entry(
     }
 
     // Resolve destination parent folder ID when moving across directories BEFORE any mutation.
-    let dest_parent_id = if from.parent() == to.parent() {
-        None
+    let (mut dest_parent_id, mut used_cached_dest_parent) = if from.parent() == to.parent() {
+        (None, false)
     } else {
-        Some(resolve_parent_folder_id(client, drive_prefix, root_path, to).await?)
+        let cached = match to.parent() {
+            Some(parent_rel) => folder_cache.resolve_path(&parent_rel),
+            None => folder_cache.root_item_id(),
+        };
+        if let Some(pid) = cached {
+            (Some(pid), true)
+        } else {
+            let live_pid =
+                resolve_parent_folder_id(client, drive_prefix, root_path, folder_cache, to).await?;
+            (Some(live_pid), false)
+        }
     };
 
     // Enforce expected_target strictly (no-clobber when exists == false; conditional DELETE with
@@ -826,30 +838,49 @@ pub(crate) async fn move_entry(
     }
 
     // Build PATCH /items/{source_id} with If-Match: <source_etag> and conflictBehavior: fail.
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "name".to_owned(),
-        serde_json::Value::String(to.file_name().to_owned()),
-    );
-    payload.insert(
-        "@microsoft.graph.conflictBehavior".to_owned(),
-        serde_json::Value::String("fail".to_owned()),
-    );
-    if let Some(parent_id) = dest_parent_id {
-        payload.insert("parentReference".to_owned(), json!({ "id": parent_id }));
-    }
-
     let target = format!(
         "{drive_prefix}/items/{}?{DRIVE_ITEM_SELECT_QUERY}",
         percent_encode_segment(&source_id)
     );
-    let req = GraphRequest::patch(target)
-        .with_if_match(source_etag)
-        .with_context_path(from.clone())
-        .with_json(&serde_json::Value::Object(payload))?;
+    let resp = loop {
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "name".to_owned(),
+            serde_json::Value::String(to.file_name().to_owned()),
+        );
+        payload.insert(
+            "@microsoft.graph.conflictBehavior".to_owned(),
+            serde_json::Value::String("fail".to_owned()),
+        );
+        if let Some(ref parent_id) = dest_parent_id {
+            payload.insert("parentReference".to_owned(), json!({ "id": parent_id }));
+        }
 
-    let resp = client.send_raw(req).await?;
+        let req = GraphRequest::patch(target.clone())
+            .with_if_match(source_etag.clone())
+            .with_context_path(from.clone())
+            .with_json(&serde_json::Value::Object(payload))?;
+
+        let resp = client.send_raw(req).await?;
+        if resp.status == StatusCode::NOT_FOUND && used_cached_dest_parent {
+            used_cached_dest_parent = false;
+            if let Some(parent_rel) = to.parent() {
+                folder_cache.invalidate_chain(&parent_rel);
+            }
+            if let Ok(live_pid) =
+                resolve_parent_folder_id(client, drive_prefix, root_path, folder_cache, to).await
+            {
+                if dest_parent_id.as_deref() != Some(live_pid.as_str()) {
+                    dest_parent_id = Some(live_pid);
+                    continue;
+                }
+            }
+        }
+        break resp;
+    };
+
     if resp.status == StatusCode::NOT_FOUND {
+        folder_cache.invalidate_path(from);
         return Err(StorageError::PreconditionFailed {
             path: from.clone(),
             reason: format!(
@@ -869,6 +900,8 @@ pub(crate) async fn move_entry(
 
     let item: GraphDriveItem = resp.into_result(Some(from))?.json()?;
     let resolved = map_drive_item_to_resolved(item, to)?;
+    folder_cache.invalidate_path(from);
+    folder_cache.invalidate_path(to);
     Ok(resolved.entry)
 }
 
@@ -884,6 +917,7 @@ pub(crate) async fn delete_entry(
     client: &GraphClient,
     drive_prefix: &str,
     root_path: Option<&RelPath>,
+    folder_cache: &FolderIdCache,
     path: &RelPath,
     expected: &ExpectedEntryState,
 ) -> Result<(), StorageError> {
@@ -908,7 +942,9 @@ pub(crate) async fn delete_entry(
             expected.etag.as_deref(),
         ) {
             let valid_etag = validate_if_match_etag(path, Some(etag))?;
-            return send_conditional_delete(client, drive_prefix, id, valid_etag, path).await;
+            let res = send_conditional_delete(client, drive_prefix, id, valid_etag, path).await;
+            folder_cache.invalidate_path(path);
+            return res;
         }
     }
 
@@ -940,114 +976,182 @@ pub(crate) async fn delete_entry(
         expected.etag.as_deref().or(actual.entry.etag.as_deref()),
     )?;
 
-    send_conditional_delete(client, drive_prefix, &actual.item_id, valid_etag, path).await
+    let res =
+        send_conditional_delete(client, drive_prefix, &actual.item_id, valid_etag, path).await;
+    if res.is_ok() || matches!(res, Err(StorageError::PreconditionFailed { .. })) {
+        folder_cache.invalidate_path(path);
+    }
+    res
 }
 
 /// Recursively creates directories along `path` using `@microsoft.graph.conflictBehavior: "fail"`,
-/// remaining idempotent when an exact folder already exists and failing closed on files or
-/// case-colliding siblings.
-pub(crate) async fn create_dir_all(
+/// reusing cached `(parent_key, segment) -> item_id` ancestor mappings to avoid redundant
+/// root-to-leaf traversals, invalidating and retrying cleanly on stale `404` / conflict races,
+/// and returning the live [`FileEntry`] for `path` (eliminating redundant post-creation `stat()`).
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn create_dir_all_with_entry(
     client: &GraphClient,
     drive_prefix: &str,
     root_path: Option<&RelPath>,
     root_prefix_len: usize,
+    folder_cache: &FolderIdCache,
     path: &RelPath,
-) -> Result<(), StorageError> {
+) -> Result<FileEntry, StorageError> {
     validate_onedrive_path(path, EntryKind::Directory, root_prefix_len)?;
 
-    let mut current_rel: Option<RelPath> = None;
-    let mut parent_id: Option<String> = None;
+    let segments: Vec<&str> = path.segments().collect();
+    let last_idx = segments.len().saturating_sub(1);
 
-    for seg in path.segments() {
-        let seg_rel = RelPath::from_segments([seg]).map_err(|err| {
-            StorageError::Permanent(format!("invalid directory segment '{seg}': {err}"))
-        })?;
-        let step_rel = match current_rel {
-            None => seg_rel,
-            Some(ref prev) => prev.join_path(&seg_rel),
+    for attempt in 0..2 {
+        let allow_cache = attempt == 0;
+        let mut used_cache = false;
+        let mut current_rel: Option<RelPath> = None;
+        let mut parent_key = folder_cache.root_parent_key();
+        let mut parent_id: Option<String> = match &parent_key {
+            ParentKey::ItemId(id) => Some(id.clone()),
+            ParentKey::SyncRoot => None,
         };
+        let mut leaf_entry: Option<FileEntry> = None;
+        let mut retry_uncached = false;
 
-        let target = if let Some(ref pid) = parent_id {
-            format!(
-                "{drive_prefix}/items/{}/children?{DRIVE_ITEM_SELECT_QUERY}",
-                percent_encode_segment(pid)
-            )
-        } else if let Some(root) = root_path {
-            format!(
-                "{drive_prefix}/root:/{}:/children?{DRIVE_ITEM_SELECT_QUERY}",
-                encode_rel_path(root)
-            )
-        } else {
-            format!("{drive_prefix}/root/children?{DRIVE_ITEM_SELECT_QUERY}")
-        };
+        for (idx, &seg) in segments.iter().enumerate() {
+            let seg_rel = RelPath::from_segments([seg]).map_err(|err| {
+                StorageError::Permanent(format!("invalid directory segment '{seg}': {err}"))
+            })?;
+            let step_rel = match current_rel {
+                None => seg_rel,
+                Some(ref prev) => prev.join_path(&seg_rel),
+            };
 
-        let body = json!({
-            "name": seg,
-            "folder": {},
-            "@microsoft.graph.conflictBehavior": "fail"
-        });
-        let req = GraphRequest::post(target)
-            .with_context_path(step_rel.clone())
-            .with_json(&body)?;
-
-        let resp = client.send_raw(req).await?;
-        if resp.status.is_success() {
-            let created: GraphDriveItem = resp.json()?;
-            let resolved = map_drive_item_to_resolved(created, &step_rel)?;
-            if resolved.entry.kind != EntryKind::Directory {
-                return Err(StorageError::Permanent(format!(
-                    "Graph folder creation for '{step_rel}' returned non-directory item"
-                )));
-            }
-            parent_id = Some(resolved.item_id);
-        } else if is_name_conflict(resp.status, &resp.body_text()) {
-            let lookup = lookup_path(client, drive_prefix, root_path, &step_rel).await?;
-            match lookup {
-                PathLookup::Exact(existing) if existing.entry.kind == EntryKind::Directory => {
-                    // Idempotent on existing exact folder.
-                    parent_id = Some(existing.item_id);
-                }
-                PathLookup::Exact(existing) => {
-                    return Err(StorageError::PreconditionFailed {
-                        path: step_rel,
-                        reason: format!(
-                            "path component already exists and is not a directory ({:?})",
-                            existing.entry.kind
-                        ),
-                    });
-                }
-                PathLookup::CaseCollision { actual_name, .. } => {
-                    return Err(StorageError::PreconditionFailed {
-                        path: step_rel,
-                        reason: format!(
-                            "case-colliding sibling '{actual_name}' exists when creating directory"
-                        ),
-                    });
-                }
-                PathLookup::UnsupportedItem { actual_name, .. } => {
-                    return Err(StorageError::PreconditionFailed {
-                        path: step_rel,
-                        reason: format!(
-                            "unsupported remote item '{actual_name}' exists at directory path"
-                        ),
-                    });
-                }
-                PathLookup::Absent => {
-                    return Err(StorageError::PreconditionFailed {
-                        path: step_rel,
-                        reason: "concurrent conflict while creating directory (conflicting item disappeared)"
-                            .to_owned(),
-                    });
+            // Reuse cached `(parent_key, exact_nfc_segment) -> item_id` for strict ancestors so
+            // creating nested directories skips already-resolved parent segments.
+            if allow_cache && idx < last_idx {
+                if let Some(cached_id) = folder_cache.get_child(&parent_key, seg) {
+                    used_cache = true;
+                    parent_key = ParentKey::ItemId(cached_id.clone());
+                    parent_id = Some(cached_id);
+                    current_rel = Some(step_rel);
+                    continue;
                 }
             }
-        } else {
-            return Err(resp.into_result(Some(&step_rel)).unwrap_err());
+
+            let target = if let Some(ref pid) = parent_id {
+                format!(
+                    "{drive_prefix}/items/{}/children?{DRIVE_ITEM_SELECT_QUERY}",
+                    percent_encode_segment(pid)
+                )
+            } else if let Some(root) = root_path {
+                format!(
+                    "{drive_prefix}/root:/{}:/children?{DRIVE_ITEM_SELECT_QUERY}",
+                    encode_rel_path(root)
+                )
+            } else {
+                format!("{drive_prefix}/root/children?{DRIVE_ITEM_SELECT_QUERY}")
+            };
+
+            let body = json!({
+                "name": seg,
+                "folder": {},
+                "@microsoft.graph.conflictBehavior": "fail"
+            });
+            let req = GraphRequest::post(target)
+                .with_context_path(step_rel.clone())
+                .with_json(&body)?;
+
+            let resp = client.send_raw(req).await?;
+            if resp.status.is_success() {
+                let created: GraphDriveItem = resp.json()?;
+                let resolved = map_drive_item_to_resolved(created, &step_rel)?;
+                if resolved.entry.kind != EntryKind::Directory {
+                    return Err(StorageError::Permanent(format!(
+                        "Graph folder creation for '{step_rel}' returned non-directory item"
+                    )));
+                }
+                folder_cache.insert_child(parent_key.clone(), seg, resolved.item_id.clone());
+                parent_key = ParentKey::ItemId(resolved.item_id.clone());
+                parent_id = Some(resolved.item_id);
+                if idx == last_idx {
+                    leaf_entry = Some(resolved.entry);
+                }
+            } else if resp.status == StatusCode::NOT_FOUND && used_cache {
+                // Cached ancestor folder ID was deleted or invalidated remotely: evict chain and
+                // retry cleanly from root without cache.
+                folder_cache.invalidate_chain(path);
+                retry_uncached = true;
+                break;
+            } else if is_name_conflict(resp.status, &resp.body_text()) {
+                let lookup = lookup_path(client, drive_prefix, root_path, &step_rel).await?;
+                match lookup {
+                    PathLookup::Exact(existing) if existing.entry.kind == EntryKind::Directory => {
+                        // Idempotent on existing exact folder; populate cache for descendants.
+                        folder_cache.insert_child(
+                            parent_key.clone(),
+                            seg,
+                            existing.item_id.clone(),
+                        );
+                        parent_key = ParentKey::ItemId(existing.item_id.clone());
+                        parent_id = Some(existing.item_id);
+                        if idx == last_idx {
+                            leaf_entry = Some(existing.entry);
+                        }
+                    }
+                    PathLookup::Exact(existing) => {
+                        return Err(StorageError::PreconditionFailed {
+                            path: step_rel,
+                            reason: format!(
+                                "path component already exists and is not a directory ({:?})",
+                                existing.entry.kind
+                            ),
+                        });
+                    }
+                    PathLookup::CaseCollision { actual_name, .. } => {
+                        return Err(StorageError::PreconditionFailed {
+                            path: step_rel,
+                            reason: format!(
+                                "case-colliding sibling '{actual_name}' exists when creating directory"
+                            ),
+                        });
+                    }
+                    PathLookup::UnsupportedItem { actual_name, .. } => {
+                        return Err(StorageError::PreconditionFailed {
+                            path: step_rel,
+                            reason: format!(
+                                "unsupported remote item '{actual_name}' exists at directory path"
+                            ),
+                        });
+                    }
+                    PathLookup::Absent => {
+                        if used_cache {
+                            folder_cache.invalidate_chain(path);
+                            retry_uncached = true;
+                            break;
+                        }
+                        return Err(StorageError::PreconditionFailed {
+                            path: step_rel,
+                            reason: "concurrent conflict while creating directory (conflicting item disappeared)"
+                                .to_owned(),
+                        });
+                    }
+                }
+            } else {
+                return Err(resp.into_result(Some(&step_rel)).unwrap_err());
+            }
+
+            current_rel = Some(step_rel);
         }
 
-        current_rel = Some(step_rel);
+        if !retry_uncached {
+            return leaf_entry.ok_or_else(|| {
+                StorageError::Permanent(format!(
+                    "create_dir_all_with_entry produced no leaf entry for '{path}'"
+                ))
+            });
+        }
     }
 
-    Ok(())
+    Err(StorageError::Transient(format!(
+        "failed creating directory '{path}' after stale folder-ID cache invalidation"
+    )))
 }
 
 /// Streams file bytes starting at `offset` via `GET /items/{id}/content` (following Graph's
@@ -1274,6 +1378,7 @@ async fn resolve_parent_folder_id(
     client: &GraphClient,
     drive_prefix: &str,
     root_path: Option<&RelPath>,
+    folder_cache: &FolderIdCache,
     target_path: &RelPath,
 ) -> Result<String, StorageError> {
     match target_path.parent() {
@@ -1298,6 +1403,7 @@ async fn resolve_parent_folder_id(
                 let lookup = lookup_path(client, drive_prefix, None, root).await?;
                 match lookup {
                     PathLookup::Exact(item) if item.entry.kind == EntryKind::Directory => {
+                        folder_cache.set_root_item_id(item.item_id.clone());
                         Ok(item.item_id)
                     }
                     _ => Err(StorageError::RootUnavailable(format!(
@@ -1321,6 +1427,7 @@ async fn resolve_parent_folder_id(
                         "OneDrive drive root is unavailable or not a folder".to_owned(),
                     ));
                 }
+                folder_cache.set_root_item_id(root_item.id.clone());
                 Ok(root_item.id)
             }
         }

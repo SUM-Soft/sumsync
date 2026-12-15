@@ -1324,6 +1324,9 @@ async fn cooperative_cancellation_cleans_temps_restores_victim_and_releases_lock
         SyncOptions {
             cancel,
             emitter,
+            // Exercise deterministic sequential dispatch stopping at `a_overwrite.bin` so
+            // `b_pending.bin` and `c_pending.bin` are strictly queued behind it.
+            max_concurrency: 1,
             ..SyncOptions::default()
         },
     )

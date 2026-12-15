@@ -832,6 +832,7 @@ async fn cmd_plan(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         false,
+        None,
     )
     .await?;
     let plan_options = PlanOptions {
@@ -884,6 +885,9 @@ async fn cmd_sync(
                 .to_owned(),
         ));
     }
+    if args.concurrency == 0 {
+        return Err(CliError::Usage("--concurrency must be >= 1".to_owned()));
+    }
 
     if args.dry_run {
         return cmd_plan(
@@ -909,6 +913,7 @@ async fn cmd_sync(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         true,
+        Some(args.concurrency),
     )
     .await?;
     let shared_store = Arc::new(Mutex::new(store));
@@ -931,6 +936,7 @@ async fn cmd_sync(
         cancel,
         emitter,
         session_protector: built.session_protector,
+        max_concurrency: args.concurrency,
         ..SyncOptions::default()
     };
 
@@ -1005,6 +1011,9 @@ async fn cmd_conflicts_resolve(
                 .to_owned(),
         ));
     }
+    if args.concurrency == 0 {
+        return Err(CliError::Usage("--concurrency must be >= 1".to_owned()));
+    }
 
     let selection = match (args.all, args.path) {
         (true, None) => ConflictSelection::All,
@@ -1032,6 +1041,7 @@ async fn cmd_conflicts_resolve(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         true,
+        Some(args.concurrency),
     )
     .await?;
     let shared_store = Arc::new(Mutex::new(store));
@@ -1052,6 +1062,7 @@ async fn cmd_conflicts_resolve(
     options.cancel = cancel;
     options.emitter = emitter;
     options.session_protector = built.session_protector;
+    options.max_concurrency = args.concurrency;
 
     let outcome =
         resolve_job_conflicts_with_endpoints(shared_store, &job, built.left, built.right, options)
@@ -1392,6 +1403,7 @@ async fn build_job_endpoints(
     vault_override: Option<&Path>,
     keyfile_override: Option<&Path>,
     need_session_protector: bool,
+    max_concurrency: Option<usize>,
 ) -> Result<BuiltJobEndpoints, CliError> {
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
@@ -1409,8 +1421,22 @@ async fn build_job_endpoints(
     let resolved_store = resolve_secret_store(state_db_path, vault_override, keyfile_override)?;
     let accounts = load_accounts(state_db_path)?;
 
-    let left = build_single_endpoint("left", &left_cfg, job, &accounts, &resolved_store.store)?;
-    let right = build_single_endpoint("right", &right_cfg, job, &accounts, &resolved_store.store)?;
+    let left = build_single_endpoint(
+        "left",
+        &left_cfg,
+        job,
+        &accounts,
+        &resolved_store.store,
+        max_concurrency,
+    )?;
+    let right = build_single_endpoint(
+        "right",
+        &right_cfg,
+        job,
+        &accounts,
+        &resolved_store.store,
+        max_concurrency,
+    )?;
 
     let session_protector = if need_session_protector {
         let cipher = if let Some(existing) =
@@ -1440,6 +1466,7 @@ fn build_single_endpoint(
     job: &JobRecord,
     accounts: &[AuthAccountMetadata],
     secret_store: &Arc<dyn sumsync_storage::SecretStore>,
+    max_concurrency: Option<usize>,
 ) -> Result<Arc<dyn StorageEndpoint>, CliError> {
     match cfg {
         EndpointConfig::Local { .. } => {
@@ -1482,10 +1509,13 @@ fn build_single_endpoint(
             let oauth = OAuthClient::new(oauth_cfg)?;
             let token_provider = OAuthTokenProvider::new(account, oauth, Arc::clone(secret_store))?;
 
-            let graph_cfg = match std::env::var("SUMSYNC_ONEDRIVE_GRAPH_URL") {
+            let mut graph_cfg = match std::env::var("SUMSYNC_ONEDRIVE_GRAPH_URL") {
                 Ok(url) if !url.trim().is_empty() => GraphClientConfig::with_base_url(url.trim()),
                 _ => GraphClientConfig::default(),
             };
+            if let Some(limit) = max_concurrency {
+                graph_cfg.max_concurrent_requests = limit;
+            }
 
             let mut od_cfg =
                 OneDriveEndpointConfig::personal_root(endpoint_id).with_graph_config(graph_cfg);

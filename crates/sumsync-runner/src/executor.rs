@@ -26,6 +26,7 @@ use sumsync_storage::{
     StorageError, case_file_name, job_prefix,
 };
 use tokio::io::AsyncReadExt;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -63,6 +64,12 @@ pub trait UploadSessionProtector: Send + Sync + fmt::Debug {
     ) -> Result<SecretString, RunnerError>;
 }
 
+/// Default maximum number of independent sync operations executed concurrently within a stage.
+///
+/// Matches Microsoft Graph's recommended per-endpoint concurrency (`4` in-flight requests) while
+/// keeping bounded chunk buffers at `<= 10 MiB` per worker (`docs/SPEC.md` §13).
+pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+
 /// Options controlling a [`sync_job`] or [`sync_endpoints`] execution run.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -92,6 +99,9 @@ pub struct SyncOptions {
     /// Optional AEAD envelope protector for `transfer_journal.upload_session_url_enc`
     /// used at chunk checkpoints and cross-run `resumable` -> `superseded` adoption.
     pub session_protector: Option<Arc<dyn UploadSessionProtector>>,
+    /// Maximum number of independent operations executed concurrently within a stage
+    /// (default: [`DEFAULT_MAX_CONCURRENCY`] = `4`; must be `>= 1`).
+    pub max_concurrency: usize,
 }
 
 impl Default for SyncOptions {
@@ -108,6 +118,7 @@ impl Default for SyncOptions {
             cancel: CancellationToken::new(),
             emitter: EventEmitter::noop(),
             session_protector: None,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
         }
     }
 }
@@ -125,6 +136,11 @@ impl SyncOptions {
             return Err(RunnerError::InvalidFlags(
                 "--confirm-empty-root is interactive-only and cannot be combined with --non-interactive"
                     .to_owned(),
+            ));
+        }
+        if self.max_concurrency == 0 {
+            return Err(RunnerError::InvalidFlags(
+                "max_concurrency (--concurrency) must be >= 1".to_owned(),
             ));
         }
         Ok(())
@@ -792,12 +808,31 @@ pub(crate) async fn execute_plan_under_lease(
         }
     }
 
+    let worker_env = Arc::new(WorkerEnv {
+        store: Arc::clone(store),
+        lease_monitor: lease_monitor.clone(),
+        lease: lease.clone(),
+        run_id: run_id.to_owned(),
+        job_id: job.job_id.clone(),
+        verify_policy: job.config.verify_policy,
+        compare_method: job.config.compare_method,
+        left: Arc::clone(&left),
+        right: Arc::clone(&right),
+        left_caps: plan_outcome.left_caps.clone(),
+        right_caps: plan_outcome.right_caps.clone(),
+        versioning: active_versioning.clone(),
+        now_ms_override: options.now_ms_override,
+        cancel: options.cancel.clone(),
+        emitter: options.emitter.clone(),
+        session_protector: options.session_protector.clone(),
+    });
+
     let mut ctx = ExecutionContext {
+        env: worker_env,
         store,
         lease_monitor,
         lease,
         run_id,
-        job,
         job8: &job8,
         left,
         right,
@@ -830,264 +865,48 @@ pub(crate) async fn execute_plan_under_lease(
         action_reasons: map_action_reasons(&diff_plan),
     };
 
-    // Execute planned actions in deterministic 5-stage + baseline order.
+    // Execute planned actions in mandatory 5-stage + baseline order, executing independent
+    // operations within concurrent-safe stages up to `options.max_concurrency` (`docs/specs/runner.md` §8.5).
     let mut executed_op_indices: HashSet<usize> = HashSet::new();
     let mut cancelled = options.cancel.is_cancelled();
-    for (op_index, op_id, action) in planned_ops {
-        ctx.consume_pending_op(&action);
-
-        if let Some((job_id, fencing_token)) = lease_monitor.lost_lease() {
-            return Err(RunnerError::LeaseLost {
-                job_id,
-                fencing_token,
-            });
-        }
-
-        if options.cancel.is_cancelled() {
-            ctx.verify_lease_held()?;
-            cancelled = true;
-            let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-            if deferred_resumable_ops.remove(&op_id) {
-                let mut aborted_entry = build_pending_journal_entry(
-                    run_id,
-                    op_index as u64,
-                    &op_id,
-                    &action,
-                    &ctx.left_snapshot,
-                    &ctx.right_snapshot,
-                    now_ms,
-                );
-                aborted_entry.status = JournalStatus::Aborted;
-                aborted_entry.last_error =
-                    Some("run cancelled before starting operation".to_owned());
-                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-                guard
-                    .insert_journal_entries(lease, &[aborted_entry])
-                    .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
-            } else if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
-                store,
-                lease_monitor,
-                &op_id,
-                JournalStatus::Aborted,
-                Some("run cancelled before starting operation"),
-                now_ms,
-                &options.emitter,
-            ) {
-                return Err(err);
-            }
-            continue;
-        }
-
-        if let Some(gid) = action.action_group_id() {
-            if ctx.failed_groups.contains(gid) {
-                let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-                if deferred_resumable_ops.remove(&op_id) {
-                    let mut aborted_entry = build_pending_journal_entry(
-                        run_id,
-                        op_index as u64,
-                        &op_id,
-                        &action,
-                        &ctx.left_snapshot,
-                        &ctx.right_snapshot,
-                        now_ms,
-                    );
-                    aborted_entry.status = JournalStatus::Aborted;
-                    aborted_entry.last_error =
-                        Some("skipped because an earlier step in action_group failed".to_owned());
-                    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard
-                        .insert_journal_entries(lease, &[aborted_entry])
-                        .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
-                } else if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
-                    store,
-                    lease_monitor,
-                    &op_id,
-                    JournalStatus::Aborted,
-                    Some("skipped because an earlier step in action_group failed"),
-                    now_ms,
-                    &options.emitter,
-                ) {
-                    return Err(err);
-                }
-                ctx.push_action_audit(
+    let batches = partition_planned_ops(planned_ops);
+    for batch in batches {
+        match batch {
+            ExecBatch::Sequential(op) => {
+                let (op_index, op_id, action) = *op;
+                ctx.execute_sequential_op(
                     op_index,
-                    &action,
-                    AuditOutcome::Skipped,
-                    Some("skipped due to failed action_group prerequisite"),
-                    now_ms,
-                );
-                continue;
+                    op_id,
+                    action,
+                    &mut deferred_resumable_ops,
+                    &mut executed_op_indices,
+                    &mut cancelled,
+                )
+                .await?;
             }
-        }
-
-        // Verify lease before transitioning Pending -> InProgress (covers self-fenced heartbeat).
-        ctx.verify_lease_held()?;
-
-        // Either adopt a valid prior `resumable` upload into a fresh `InProgress` row atomically
-        // (marking the old row `superseded` and clearing `old.upload_session_url_enc = NULL`),
-        // or transition the materialized `Pending` row to `InProgress`.
-        let step_now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-        let action_result = if deferred_resumable_ops.remove(&op_id) {
-            match ctx
-                .prepare_copy_with_optional_adoption(op_index as u64, &op_id, &action, step_now_ms)
-                .await
-            {
-                Ok(adopted_resume_ctx) => {
-                    options.emitter.emit(ExecutionEvent::ActionStarted {
-                        op_index,
-                        op_id: op_id.clone(),
-                        path: action.primary_path().clone(),
-                    });
-                    ctx.execute_single_action(op_index, &op_id, &action, adopted_resume_ctx)
-                        .await
-                }
-                Err(err) => Err(err),
-            }
-        } else {
-            match transition_journal(
-                store,
-                lease_monitor,
-                &op_id,
-                JournalStatus::InProgress,
-                None,
-                step_now_ms,
-                &options.emitter,
-            ) {
-                Ok(()) => {
-                    options.emitter.emit(ExecutionEvent::ActionStarted {
-                        op_index,
-                        op_id: op_id.clone(),
-                        path: action.primary_path().clone(),
-                    });
-                    ctx.execute_single_action(op_index, &op_id, &action, None)
-                        .await
-                }
-                Err(err @ RunnerError::LeaseLost { .. }) => {
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            }
-        };
-
-        match action_result {
-            Ok(OpOutcome::Executed) => {
-                ctx.actions_executed += 1;
-                executed_op_indices.insert(op_index);
-                options.emitter.emit(ExecutionEvent::ActionCompleted {
-                    op_index,
-                    op_id: op_id.clone(),
-                    path: action.primary_path().clone(),
-                });
-            }
-            Ok(OpOutcome::SkippedConcurrent { side, reason }) => {
-                ctx.actions_skipped_concurrent += 1;
-                ctx.mark_group_failed(&action);
-                let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-                transition_journal(
-                    store,
-                    lease_monitor,
-                    &op_id,
-                    JournalStatus::Aborted,
-                    Some(&reason),
-                    now_ms,
-                    &options.emitter,
-                )?;
-                options
-                    .emitter
-                    .emit(ExecutionEvent::SkippedConcurrentModification {
-                        op_id: op_id.clone(),
-                        side,
-                        path: action.primary_path().clone(),
-                    });
-                ctx.push_action_audit(
-                    op_index,
-                    &action,
-                    AuditOutcome::Skipped,
-                    Some(&reason),
-                    now_ms,
-                );
-            }
-            Err(err @ RunnerError::LeaseLost { .. }) => {
-                return Err(err);
-            }
-            Err(RunnerError::Cancelled) => {
-                // If cancellation was triggered by heartbeat self-fencing or lease takeover,
-                // immediately surface LeaseLost without touching SQLite or endpoints.
-                ctx.verify_lease_held()?;
-
-                cancelled = true;
-                ctx.mark_group_failed(&action);
-                let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-                let preserved_resumable = finalize_cancelled_in_progress_op(
-                    store,
-                    lease_monitor,
-                    &op_id,
-                    now_ms,
-                    &options.emitter,
-                )?;
-                if !preserved_resumable {
-                    if let Action::Copy { to, .. } = &action {
-                        if ctx.verify_lease_held().is_ok() {
-                            let _ = ctx.endpoint(*to).cleanup_temp_files(Some(&op_id)).await;
-                        }
+            ExecBatch::Concurrent { kind, ops } => {
+                if options.max_concurrency <= 1 || ops.len() <= 1 || cancelled {
+                    for (op_index, op_id, action) in ops {
+                        ctx.execute_sequential_op(
+                            op_index,
+                            op_id,
+                            action,
+                            &mut deferred_resumable_ops,
+                            &mut executed_op_indices,
+                            &mut cancelled,
+                        )
+                        .await?;
                     }
-                }
-                let audit_msg = if preserved_resumable {
-                    "cancelled during execution; valid resumable upload session preserved"
                 } else {
-                    "cancelled during execution"
-                };
-                ctx.push_action_audit(
-                    op_index,
-                    &action,
-                    AuditOutcome::Skipped,
-                    Some(audit_msg),
-                    now_ms,
-                );
-            }
-            Err(err) => {
-                ctx.actions_failed += 1;
-                ctx.mark_group_failed(&action);
-                let err_msg = err.to_string();
-                if ctx.first_error.is_none() {
-                    ctx.first_error = Some(err_msg.clone());
+                    ctx.execute_concurrent_batch(
+                        kind,
+                        ops,
+                        &mut deferred_resumable_ops,
+                        &mut executed_op_indices,
+                        &mut cancelled,
+                    )
+                    .await?;
                 }
-                let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-                // Transition uncertain-outcome endpoint errors (`Transient`, `Throttled`,
-                // ambiguous I/O) to `ReconcileRequired` rather than guessing `Aborted`/`Failed`
-                // (`docs/specs/state.md` §7.4, Invariant I3/I4).
-                let next_status = if is_uncertain_outcome_error(&err) {
-                    JournalStatus::ReconcileRequired
-                } else {
-                    JournalStatus::Failed
-                };
-                transition_journal(
-                    store,
-                    lease_monitor,
-                    &op_id,
-                    next_status,
-                    Some(&err_msg),
-                    now_ms,
-                    &options.emitter,
-                )?;
-                if matches!(
-                    err,
-                    RunnerError::Storage(StorageError::VerificationMismatch { .. })
-                ) {
-                    options.emitter.emit(ExecutionEvent::VerificationFailed {
-                        op_id: op_id.clone(),
-                        path: action.primary_path().clone(),
-                        reason: err_msg.clone(),
-                    });
-                }
-                ctx.push_action_audit(
-                    op_index,
-                    &action,
-                    AuditOutcome::Failed,
-                    Some(&err_msg),
-                    now_ms,
-                );
-                warn!(op_id = %op_id, path = %action.primary_path(), error = %err_msg, "sync operation failed");
             }
         }
     }
@@ -1365,12 +1184,1315 @@ enum OpOutcome {
     SkippedConcurrent { side: Side, reason: String },
 }
 
+type PlannedOp = (usize, String, Action);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcurrentBatchKind {
+    /// Stage 2 standalone `CreateDir` on `side`: parent-completion DAG (parent before child).
+    CreateDirs(Side),
+    /// Stage 3 `Copy` & `CreateSymlink` (non-Stage-1): concurrent up to `max_concurrency` with
+    /// per-path/folded-path and per-`action_group_id` exclusion.
+    Transfers,
+    /// Stage 4 file/symlink `Delete` (`pre_replace == false`): concurrent up to `max_concurrency`.
+    LeafDeletes,
+    /// Stage 5 standalone directory `Delete` (`pre_replace == false`) on `side`: child-completion
+    /// DAG (all descendants finish before parent `rmdir`).
+    DirDeletes(Side),
+}
+
+enum ExecBatch {
+    Sequential(Box<PlannedOp>),
+    Concurrent {
+        kind: ConcurrentBatchKind,
+        ops: Vec<PlannedOp>,
+    },
+}
+
+/// Partitions `planned_ops` (already in mandatory 5-stage + baseline order from `sumsync-engine`)
+/// into sequential barriers and contiguous concurrent-safe stage batches (`docs/specs/runner.md` §8.5).
+fn partition_planned_ops(planned_ops: Vec<PlannedOp>) -> Vec<ExecBatch> {
+    // Identify Stage 1 `action_group_id`s (ReplaceSubtree or PreReplaceDelete) so their paired
+    // follow-up Copy/CreateSymlink always stays in Stage 1 sequential execution.
+    let stage1_groups: HashSet<String> = planned_ops
+        .iter()
+        .filter_map(|(_, _, action)| match action {
+            Action::ReplaceSubtree {
+                action_group_id, ..
+            } => Some(action_group_id.clone()),
+            Action::Delete {
+                pre_replace: true,
+                action_group_id: Some(gid),
+                ..
+            } => Some(gid.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let classify = |action: &Action| -> Option<ConcurrentBatchKind> {
+        match action {
+            Action::CreateDir {
+                side,
+                action_group_id: None,
+                ..
+            } => Some(ConcurrentBatchKind::CreateDirs(*side)),
+            Action::Copy {
+                action_group_id, ..
+            }
+            | Action::CreateSymlink {
+                action_group_id, ..
+            } => {
+                if action_group_id
+                    .as_deref()
+                    .is_some_and(|gid| stage1_groups.contains(gid))
+                {
+                    None
+                } else {
+                    Some(ConcurrentBatchKind::Transfers)
+                }
+            }
+            Action::Delete {
+                kind: EntryKind::File | EntryKind::Symlink,
+                pre_replace: false,
+                ..
+            } => Some(ConcurrentBatchKind::LeafDeletes),
+            Action::Delete {
+                side,
+                kind: EntryKind::Directory,
+                pre_replace: false,
+                action_group_id: None,
+                ..
+            } => Some(ConcurrentBatchKind::DirDeletes(*side)),
+            _ => None,
+        }
+    };
+
+    let mut batches: Vec<ExecBatch> = Vec::new();
+    for op in planned_ops {
+        match classify(&op.2) {
+            Some(kind) => {
+                if let Some(ExecBatch::Concurrent {
+                    kind: prev_kind,
+                    ops,
+                }) = batches.last_mut()
+                {
+                    if *prev_kind == kind {
+                        ops.push(op);
+                        continue;
+                    }
+                }
+                batches.push(ExecBatch::Concurrent {
+                    kind,
+                    ops: vec![op],
+                });
+            }
+            None => batches.push(ExecBatch::Sequential(Box::new(op))),
+        }
+    }
+    batches
+}
+
+/// Immutable, `Send + Sync + 'static` environment shared across concurrent worker tasks.
+struct WorkerEnv {
+    store: Arc<Mutex<StateStore>>,
+    lease_monitor: LeaseMonitor,
+    lease: JobLease,
+    run_id: String,
+    job_id: String,
+    verify_policy: VerifyPolicy,
+    compare_method: CompareMethod,
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+    left_caps: EndpointCapabilities,
+    right_caps: EndpointCapabilities,
+    versioning: Option<ActiveVersioning>,
+    now_ms_override: Option<i64>,
+    cancel: CancellationToken,
+    emitter: EventEmitter,
+    session_protector: Option<Arc<dyn UploadSessionProtector>>,
+}
+
+/// Self-contained per-operation inputs prepared synchronously on the coordinator before spawning.
+enum WorkerJob {
+    CreateDir {
+        side: Side,
+        path: RelPath,
+    },
+    CreateSymlink {
+        side: Side,
+        path: RelPath,
+        target: String,
+        refreshed_target: ExpectedEntryState,
+    },
+    Copy {
+        from: Side,
+        to: Side,
+        path: RelPath,
+        scanned_source: Option<Box<FileEntry>>,
+        refreshed_target: ExpectedEntryState,
+        deferred_journal_template: Option<Box<NewJournalEntry>>,
+    },
+    Delete {
+        side: Side,
+        path: RelPath,
+        kind: EntryKind,
+        refreshed_target: ExpectedEntryState,
+        pre_replace: bool,
+    },
+}
+
+/// Pure data outcome returned by a worker task to the coordinator for serialized state/SQLite commit.
+enum WorkerSuccess {
+    CreatedDir {
+        side: Side,
+        path: RelPath,
+        created: FileEntry,
+    },
+    CreatedSymlink {
+        side: Side,
+        path: RelPath,
+        target: String,
+        created: FileEntry,
+    },
+    Copied {
+        from: Side,
+        to: Side,
+        path: RelPath,
+        updated_source: Box<FileEntry>,
+        updated_target: Box<FileEntry>,
+        bytes_written: u64,
+        verified_hash: Option<ContentHash>,
+    },
+    Deleted {
+        side: Side,
+        path: RelPath,
+        pre_replace: bool,
+    },
+    SkippedConcurrent {
+        side: Side,
+        reason: String,
+    },
+}
+
+struct WorkerCompleted {
+    local_idx: usize,
+    op_index: usize,
+    op_id: String,
+    action: Action,
+    path_keys: Vec<(Side, String)>,
+    group_key: Option<String>,
+    result: Result<WorkerSuccess, RunnerError>,
+}
+
+impl WorkerEnv {
+    fn endpoint(&self, side: Side) -> Arc<dyn StorageEndpoint> {
+        match side {
+            Side::Left => Arc::clone(&self.left),
+            Side::Right => Arc::clone(&self.right),
+        }
+    }
+
+    fn caps(&self, side: Side) -> &EndpointCapabilities {
+        match side {
+            Side::Left => &self.left_caps,
+            Side::Right => &self.right_caps,
+        }
+    }
+
+    fn verify_lease_held(&self) -> Result<(), RunnerError> {
+        self.lease_monitor.verify(&self.store, &self.emitter)
+    }
+
+    fn check_lease_and_cancel(&self) -> Result<(), RunnerError> {
+        self.verify_lease_held()?;
+        if self.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn move_to_version_folder_fenced(
+        &self,
+        endpoint: &dyn StorageEndpoint,
+        versioning: &ActiveVersioning,
+        op_id: &str,
+        rel_path: &RelPath,
+        expected_victim: &ExpectedEntryState,
+    ) -> Result<RelPath, RunnerError> {
+        move_to_version_folder(
+            endpoint,
+            versioning,
+            op_id,
+            rel_path,
+            expected_victim,
+            || self.verify_lease_held(),
+        )
+        .await
+    }
+
+    async fn cleanup_unverified_target(
+        &self,
+        target_ep: &dyn StorageEndpoint,
+        path: &RelPath,
+        written_entry: &FileEntry,
+        target_existed_before: bool,
+        versioned_victim: Option<&RelPath>,
+    ) {
+        if self.verify_lease_held().is_err() {
+            debug!(
+                path = %path,
+                "skipping unverified target cleanup after lease loss (Invariant I12)"
+            );
+            return;
+        }
+        // Only remove the unverified file if either the target slot was vacant before this copy
+        // or we have a versioned backup to restore into its place.
+        if !target_existed_before || versioned_victim.is_some() {
+            let expected_written = ExpectedEntryState::from_entry(written_entry);
+            if let Err(err) = target_ep
+                .delete_entry_if_unchanged(path, &expected_written)
+                .await
+            {
+                debug!(
+                    path = %path,
+                    error = %err,
+                    "best-effort cleanup of unverified target skipped"
+                );
+                return;
+            }
+            if versioned_victim.is_some() {
+                self.best_effort_restore_victim(target_ep, versioned_victim, path)
+                    .await;
+            }
+        }
+    }
+
+    async fn best_effort_restore_victim(
+        &self,
+        target_ep: &dyn StorageEndpoint,
+        versioned_victim: Option<&RelPath>,
+        original_path: &RelPath,
+    ) {
+        let Some(vpath) = versioned_victim else {
+            return;
+        };
+        if self.verify_lease_held().is_err() {
+            debug!(
+                from = %vpath,
+                to = %original_path,
+                "skipping victim restore after lease loss (Invariant I12)"
+            );
+            return;
+        }
+        if let Ok(Some(v_entry)) = target_ep.stat(vpath).await {
+            // Re-verify lease after async stat and strictly before endpoint mutation (I12).
+            if self.verify_lease_held().is_err() {
+                debug!(
+                    from = %vpath,
+                    to = %original_path,
+                    "skipping victim restore after lease loss during stat (Invariant I12)"
+                );
+                return;
+            }
+            let expected_src = ExpectedEntryState::from_entry(&v_entry);
+            if let Err(err) = target_ep
+                .move_entry_if_unchanged(
+                    vpath,
+                    original_path,
+                    &expected_src,
+                    &ExpectedEntryState::absent(),
+                )
+                .await
+            {
+                debug!(
+                    from = %vpath,
+                    to = %original_path,
+                    error = %err,
+                    "best-effort victim restore skipped; backup remains safe in versions folder"
+                );
+            }
+        }
+    }
+
+    /// Lazily adopts a valid, unexpired prior `resumable` upload into a fresh `InProgress` row
+    /// in the current run (`resumed_from_op_id = old_op_id`, `old.status = 'superseded'`,
+    /// `old.upload_session_url_enc = NULL`), or aborts stale/changed-source `resumable` rows and
+    /// inserts a fresh `InProgress` row (`docs/specs/state.md` §7.4).
+    #[allow(clippy::too_many_lines)]
+    async fn prepare_copy_with_optional_adoption(
+        &self,
+        op_id: &str,
+        action: &Action,
+        template: NewJournalEntry,
+        now_ms: i64,
+    ) -> Result<Option<ResumeContext>, RunnerError> {
+        let Action::Copy { from, to, path, .. } = action else {
+            let mut entry = template;
+            entry.status = JournalStatus::InProgress;
+            let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .insert_journal_entries(&self.lease, &[entry])
+                .map_err(|err| self.lease_monitor.map_state_err(err, &self.emitter))?;
+            return Ok(None);
+        };
+
+        let latest_resumable = {
+            let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .find_latest_resumable_upload(&self.job_id, path)
+                .map_err(|err| self.lease_monitor.map_state_err(err, &self.emitter))?
+        };
+
+        let live_source = match self.endpoint(*from).stat(path).await {
+            Ok(entry) => entry,
+            Err(err) => {
+                self.verify_lease_held()?;
+                let mut entry = template;
+                entry.status = JournalStatus::InProgress;
+                {
+                    let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard
+                        .insert_journal_entries(&self.lease, &[entry])
+                        .map_err(|e| self.lease_monitor.map_state_err(e, &self.emitter))?;
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(RunnerError::Cancelled);
+                }
+                return Err(RunnerError::Storage(err));
+            }
+        };
+        let live_source_state = live_source.as_ref().map(ExpectedEntryState::from_entry);
+
+        let mut adopted: Option<(String, ResumeContext)> = None;
+        if let Some(ref old) = latest_resumable {
+            let same_direction = matches!(
+                old.action,
+                Action::Copy {
+                    from: old_from,
+                    to: old_to,
+                    ..
+                } if old_from == *from && old_to == *to
+            );
+            let unexpired = old.session_expires_ms.filter(|&exp| exp > now_ms);
+            let source_matches = matches!(
+                (&old.source_pre_state, &live_source_state),
+                (Some(old_src), Some(cur_src)) if old_src.exists && old_src == cur_src
+            );
+
+            if old.run_id != self.run_id && same_direction && source_matches {
+                if let (Some(expires_ms), Some(old_enc), Some(protector)) = (
+                    unexpired,
+                    old.upload_session_url_enc.as_deref(),
+                    self.session_protector.as_ref(),
+                ) {
+                    if let Ok(session_url) =
+                        protector.unseal(&self.job_id, &old.run_id, &old.op_id, old_enc)
+                    {
+                        if let Ok(new_enc) =
+                            protector.seal(&self.job_id, &self.run_id, op_id, &session_url)
+                        {
+                            if new_enc != old_enc {
+                                let mut new_entry = template.clone();
+                                new_entry.status = JournalStatus::InProgress;
+                                new_entry.resumed_from_op_id = Some(old.op_id.clone());
+                                new_entry.source_pre_state.clone_from(&live_source_state);
+                                new_entry.upload_session_url_enc = Some(new_enc);
+                                new_entry.session_expires_ms = Some(expires_ms);
+                                new_entry.bytes_transferred = old.bytes_transferred;
+
+                                self.verify_lease_held()?;
+                                let adopt_res = {
+                                    let mut guard =
+                                        self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                                    guard.adopt_resumable_upload(
+                                        &self.lease,
+                                        &old.op_id,
+                                        &new_entry,
+                                        now_ms,
+                                    )
+                                };
+                                match adopt_res {
+                                    Ok(_) => {
+                                        adopted = Some((
+                                            old.op_id.clone(),
+                                            ResumeContext {
+                                                upload_session_url: session_url,
+                                                bytes_transferred: old.bytes_transferred,
+                                                session_expires_ms: expires_ms,
+                                            },
+                                        ));
+                                    }
+                                    Err(err @ StateError::LeaseLost { .. }) => {
+                                        return Err(self
+                                            .lease_monitor
+                                            .map_state_err(err, &self.emitter));
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            old_op_id = %old.op_id,
+                                            path = %path,
+                                            error = %err,
+                                            "failed adopting resumable upload; falling back to fresh copy"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Abort any remaining stale/superseded-candidate `resumable` rows for `(job_id, path)`.
+        let remaining_resumable: Vec<String> = {
+            let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .list_journal_entries_by_status(&self.job_id, JournalStatus::Resumable)
+                .map_err(|err| self.lease_monitor.map_state_err(err, &self.emitter))?
+                .into_iter()
+                .filter(|r| r.rel_path == *path && r.fencing_token < self.lease.fencing_token)
+                .map(|r| r.op_id)
+                .collect()
+        };
+        for stale_op_id in remaining_resumable {
+            transition_journal(
+                &self.store,
+                &self.lease_monitor,
+                &stale_op_id,
+                JournalStatus::Aborted,
+                Some("stale, expired, or changed-source resumable upload aborted"),
+                now_ms,
+                &self.emitter,
+            )?;
+        }
+
+        if let Some((_old_id, resume_ctx)) = adopted {
+            return Ok(Some(resume_ctx));
+        }
+
+        // No adoption occurred: insert the new `Copy` journal row fresh as `InProgress`.
+        let mut fresh_entry = template;
+        fresh_entry.status = JournalStatus::InProgress;
+        self.verify_lease_held()?;
+        {
+            let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .insert_journal_entries(&self.lease, &[fresh_entry])
+                .map_err(|err| self.lease_monitor.map_state_err(err, &self.emitter))?;
+        }
+        Ok(None)
+    }
+
+    async fn run_create_dir_io(
+        &self,
+        side: Side,
+        path: &RelPath,
+    ) -> Result<WorkerSuccess, RunnerError> {
+        self.check_lease_and_cancel()?;
+        let ep = self.endpoint(side);
+        let created = match ep.create_dir_all_with_entry(path).await {
+            Ok(entry) => entry,
+            Err(err) => {
+                self.verify_lease_held()?;
+                if let StorageError::PreconditionFailed { reason, .. } = err {
+                    return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
+                }
+                return Err(RunnerError::Storage(err));
+            }
+        };
+        if created.kind != EntryKind::Directory {
+            return Ok(WorkerSuccess::SkippedConcurrent {
+                side,
+                reason: format!(
+                    "created directory '{path}' was concurrently replaced by {:?}",
+                    created.kind
+                ),
+            });
+        }
+        Ok(WorkerSuccess::CreatedDir {
+            side,
+            path: path.clone(),
+            created,
+        })
+    }
+
+    async fn run_create_symlink_io(
+        &self,
+        op_id: &str,
+        side: Side,
+        path: &RelPath,
+        target: &str,
+        refreshed_target: &ExpectedEntryState,
+    ) -> Result<WorkerSuccess, RunnerError> {
+        self.check_lease_and_cancel()?;
+        let ep = self.endpoint(side);
+        let mut effective_expected = refreshed_target.clone();
+        let mut versioned_victim: Option<RelPath> = None;
+
+        if refreshed_target.exists {
+            if let Some(ref versioning) = self.versioning {
+                match self
+                    .move_to_version_folder_fenced(
+                        ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        refreshed_target,
+                    )
+                    .await
+                {
+                    Ok(vpath) => {
+                        versioned_victim = Some(vpath);
+                        effective_expected = ExpectedEntryState::absent();
+                    }
+                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                        reason, ..
+                    })) => {
+                        return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        self.verify_lease_held()?;
+        if self.cancel.is_cancelled() {
+            self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
+
+        let created = match ep.create_symlink(path, target, &effective_expected).await {
+            Ok(entry) => entry,
+            Err(StorageError::PreconditionFailed { reason, .. }) => {
+                self.verify_lease_held()?;
+                self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
+                    .await;
+                return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
+            }
+            Err(err) => {
+                self.verify_lease_held()?;
+                self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
+                    .await;
+                return Err(RunnerError::Storage(err));
+            }
+        };
+
+        Ok(WorkerSuccess::CreatedSymlink {
+            side,
+            path: path.clone(),
+            target: target.to_owned(),
+            created,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn run_copy_io(
+        &self,
+        op_id: &str,
+        from: Side,
+        to: Side,
+        path: &RelPath,
+        scanned_source: Option<&FileEntry>,
+        refreshed_target: &ExpectedEntryState,
+        resume_ctx: Option<ResumeContext>,
+    ) -> Result<WorkerSuccess, RunnerError> {
+        self.check_lease_and_cancel()?;
+        let source_ep = self.endpoint(from);
+        let target_ep = self.endpoint(to);
+        let source_caps = self.caps(from).clone();
+        let target_caps = self.caps(to).clone();
+
+        // Snapshot source immediately before reading and ensure it still matches our scan.
+        let Some(source_pre) = source_ep.stat(path).await? else {
+            return Ok(WorkerSuccess::SkippedConcurrent {
+                side: from,
+                reason: "source file vanished before transfer".to_owned(),
+            });
+        };
+        if source_pre.kind != EntryKind::File {
+            return Ok(WorkerSuccess::SkippedConcurrent {
+                side: from,
+                reason: format!(
+                    "source entry kind changed to {:?} before transfer",
+                    source_pre.kind
+                ),
+            });
+        }
+        if let Some(scanned_src) = scanned_source {
+            if !entry_matches_snapshot(&source_pre, scanned_src) {
+                return Ok(WorkerSuccess::SkippedConcurrent {
+                    side: from,
+                    reason: "source file modified between scan and transfer".to_owned(),
+                });
+            }
+        }
+
+        // Verify lease & cancellation immediately before any target versioning/mutation (I12).
+        self.check_lease_and_cancel()?;
+
+        // Versioning before destructive overwrite (§8.4).
+        let mut effective_expected_target = refreshed_target.clone();
+        let mut versioned_victim: Option<RelPath> = None;
+        if refreshed_target.exists {
+            if let Some(ref versioning) = self.versioning {
+                match self
+                    .move_to_version_folder_fenced(
+                        target_ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        refreshed_target,
+                    )
+                    .await
+                {
+                    Ok(vpath) => {
+                        versioned_victim = Some(vpath);
+                        effective_expected_target = ExpectedEntryState::absent();
+                    }
+                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                        reason, ..
+                    })) => {
+                        return Ok(WorkerSuccess::SkippedConcurrent { side: to, reason });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        // Determine streaming hash algorithm according to VerifyPolicy, CompareMethod, and capabilities.
+        let verify_policy = self.verify_policy;
+        let stream_hash_alg = select_transfer_hash_alg(
+            verify_policy,
+            self.compare_method,
+            &source_caps,
+            &target_caps,
+        );
+        let stream_state = StreamHashState::new(stream_hash_alg);
+
+        self.verify_lease_held()?;
+        if self.cancel.is_cancelled() {
+            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
+
+        let mut raw_stream = match source_ep.read_stream(path, 0).await {
+            Ok(s) => s,
+            Err(err) => {
+                self.verify_lease_held()?;
+                self.best_effort_restore_victim(
+                    target_ep.as_ref(),
+                    versioned_victim.as_ref(),
+                    path,
+                )
+                .await;
+                if self.cancel.is_cancelled() {
+                    return Err(RunnerError::Cancelled);
+                }
+                return Err(RunnerError::Storage(err));
+            }
+        };
+
+        // When resuming an adopted upload at `offset > 0`, advance `raw_stream` across
+        // `[0..offset)` in bounded 64 KiB chunks so `StreamHashState` hashes the full file
+        // while `write_stream` transmits only the remaining suffix `[offset..total_size)`.
+        if let Some(ref rctx) = resume_ctx {
+            let mut remaining_prefix = rctx.bytes_transferred;
+            let mut prefix_buf = vec![0u8; 64 * 1024];
+            while remaining_prefix > 0 {
+                if self.cancel.is_cancelled() {
+                    self.verify_lease_held()?;
+                    self.best_effort_restore_victim(
+                        target_ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        path,
+                    )
+                    .await;
+                    return Err(RunnerError::Cancelled);
+                }
+                let to_read = usize::try_from(remaining_prefix)
+                    .unwrap_or(prefix_buf.len())
+                    .min(prefix_buf.len());
+                let n = raw_stream
+                    .read(&mut prefix_buf[..to_read])
+                    .await
+                    .map_err(|err| {
+                        RunnerError::Storage(StorageError::Transient(format!(
+                            "failed hashing resumed source prefix for '{path}': {err}"
+                        )))
+                    })?;
+                if n == 0 {
+                    self.verify_lease_held()?;
+                    self.best_effort_restore_victim(
+                        target_ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        path,
+                    )
+                    .await;
+                    return Ok(WorkerSuccess::SkippedConcurrent {
+                        side: from,
+                        reason: "source file truncated below resumable upload offset".to_owned(),
+                    });
+                }
+                stream_state.update_prefix(&prefix_buf[..n]);
+                remaining_prefix = remaining_prefix.saturating_sub(n as u64);
+            }
+        }
+
+        // Re-verify lease & cancellation after opening source stream and strictly before write_stream.
+        self.verify_lease_held()?;
+        if self.cancel.is_cancelled() {
+            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
+
+        let wrapped_stream: BoxAsyncRead = Box::pin(HashingProgressStream::new(
+            raw_stream,
+            Arc::clone(&stream_state),
+            op_id.to_owned(),
+            path.clone(),
+            source_pre.size,
+            self.emitter.clone(),
+            self.cancel.clone(),
+        ));
+
+        // Build checkpoint callback sealing upload_session_url (when a session_protector is
+        // configured) and persisting progress/expiry without wiping existing envelopes.
+        let on_checkpoint = {
+            let lease_store = Arc::clone(&self.store);
+            let lease_mon = self.lease_monitor.clone();
+            let job_id_owned = self.job_id.clone();
+            let run_id_owned = self.run_id.clone();
+            let op_id_owned = op_id.to_owned();
+            let now_override = self.now_ms_override;
+            let cancel_tok = self.cancel.clone();
+            let emitter = self.emitter.clone();
+            let session_protector = self.session_protector.clone();
+
+            CheckpointCallback::new(move |rctx| {
+                let lease_store = Arc::clone(&lease_store);
+                let lease_mon = lease_mon.clone();
+                let job_id_owned = job_id_owned.clone();
+                let run_id_owned = run_id_owned.clone();
+                let op_id_owned = op_id_owned.clone();
+                let cancel_tok = cancel_tok.clone();
+                let emitter = emitter.clone();
+                let session_protector = session_protector.clone();
+                async move {
+                    if lease_mon.verify(&lease_store, &emitter).is_err() {
+                        return Err(StorageError::Transient(
+                            "lease lost during upload checkpoint".to_owned(),
+                        ));
+                    }
+                    let sealed_enc = if let Some(ref protector) = session_protector {
+                        match protector.seal(
+                            &job_id_owned,
+                            &run_id_owned,
+                            &op_id_owned,
+                            &rctx.upload_session_url,
+                        ) {
+                            Ok(bytes) => Some(bytes),
+                            Err(err) => {
+                                return Err(StorageError::Transient(format!(
+                                    "failed to seal upload session URL at checkpoint: {err}"
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let now_ms = now_override.unwrap_or_else(current_unix_ms);
+                    {
+                        let mut guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Err(err) = guard.checkpoint_upload_progress(
+                            lease_mon.lease(),
+                            &op_id_owned,
+                            rctx.bytes_transferred,
+                            sealed_enc.as_deref(),
+                            Some(rctx.session_expires_ms),
+                            now_ms,
+                        ) {
+                            if let StateError::LeaseLost {
+                                ref job_id,
+                                fencing_token,
+                            } = err
+                            {
+                                lease_mon.mark_lost(job_id.clone(), fencing_token, &emitter);
+                            }
+                            return Err(StorageError::Transient(format!(
+                                "failed to checkpoint upload progress: {err}"
+                            )));
+                        }
+                    }
+                    if cancel_tok.is_cancelled() {
+                        return Err(StorageError::Transient(
+                            "cancelled during upload checkpoint".to_owned(),
+                        ));
+                    }
+                    Ok(())
+                }
+            })
+        };
+
+        // Build PreCommitHook source stability, lease fencing, and dual-write pre-commit
+        // `expected_hash` persistence guard (§7.4, §8.2, I3 & I12).
+        let source_mutated = Arc::new(AtomicBool::new(false));
+        let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
+        let before_commit = {
+            let src_ep = Arc::clone(&source_ep);
+            let src_path = path.clone();
+            let src_pre = source_pre.clone();
+            let st = Arc::clone(&stream_state);
+            let mutated_flag = Arc::clone(&source_mutated);
+            let hash_out = Arc::clone(&source_hash_cell);
+            let cancel_tok = self.cancel.clone();
+            let lease_store = Arc::clone(&self.store);
+            let lease_mon = self.lease_monitor.clone();
+            let emitter = self.emitter.clone();
+            let op_id_owned = op_id.to_owned();
+            let now_override = self.now_ms_override;
+
+            PreCommitHook::new(move || async move {
+                // Verify active SQLite fencing lease & self-fence monitor before target commit (I12).
+                if lease_mon.verify(&lease_store, &emitter).is_err() {
+                    return Err(StorageError::Transient(
+                        "lease lost before target commit".to_owned(),
+                    ));
+                }
+
+                if cancel_tok.is_cancelled() {
+                    return Err(StorageError::Transient(
+                        "cancelled before target commit".to_owned(),
+                    ));
+                }
+
+                let read_bytes = st.bytes_read();
+                if read_bytes != src_pre.size {
+                    mutated_flag.store(true, Ordering::Release);
+                    return Err(StorageError::PreconditionFailed {
+                        path: src_path,
+                        reason: format!(
+                            "source byte count changed mid-read (expected {}, read {})",
+                            src_pre.size, read_bytes
+                        ),
+                    });
+                }
+
+                let post_stat = src_ep.stat(&src_path).await?;
+                // Re-verify active lease and cancellation AFTER async source.stat() and strictly
+                // BEFORE persisting expected_hash / returning Ok(hash) into target commit (I12).
+                if lease_mon.verify(&lease_store, &emitter).is_err() {
+                    return Err(StorageError::Transient(
+                        "lease lost before target commit".to_owned(),
+                    ));
+                }
+                if cancel_tok.is_cancelled() {
+                    return Err(StorageError::Transient(
+                        "cancelled before target commit".to_owned(),
+                    ));
+                }
+
+                let stable = post_stat
+                    .as_ref()
+                    .is_some_and(|post| source_stable_across_read(&src_pre, post));
+                if !stable {
+                    mutated_flag.store(true, Ordering::Release);
+                    return Err(StorageError::PreconditionFailed {
+                        path: src_path,
+                        reason: "source modified during read".to_owned(),
+                    });
+                }
+
+                let computed = st.finalize_hash();
+                // Dual-Write Pre-Commit Hash Persistence (Invariant I3): durably persist
+                // `expected_hash` onto the active `in_progress` journal row strictly BEFORE
+                // atomic target commit so Case A recovery can verify exact committed bytes
+                // even if the source mutates or vanishes after a crash.
+                if let Some(ref hash) = computed {
+                    let now_ms = now_override.unwrap_or_else(current_unix_ms);
+                    let mut guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(err) = guard.set_journal_expected_hash(
+                        lease_mon.lease(),
+                        &op_id_owned,
+                        hash,
+                        now_ms,
+                    ) {
+                        if let StateError::LeaseLost {
+                            ref job_id,
+                            fencing_token,
+                        } = err
+                        {
+                            lease_mon.mark_lost(job_id.clone(), fencing_token, &emitter);
+                        }
+                        return Err(StorageError::Transient(format!(
+                            "failed to persist expected_hash before target commit: {err}"
+                        )));
+                    }
+                }
+                {
+                    let mut guard = hash_out.lock().unwrap_or_else(PoisonError::into_inner);
+                    (*guard).clone_from(&computed);
+                }
+                Ok(computed)
+            })
+        };
+
+        let write_res = target_ep
+            .write_stream(
+                op_id,
+                path,
+                source_pre.size,
+                source_pre.mtime_ms,
+                wrapped_stream,
+                Some(&effective_expected_target),
+                verify_policy,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await;
+        let receipt = match write_res {
+            Ok(r) => r,
+            Err(err) => {
+                // Verify lease BEFORE attempting any victim-restore endpoint mutation (Invariant I12).
+                self.verify_lease_held()?;
+
+                // Restore any versioned victim on write failure if the target slot is still vacant.
+                self.best_effort_restore_victim(
+                    target_ep.as_ref(),
+                    versioned_victim.as_ref(),
+                    path,
+                )
+                .await;
+
+                if self.cancel.is_cancelled() {
+                    return Err(RunnerError::Cancelled);
+                }
+
+                let mut is_source_mutated = source_mutated.load(Ordering::Acquire);
+                // On real filesystems (`LocalEndpoint`), a mid-read source size growth/shrink
+                // causes `write_stream` to return `VerificationMismatch` before invoking
+                // `before_commit`. Re-stat source to classify live source edits accurately (I12).
+                if !is_source_mutated
+                    && (matches!(err, StorageError::VerificationMismatch { .. })
+                        || stream_state.bytes_read() != source_pre.size)
+                {
+                    if let Ok(post_opt) = source_ep.stat(path).await {
+                        let stable = post_opt
+                            .as_ref()
+                            .is_some_and(|post| source_stable_across_read(&source_pre, post));
+                        if !stable {
+                            is_source_mutated = true;
+                        }
+                    }
+                }
+
+                if is_source_mutated {
+                    return Ok(WorkerSuccess::SkippedConcurrent {
+                        side: from,
+                        reason: "source modified during read".to_owned(),
+                    });
+                }
+                if let StorageError::PreconditionFailed { reason, .. } = err {
+                    return Ok(WorkerSuccess::SkippedConcurrent { side: to, reason });
+                }
+                return Err(RunnerError::Storage(err));
+            }
+        };
+
+        // Post-copy defense-in-depth verification (§8.3).
+        if receipt.bytes_written != source_pre.size {
+            self.verify_lease_held()?;
+            self.cleanup_unverified_target(
+                target_ep.as_ref(),
+                path,
+                &receipt.entry,
+                refreshed_target.exists,
+                versioned_victim.as_ref(),
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: path.clone(),
+                expected: format!("{} bytes", source_pre.size),
+                actual: format!("{} bytes", receipt.bytes_written),
+            }));
+        }
+
+        let source_hash = {
+            let guard = source_hash_cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        if verify_policy != VerifyPolicy::SizeOnly && source_hash.is_none() {
+            self.verify_lease_held()?;
+            self.cleanup_unverified_target(
+                target_ep.as_ref(),
+                path,
+                &receipt.entry,
+                refreshed_target.exists,
+                versioned_victim.as_ref(),
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: path.clone(),
+                expected: "source pre-commit hash".to_owned(),
+                actual: "missing (before_commit did not run)".to_owned(),
+            }));
+        }
+
+        let mut target_verified_hash = receipt.verified_hash.clone();
+        if verify_policy == VerifyPolicy::VerifyReadBack {
+            if let Some(ref src_h) = source_hash {
+                let already_matched_alg = target_verified_hash
+                    .as_ref()
+                    .is_some_and(|tgt_h| tgt_h.alg == src_h.alg);
+                if !already_matched_alg {
+                    let readback_res = if target_caps.supported_hashes.contains(&src_h.alg) {
+                        match target_ep.compute_hash(path, src_h.alg).await {
+                            Ok(h) => Ok(h),
+                            Err(StorageError::Unsupported { .. }) => {
+                                read_back_hash(target_ep.as_ref(), path, src_h.alg, &self.cancel)
+                                    .await
+                            }
+                            Err(err) => Err(RunnerError::Storage(err)),
+                        }
+                    } else {
+                        read_back_hash(target_ep.as_ref(), path, src_h.alg, &self.cancel).await
+                    };
+                    match readback_res {
+                        Ok(h) => {
+                            target_verified_hash = Some(h);
+                        }
+                        Err(err) => {
+                            self.verify_lease_held()?;
+                            self.cleanup_unverified_target(
+                                target_ep.as_ref(),
+                                path,
+                                &receipt.entry,
+                                refreshed_target.exists,
+                                versioned_victim.as_ref(),
+                            )
+                            .await;
+                            if self.cancel.is_cancelled() {
+                                return Err(RunnerError::Cancelled);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                // Fail closed under `VerifyReadBack`: target read-back hash MUST exist and match
+                // both the exact algorithm and digest of `source_hash` before committing baseline.
+                let matched = target_verified_hash.as_ref() == Some(src_h);
+                if !matched {
+                    self.verify_lease_held()?;
+                    self.cleanup_unverified_target(
+                        target_ep.as_ref(),
+                        path,
+                        &receipt.entry,
+                        refreshed_target.exists,
+                        versioned_victim.as_ref(),
+                    )
+                    .await;
+                    let actual_desc = target_verified_hash.as_ref().map_or_else(
+                        || "missing".to_owned(),
+                        |tgt_h| {
+                            if tgt_h.alg == src_h.alg {
+                                tgt_h.value.clone()
+                            } else {
+                                format!("{:?}:{}", tgt_h.alg, tgt_h.value)
+                            }
+                        },
+                    );
+                    let expected_desc = if target_verified_hash
+                        .as_ref()
+                        .is_some_and(|tgt_h| tgt_h.alg != src_h.alg)
+                    {
+                        format!("{:?}:{}", src_h.alg, src_h.value)
+                    } else {
+                        src_h.value.clone()
+                    };
+                    return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                        path: path.clone(),
+                        expected: expected_desc,
+                        actual: actual_desc,
+                    }));
+                }
+            }
+        } else if verify_policy == VerifyPolicy::StreamHash {
+            if let (Some(src_h), Some(tgt_h)) = (&source_hash, &target_verified_hash) {
+                if src_h.alg == tgt_h.alg && src_h.value != tgt_h.value {
+                    self.verify_lease_held()?;
+                    self.cleanup_unverified_target(
+                        target_ep.as_ref(),
+                        path,
+                        &receipt.entry,
+                        refreshed_target.exists,
+                        versioned_victim.as_ref(),
+                    )
+                    .await;
+                    return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                        path: path.clone(),
+                        expected: src_h.value.clone(),
+                        actual: tgt_h.value.clone(),
+                    }));
+                }
+            }
+        }
+
+        let verified_hash = target_verified_hash
+            .or(source_hash)
+            .or_else(|| source_pre.hash.clone())
+            .or_else(|| receipt.entry.hash.clone());
+
+        let mut updated_source = source_pre;
+        if updated_source.hash.is_none() {
+            updated_source.hash.clone_from(&verified_hash);
+        }
+        let mut updated_target = receipt.entry;
+        if updated_target.hash.is_none() {
+            updated_target.hash.clone_from(&verified_hash);
+        }
+
+        Ok(WorkerSuccess::Copied {
+            from,
+            to,
+            path: path.clone(),
+            updated_source: Box::new(updated_source),
+            updated_target: Box::new(updated_target),
+            bytes_written: receipt.bytes_written,
+            verified_hash,
+        })
+    }
+
+    async fn run_delete_io(
+        &self,
+        op_id: &str,
+        side: Side,
+        path: &RelPath,
+        kind: EntryKind,
+        refreshed_target: &ExpectedEntryState,
+        pre_replace: bool,
+    ) -> Result<WorkerSuccess, RunnerError> {
+        self.check_lease_and_cancel()?;
+        let ep = self.endpoint(side);
+
+        // Stage 5 directory deletes MUST ALWAYS use non-recursive `delete_entry_if_unchanged`
+        // (`rmdir` semantics, `docs/specs/engine.md` §6.7.5) so a skipped Stage 4 child delete or
+        // concurrently created file inside `path` is never swept out of the working tree!
+        let use_versioning = self.versioning.is_some() && kind != EntryKind::Directory;
+
+        if use_versioning {
+            if let Some(ref versioning) = self.versioning {
+                match self
+                    .move_to_version_folder_fenced(
+                        ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        refreshed_target,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                        reason, ..
+                    })) => {
+                        return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        } else {
+            self.verify_lease_held()?;
+            if let Err(err) = ep.delete_entry_if_unchanged(path, refreshed_target).await {
+                self.verify_lease_held()?;
+                if let StorageError::PreconditionFailed { reason, .. } = err {
+                    return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
+                }
+                return Err(RunnerError::Storage(err));
+            }
+        }
+
+        Ok(WorkerSuccess::Deleted {
+            side,
+            path: path.clone(),
+            pre_replace,
+        })
+    }
+
+    async fn run_worker_job(
+        &self,
+        op_index: usize,
+        op_id: &str,
+        action: &Action,
+        job: WorkerJob,
+        step_now_ms: i64,
+    ) -> Result<WorkerSuccess, RunnerError> {
+        match job {
+            WorkerJob::CreateDir { side, path } => self.run_create_dir_io(side, &path).await,
+            WorkerJob::CreateSymlink {
+                side,
+                path,
+                target,
+                refreshed_target,
+            } => {
+                self.run_create_symlink_io(op_id, side, &path, &target, &refreshed_target)
+                    .await
+            }
+            WorkerJob::Copy {
+                from,
+                to,
+                path,
+                scanned_source,
+                refreshed_target,
+                deferred_journal_template,
+            } => {
+                let resume_ctx = if let Some(template) = deferred_journal_template {
+                    let adopted = self
+                        .prepare_copy_with_optional_adoption(op_id, action, *template, step_now_ms)
+                        .await?;
+                    self.emitter.emit(ExecutionEvent::ActionStarted {
+                        op_index,
+                        op_id: op_id.to_owned(),
+                        path: action.primary_path().clone(),
+                    });
+                    adopted
+                } else {
+                    None
+                };
+                self.run_copy_io(
+                    op_id,
+                    from,
+                    to,
+                    &path,
+                    scanned_source.as_deref(),
+                    &refreshed_target,
+                    resume_ctx,
+                )
+                .await
+            }
+            WorkerJob::Delete {
+                side,
+                path,
+                kind,
+                refreshed_target,
+                pre_replace,
+            } => {
+                self.run_delete_io(op_id, side, &path, kind, &refreshed_target, pre_replace)
+                    .await
+            }
+        }
+    }
+}
+
 struct ExecutionContext<'a> {
+    env: Arc<WorkerEnv>,
     store: &'a Arc<Mutex<StateStore>>,
     lease_monitor: &'a LeaseMonitor,
     lease: &'a JobLease,
     run_id: &'a str,
-    job: &'a JobRecord,
     job8: &'a str,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
@@ -1577,202 +2699,809 @@ impl ExecutionContext<'_> {
         });
     }
 
-    /// Lazily adopts a valid, unexpired prior `resumable` upload into a fresh `InProgress` row
-    /// in the current run (`resumed_from_op_id = old_op_id`, `old.status = 'superseded'`,
-    /// `old.upload_session_url_enc = NULL`), or aborts stale/changed-source `resumable` rows and
-    /// inserts a fresh `InProgress` row (`docs/specs/state.md` §7.4).
-    #[allow(clippy::too_many_lines)]
-    async fn prepare_copy_with_optional_adoption(
-        &self,
-        op_index: u64,
+    fn abort_unstarted_op(
+        &mut self,
+        op_index: usize,
         op_id: &str,
         action: &Action,
-        now_ms: i64,
-    ) -> Result<Option<ResumeContext>, RunnerError> {
-        let Action::Copy { from, to, path, .. } = action else {
-            let mut entry = build_pending_journal_entry(
+        reason: &str,
+        audit_detail: Option<&str>,
+        deferred_resumable_ops: &mut HashSet<String>,
+    ) -> Result<(), RunnerError> {
+        let now_ms = self.now_ms();
+        if deferred_resumable_ops.remove(op_id) {
+            let mut aborted_entry = build_pending_journal_entry(
                 self.run_id,
-                op_index,
+                op_index as u64,
                 op_id,
                 action,
                 &self.left_snapshot,
                 &self.right_snapshot,
                 now_ms,
             );
-            entry.status = JournalStatus::InProgress;
+            aborted_entry.status = JournalStatus::Aborted;
+            aborted_entry.last_error = Some(reason.to_owned());
             let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             guard
-                .insert_journal_entries(self.lease, &[entry])
+                .insert_journal_entries(self.lease, &[aborted_entry])
                 .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
-            return Ok(None);
-        };
+        } else if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
+            self.store,
+            self.lease_monitor,
+            op_id,
+            JournalStatus::Aborted,
+            Some(reason),
+            now_ms,
+            &self.options.emitter,
+        ) {
+            return Err(err);
+        }
+        if let Some(detail) = audit_detail {
+            self.push_action_audit(
+                op_index,
+                action,
+                AuditOutcome::Skipped,
+                Some(detail),
+                now_ms,
+            );
+        }
+        Ok(())
+    }
 
-        let latest_resumable = {
-            let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .find_latest_resumable_upload(&self.job.job_id, path)
-                .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?
-        };
+    #[allow(clippy::too_many_lines)]
+    fn apply_worker_success(
+        &mut self,
+        op_index: usize,
+        op_id: &str,
+        action: &Action,
+        success: WorkerSuccess,
+    ) -> Result<OpOutcome, RunnerError> {
+        match success {
+            WorkerSuccess::CreatedDir {
+                side,
+                path,
+                created,
+            } => {
+                self.snapshot_mut(side)
+                    .entries
+                    .insert(path.clone(), created.clone());
+                let now_ms = self.now_ms();
+                let mut mutations = Vec::new();
+                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path) {
+                    if other_entry.kind == EntryKind::Directory {
+                        let (left_e, right_e) = order_pair(side, &created, other_entry);
+                        mutations.push(BaselineMutation::Upsert(build_baseline_entry(
+                            &path, left_e, right_e, None, now_ms,
+                        )));
+                    }
+                }
+                self.complete_op_and_maybe_commit(op_id, action, mutations)?;
+                self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
+                Ok(OpOutcome::Executed)
+            }
+            WorkerSuccess::CreatedSymlink {
+                side,
+                path,
+                target,
+                created,
+            } => {
+                self.snapshot_mut(side)
+                    .entries
+                    .insert(path.clone(), created.clone());
+                self.counters.files_copied += 1;
+                let now_ms = self.now_ms();
+                let mut mutations = Vec::new();
+                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path) {
+                    if other_entry.kind == EntryKind::Symlink
+                        && other_entry.symlink_target.as_deref() == Some(target.as_str())
+                    {
+                        let (left_e, right_e) = order_pair(side, &created, other_entry);
+                        mutations.push(BaselineMutation::Upsert(build_baseline_entry(
+                            &path, left_e, right_e, None, now_ms,
+                        )));
+                    }
+                }
+                self.complete_op_and_maybe_commit(op_id, action, mutations)?;
+                self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
+                Ok(OpOutcome::Executed)
+            }
+            WorkerSuccess::Copied {
+                from,
+                to,
+                path,
+                updated_source,
+                updated_target,
+                bytes_written,
+                verified_hash,
+            } => {
+                let updated_source = *updated_source;
+                let updated_target = *updated_target;
+                self.snapshot_mut(from)
+                    .entries
+                    .insert(path.clone(), updated_source.clone());
+                self.snapshot_mut(to)
+                    .entries
+                    .insert(path.clone(), updated_target.clone());
+                self.counters.files_copied += 1;
+                self.counters.bytes_transferred = self
+                    .counters
+                    .bytes_transferred
+                    .saturating_add(bytes_written);
 
-        let live_source = match self.endpoint(*from).stat(path).await {
-            Ok(entry) => entry,
-            Err(err) => {
+                let now_ms = self.now_ms();
+                let (left_e, right_e) = order_pair(from, &updated_source, &updated_target);
+                let baseline_entry =
+                    build_baseline_entry(&path, left_e, right_e, verified_hash, now_ms);
+
+                // Verify lease before persisting final progress or committing baseline (Invariant I12).
                 self.verify_lease_held()?;
-                let mut entry = build_pending_journal_entry(
-                    self.run_id,
-                    op_index,
-                    op_id,
-                    action,
-                    &self.left_snapshot,
-                    &self.right_snapshot,
-                    now_ms,
-                );
-                entry.status = JournalStatus::InProgress;
+
+                // Persist final `bytes_transferred` on the transfer_journal row before completion.
                 {
                     let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                     guard
-                        .insert_journal_entries(self.lease, &[entry])
-                        .map_err(|e| self.lease_monitor.map_state_err(e, &self.options.emitter))?;
+                        .checkpoint_upload_progress(
+                            self.lease,
+                            op_id,
+                            bytes_written,
+                            None,
+                            None,
+                            now_ms,
+                        )
+                        .map_err(|err| {
+                            self.lease_monitor.map_state_err(err, &self.options.emitter)
+                        })?;
                 }
-                if self.options.cancel.is_cancelled() {
-                    return Err(RunnerError::Cancelled);
+
+                self.complete_op_and_maybe_commit(
+                    op_id,
+                    action,
+                    vec![BaselineMutation::Upsert(baseline_entry)],
+                )?;
+                self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
+                Ok(OpOutcome::Executed)
+            }
+            WorkerSuccess::Deleted {
+                side,
+                path,
+                pre_replace,
+            } => {
+                self.snapshot_mut(side).entries.remove(&path);
+                if !pre_replace {
+                    self.counters.files_deleted += 1;
                 }
-                return Err(RunnerError::Storage(err));
+                let now_ms = self.now_ms();
+                // Always emit `BaselineMutation::Delete(path)`:
+                // - For standalone deletes (including ungrouped Stage 1 case-collision `pre_replace: true`
+                //   deletes like `A.txt` before `Copy(a.txt)`), this removes the deleted path immediately.
+                // - For grouped same-path replacements (`action_group_id.is_some()`), this queues inside
+                //   `group_mutations` and commits atomically alongside the follow-up `Upsert(path)`.
+                let mutations = vec![BaselineMutation::Delete(path)];
+                self.complete_op_and_maybe_commit(op_id, action, mutations)?;
+                self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
+                Ok(OpOutcome::Executed)
+            }
+            WorkerSuccess::SkippedConcurrent { side, reason } => {
+                Ok(OpOutcome::SkippedConcurrent { side, reason })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn finalize_action_result(
+        &mut self,
+        op_index: usize,
+        op_id: &str,
+        action: &Action,
+        action_result: Result<OpOutcome, RunnerError>,
+        executed_op_indices: &mut HashSet<usize>,
+        cancelled: &mut bool,
+    ) -> Result<(), RunnerError> {
+        match action_result {
+            Ok(OpOutcome::Executed) => {
+                self.actions_executed += 1;
+                executed_op_indices.insert(op_index);
+                self.options.emitter.emit(ExecutionEvent::ActionCompleted {
+                    op_index,
+                    op_id: op_id.to_owned(),
+                    path: action.primary_path().clone(),
+                });
+            }
+            Ok(OpOutcome::SkippedConcurrent { side, reason }) => {
+                self.actions_skipped_concurrent += 1;
+                self.mark_group_failed(action);
+                let now_ms = self.now_ms();
+                transition_journal(
+                    self.store,
+                    self.lease_monitor,
+                    op_id,
+                    JournalStatus::Aborted,
+                    Some(&reason),
+                    now_ms,
+                    &self.options.emitter,
+                )?;
+                self.options
+                    .emitter
+                    .emit(ExecutionEvent::SkippedConcurrentModification {
+                        op_id: op_id.to_owned(),
+                        side,
+                        path: action.primary_path().clone(),
+                    });
+                self.push_action_audit(
+                    op_index,
+                    action,
+                    AuditOutcome::Skipped,
+                    Some(&reason),
+                    now_ms,
+                );
+            }
+            Err(err @ RunnerError::LeaseLost { .. }) => {
+                return Err(err);
+            }
+            Err(RunnerError::Cancelled) => {
+                // If cancellation was triggered by heartbeat self-fencing or lease takeover,
+                // immediately surface LeaseLost without touching SQLite or endpoints.
+                self.verify_lease_held()?;
+
+                *cancelled = true;
+                self.mark_group_failed(action);
+                let now_ms = self.now_ms();
+                let preserved_resumable = finalize_cancelled_in_progress_op(
+                    self.store,
+                    self.lease_monitor,
+                    op_id,
+                    now_ms,
+                    &self.options.emitter,
+                )?;
+                if !preserved_resumable {
+                    if let Action::Copy { to, .. } = action {
+                        if self.verify_lease_held().is_ok() {
+                            let _ = self.endpoint(*to).cleanup_temp_files(Some(op_id)).await;
+                        }
+                    }
+                }
+                let audit_msg = if preserved_resumable {
+                    "cancelled during execution; valid resumable upload session preserved"
+                } else {
+                    "cancelled during execution"
+                };
+                self.push_action_audit(
+                    op_index,
+                    action,
+                    AuditOutcome::Skipped,
+                    Some(audit_msg),
+                    now_ms,
+                );
+            }
+            Err(err) => {
+                self.actions_failed += 1;
+                self.mark_group_failed(action);
+                let err_msg = err.to_string();
+                if self.first_error.is_none() {
+                    self.first_error = Some(err_msg.clone());
+                }
+                let now_ms = self.now_ms();
+                // Transition uncertain-outcome endpoint errors (`Transient`, `Throttled`,
+                // ambiguous I/O) to `ReconcileRequired` rather than guessing `Aborted`/`Failed`
+                // (`docs/specs/state.md` §7.4, Invariant I3/I4).
+                let next_status = if is_uncertain_outcome_error(&err) {
+                    JournalStatus::ReconcileRequired
+                } else {
+                    JournalStatus::Failed
+                };
+                transition_journal(
+                    self.store,
+                    self.lease_monitor,
+                    op_id,
+                    next_status,
+                    Some(&err_msg),
+                    now_ms,
+                    &self.options.emitter,
+                )?;
+                if matches!(
+                    err,
+                    RunnerError::Storage(StorageError::VerificationMismatch { .. })
+                ) {
+                    self.options
+                        .emitter
+                        .emit(ExecutionEvent::VerificationFailed {
+                            op_id: op_id.to_owned(),
+                            path: action.primary_path().clone(),
+                            reason: err_msg.clone(),
+                        });
+                }
+                self.push_action_audit(
+                    op_index,
+                    action,
+                    AuditOutcome::Failed,
+                    Some(&err_msg),
+                    now_ms,
+                );
+                warn!(op_id = %op_id, path = %action.primary_path(), error = %err_msg, "sync operation failed");
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_sequential_op(
+        &mut self,
+        op_index: usize,
+        op_id: String,
+        action: Action,
+        deferred_resumable_ops: &mut HashSet<String>,
+        executed_op_indices: &mut HashSet<usize>,
+        cancelled: &mut bool,
+    ) -> Result<(), RunnerError> {
+        self.consume_pending_op(&action);
+
+        if let Some((job_id, fencing_token)) = self.lease_monitor.lost_lease() {
+            return Err(RunnerError::LeaseLost {
+                job_id,
+                fencing_token,
+            });
+        }
+
+        if self.options.cancel.is_cancelled() {
+            self.verify_lease_held()?;
+            *cancelled = true;
+            return self.abort_unstarted_op(
+                op_index,
+                &op_id,
+                &action,
+                "run cancelled before starting operation",
+                None,
+                deferred_resumable_ops,
+            );
+        }
+
+        if let Some(gid) = action.action_group_id() {
+            if self.failed_groups.contains(gid) {
+                return self.abort_unstarted_op(
+                    op_index,
+                    &op_id,
+                    &action,
+                    "skipped because an earlier step in action_group failed",
+                    Some("skipped due to failed action_group prerequisite"),
+                    deferred_resumable_ops,
+                );
+            }
+        }
+
+        // Verify lease before transitioning Pending -> InProgress (covers self-fenced heartbeat).
+        self.verify_lease_held()?;
+
+        let step_now_ms = self.now_ms();
+        let action_result = if deferred_resumable_ops.remove(&op_id) {
+            let template = build_pending_journal_entry(
+                self.run_id,
+                op_index as u64,
+                &op_id,
+                &action,
+                &self.left_snapshot,
+                &self.right_snapshot,
+                step_now_ms,
+            );
+            match self
+                .env
+                .prepare_copy_with_optional_adoption(&op_id, &action, template, step_now_ms)
+                .await
+            {
+                Ok(adopted_resume_ctx) => {
+                    self.options.emitter.emit(ExecutionEvent::ActionStarted {
+                        op_index,
+                        op_id: op_id.clone(),
+                        path: action.primary_path().clone(),
+                    });
+                    self.execute_single_action(op_index, &op_id, &action, adopted_resume_ctx)
+                        .await
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            match transition_journal(
+                self.store,
+                self.lease_monitor,
+                &op_id,
+                JournalStatus::InProgress,
+                None,
+                step_now_ms,
+                &self.options.emitter,
+            ) {
+                Ok(()) => {
+                    self.options.emitter.emit(ExecutionEvent::ActionStarted {
+                        op_index,
+                        op_id: op_id.clone(),
+                        path: action.primary_path().clone(),
+                    });
+                    self.execute_single_action(op_index, &op_id, &action, None)
+                        .await
+                }
+                Err(err) => return Err(err),
             }
         };
-        let live_source_state = live_source.as_ref().map(ExpectedEntryState::from_entry);
 
-        let mut adopted: Option<(String, ResumeContext)> = None;
-        if let Some(ref old) = latest_resumable {
-            let same_direction = matches!(
-                old.action,
-                Action::Copy {
-                    from: old_from,
-                    to: old_to,
-                    ..
-                } if old_from == *from && old_to == *to
-            );
-            let unexpired = old.session_expires_ms.filter(|&exp| exp > now_ms);
-            let source_matches = matches!(
-                (&old.source_pre_state, &live_source_state),
-                (Some(old_src), Some(cur_src)) if old_src.exists && old_src == cur_src
-            );
+        self.finalize_action_result(
+            op_index,
+            &op_id,
+            &action,
+            action_result,
+            executed_op_indices,
+            cancelled,
+        )
+        .await
+    }
 
-            if old.run_id != self.run_id && same_direction && source_matches {
-                if let (Some(expires_ms), Some(old_enc), Some(protector)) = (
-                    unexpired,
-                    old.upload_session_url_enc.as_deref(),
-                    self.options.session_protector.as_ref(),
-                ) {
-                    if let Ok(session_url) =
-                        protector.unseal(&self.job.job_id, &old.run_id, &old.op_id, old_enc)
+    fn conflict_path_keys(&self, action: &Action) -> Vec<(Side, String)> {
+        let fold = |side: Side, path: &RelPath| -> (Side, String) {
+            let caps = self.caps(side);
+            let key = if caps.is_case_sensitive() {
+                path.as_str().to_owned()
+            } else {
+                caps.case_fold(path)
+            };
+            (side, key)
+        };
+        match action {
+            Action::CreateDir { side, path, .. }
+            | Action::CreateSymlink { side, path, .. }
+            | Action::Delete { side, path, .. } => vec![fold(*side, path)],
+            Action::Copy { from, to, path, .. } => vec![fold(*from, path), fold(*to, path)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn build_worker_job(
+        &self,
+        op_index: usize,
+        op_id: &str,
+        action: &Action,
+        is_deferred_resumable: bool,
+        step_now_ms: i64,
+    ) -> WorkerJob {
+        match action {
+            Action::CreateDir { side, path, .. } => WorkerJob::CreateDir {
+                side: *side,
+                path: path.clone(),
+            },
+            Action::CreateSymlink {
+                side,
+                path,
+                target,
+                expected_target,
+                ..
+            } => WorkerJob::CreateSymlink {
+                side: *side,
+                path: path.clone(),
+                target: target.clone(),
+                refreshed_target: self.refresh_expected_state(*side, path, expected_target),
+            },
+            Action::Copy {
+                from,
+                to,
+                path,
+                expected_target,
+                ..
+            } => {
+                let deferred_journal_template = if is_deferred_resumable {
+                    Some(Box::new(build_pending_journal_entry(
+                        self.run_id,
+                        op_index as u64,
+                        op_id,
+                        action,
+                        &self.left_snapshot,
+                        &self.right_snapshot,
+                        step_now_ms,
+                    )))
+                } else {
+                    None
+                };
+                WorkerJob::Copy {
+                    from: *from,
+                    to: *to,
+                    path: path.clone(),
+                    scanned_source: self
+                        .snapshot(*from)
+                        .entries
+                        .get(path)
+                        .cloned()
+                        .map(Box::new),
+                    refreshed_target: self.refresh_expected_state(*to, path, expected_target),
+                    deferred_journal_template,
+                }
+            }
+            Action::Delete {
+                side,
+                path,
+                kind,
+                expected_target,
+                pre_replace,
+                ..
+            } => WorkerJob::Delete {
+                side: *side,
+                path: path.clone(),
+                kind: *kind,
+                refreshed_target: self.refresh_expected_state(*side, path, expected_target),
+                pre_replace: *pre_replace,
+            },
+            _ => unreachable!("only concurrent-safe action variants enter build_worker_job"),
+        }
+    }
+
+    /// Executes a contiguous batch of concurrent-safe operations up to `options.max_concurrency`
+    /// while respecting DAG dependencies (`CreateDirs` parent->child, `DirDeletes` child->parent),
+    /// per-path/folded-path and per-`action_group_id` exclusion, serialized SQLite commits on the
+    /// coordinator, immediate abort/drain on `LeaseLost` (I12), and cooperative drain on cancel.
+    #[allow(clippy::too_many_lines)]
+    async fn execute_concurrent_batch(
+        &mut self,
+        kind: ConcurrentBatchKind,
+        ops: Vec<PlannedOp>,
+        deferred_resumable_ops: &mut HashSet<String>,
+        executed_op_indices: &mut HashSet<usize>,
+        cancelled: &mut bool,
+    ) -> Result<(), RunnerError> {
+        let n = ops.len();
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_degree: Vec<usize> = vec![0; n];
+
+        match kind {
+            ConcurrentBatchKind::CreateDirs(_) => {
+                let path_to_idx: HashMap<&RelPath, usize> = ops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, _, a))| (a.primary_path(), i))
+                    .collect();
+                for (i, (_, _, action)) in ops.iter().enumerate() {
+                    if let Some(parent_idx) = action
+                        .primary_path()
+                        .ancestors()
+                        .into_iter()
+                        .rev()
+                        .find_map(|anc| path_to_idx.get(&anc).copied())
                     {
-                        if let Ok(new_enc) =
-                            protector.seal(&self.job.job_id, self.run_id, op_id, &session_url)
-                        {
-                            if new_enc != old_enc {
-                                let mut new_entry = build_pending_journal_entry(
-                                    self.run_id,
-                                    op_index,
-                                    op_id,
-                                    action,
-                                    &self.left_snapshot,
-                                    &self.right_snapshot,
-                                    now_ms,
-                                );
-                                new_entry.status = JournalStatus::InProgress;
-                                new_entry.resumed_from_op_id = Some(old.op_id.clone());
-                                new_entry.source_pre_state.clone_from(&live_source_state);
-                                new_entry.upload_session_url_enc = Some(new_enc);
-                                new_entry.session_expires_ms = Some(expires_ms);
-                                new_entry.bytes_transferred = old.bytes_transferred;
-
-                                self.verify_lease_held()?;
-                                let adopt_res = {
-                                    let mut guard =
-                                        self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                                    guard.adopt_resumable_upload(
-                                        self.lease, &old.op_id, &new_entry, now_ms,
-                                    )
-                                };
-                                match adopt_res {
-                                    Ok(_) => {
-                                        adopted = Some((
-                                            old.op_id.clone(),
-                                            ResumeContext {
-                                                upload_session_url: session_url,
-                                                bytes_transferred: old.bytes_transferred,
-                                                session_expires_ms: expires_ms,
-                                            },
-                                        ));
-                                    }
-                                    Err(err @ StateError::LeaseLost { .. }) => {
-                                        return Err(self
-                                            .lease_monitor
-                                            .map_state_err(err, &self.options.emitter));
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            old_op_id = %old.op_id,
-                                            path = %path,
-                                            error = %err,
-                                            "failed adopting resumable upload; falling back to fresh copy"
-                                        );
-                                    }
-                                }
-                            }
+                        if parent_idx != i {
+                            dependents[parent_idx].push(i);
+                            in_degree[i] += 1;
                         }
                     }
                 }
             }
+            ConcurrentBatchKind::DirDeletes(_) => {
+                let path_to_idx: HashMap<&RelPath, usize> = ops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, _, a))| (a.primary_path(), i))
+                    .collect();
+                for (i, (_, _, action)) in ops.iter().enumerate() {
+                    if let Some(parent_idx) = action
+                        .primary_path()
+                        .ancestors()
+                        .into_iter()
+                        .rev()
+                        .find_map(|anc| path_to_idx.get(&anc).copied())
+                    {
+                        if parent_idx != i {
+                            dependents[i].push(parent_idx);
+                            in_degree[parent_idx] += 1;
+                        }
+                    }
+                }
+            }
+            ConcurrentBatchKind::Transfers | ConcurrentBatchKind::LeafDeletes => {}
         }
 
-        // Abort any remaining stale/superseded-candidate `resumable` rows for `(job_id, path)`.
-        let remaining_resumable: Vec<String> = {
-            let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .list_journal_entries_by_status(&self.job.job_id, JournalStatus::Resumable)
-                .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?
-                .into_iter()
-                .filter(|r| r.rel_path == *path && r.fencing_token < self.lease.fencing_token)
-                .map(|r| r.op_id)
-                .collect()
-        };
-        for stale_op_id in remaining_resumable {
-            transition_journal(
-                self.store,
-                self.lease_monitor,
-                &stale_op_id,
-                JournalStatus::Aborted,
-                Some("stale, expired, or changed-source resumable upload aborted"),
-                now_ms,
-                &self.options.emitter,
-            )?;
+        let mut ready: BTreeSet<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+        let mut held_by_conflict: Vec<usize> = Vec::new();
+        let mut dispatched = vec![false; n];
+        let mut join_set: JoinSet<WorkerCompleted> = JoinSet::new();
+        let mut active_paths: HashSet<(Side, String)> = HashSet::new();
+        let mut active_groups: HashSet<String> = HashSet::new();
+        let max_concurrency = self.options.max_concurrency;
+
+        while !join_set.is_empty() || (!*cancelled && !ready.is_empty()) {
+            if let Some((job_id, fencing_token)) = self.lease_monitor.lost_lease() {
+                join_set.shutdown().await;
+                return Err(RunnerError::LeaseLost {
+                    job_id,
+                    fencing_token,
+                });
+            }
+
+            if self.options.cancel.is_cancelled() {
+                *cancelled = true;
+            }
+
+            while !*cancelled && join_set.len() < max_concurrency {
+                let Some(local_idx) = ready.pop_first() else {
+                    break;
+                };
+                if let Some((job_id, fencing_token)) = self.lease_monitor.lost_lease() {
+                    join_set.shutdown().await;
+                    return Err(RunnerError::LeaseLost {
+                        job_id,
+                        fencing_token,
+                    });
+                }
+                if self.options.cancel.is_cancelled() {
+                    ready.insert(local_idx);
+                    *cancelled = true;
+                    break;
+                }
+
+                let (op_index, ref op_id, ref action) = ops[local_idx];
+                let path_keys = self.conflict_path_keys(action);
+                let group_key = action.action_group_id().map(ToOwned::to_owned);
+                let conflicts_with_active = path_keys.iter().any(|k| active_paths.contains(k))
+                    || group_key
+                        .as_ref()
+                        .is_some_and(|g| active_groups.contains(g));
+                if conflicts_with_active {
+                    held_by_conflict.push(local_idx);
+                    continue;
+                }
+
+                dispatched[local_idx] = true;
+                let op_id = op_id.clone();
+                let action = action.clone();
+                self.consume_pending_op(&action);
+
+                if let Some(ref gid) = group_key {
+                    if self.failed_groups.contains(gid) {
+                        if let Err(err) = self.abort_unstarted_op(
+                            op_index,
+                            &op_id,
+                            &action,
+                            "skipped because an earlier step in action_group failed",
+                            Some("skipped due to failed action_group prerequisite"),
+                            deferred_resumable_ops,
+                        ) {
+                            join_set.shutdown().await;
+                            return Err(err);
+                        }
+                        for &dep in &dependents[local_idx] {
+                            in_degree[dep] = in_degree[dep].saturating_sub(1);
+                            if in_degree[dep] == 0 {
+                                ready.insert(dep);
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                if let Err(err) = self.verify_lease_held() {
+                    join_set.shutdown().await;
+                    return Err(err);
+                }
+
+                let step_now_ms = self.now_ms();
+                let is_deferred = deferred_resumable_ops.remove(&op_id);
+                if !is_deferred {
+                    if let Err(err) = transition_journal(
+                        self.store,
+                        self.lease_monitor,
+                        &op_id,
+                        JournalStatus::InProgress,
+                        None,
+                        step_now_ms,
+                        &self.options.emitter,
+                    ) {
+                        join_set.shutdown().await;
+                        return Err(err);
+                    }
+                    self.options.emitter.emit(ExecutionEvent::ActionStarted {
+                        op_index,
+                        op_id: op_id.clone(),
+                        path: action.primary_path().clone(),
+                    });
+                }
+
+                let worker_job =
+                    self.build_worker_job(op_index, &op_id, &action, is_deferred, step_now_ms);
+                for k in &path_keys {
+                    active_paths.insert(k.clone());
+                }
+                if let Some(ref gid) = group_key {
+                    active_groups.insert(gid.clone());
+                }
+
+                let env = Arc::clone(&self.env);
+                join_set.spawn(async move {
+                    let result = env
+                        .run_worker_job(op_index, &op_id, &action, worker_job, step_now_ms)
+                        .await;
+                    WorkerCompleted {
+                        local_idx,
+                        op_index,
+                        op_id,
+                        action,
+                        path_keys,
+                        group_key,
+                        result,
+                    }
+                });
+            }
+
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            let completed = match joined {
+                Ok(c) => c,
+                Err(join_err) => {
+                    join_set.shutdown().await;
+                    self.verify_lease_held()?;
+                    return Err(RunnerError::Storage(StorageError::Transient(format!(
+                        "concurrent sync worker task aborted unexpectedly: {join_err}"
+                    ))));
+                }
+            };
+
+            for k in &completed.path_keys {
+                active_paths.remove(k);
+            }
+            if let Some(ref gid) = completed.group_key {
+                active_groups.remove(gid);
+            }
+            for held_idx in held_by_conflict.drain(..) {
+                ready.insert(held_idx);
+            }
+
+            let action_result = match completed.result {
+                Ok(success) => self.apply_worker_success(
+                    completed.op_index,
+                    &completed.op_id,
+                    &completed.action,
+                    success,
+                ),
+                Err(err @ RunnerError::LeaseLost { .. }) => {
+                    join_set.shutdown().await;
+                    return Err(err);
+                }
+                Err(err) => Err(err),
+            };
+
+            if let Err(err) = self
+                .finalize_action_result(
+                    completed.op_index,
+                    &completed.op_id,
+                    &completed.action,
+                    action_result,
+                    executed_op_indices,
+                    cancelled,
+                )
+                .await
+            {
+                join_set.shutdown().await;
+                return Err(err);
+            }
+
+            for &dep in &dependents[completed.local_idx] {
+                in_degree[dep] = in_degree[dep].saturating_sub(1);
+                if in_degree[dep] == 0 {
+                    ready.insert(dep);
+                }
+            }
         }
 
-        if let Some((_old_id, resume_ctx)) = adopted {
-            return Ok(Some(resume_ctx));
+        // If cancelled mid-batch, abort all remaining unstarted ops in deterministic plan order.
+        if *cancelled {
+            self.verify_lease_held()?;
+            for (local_idx, (op_index, op_id, action)) in ops.into_iter().enumerate() {
+                if dispatched[local_idx] {
+                    continue;
+                }
+                self.consume_pending_op(&action);
+                self.abort_unstarted_op(
+                    op_index,
+                    &op_id,
+                    &action,
+                    "run cancelled before starting operation",
+                    None,
+                    deferred_resumable_ops,
+                )?;
+            }
         }
 
-        // No adoption occurred: insert the new `Copy` journal row fresh as `InProgress`.
-        let mut fresh_entry = build_pending_journal_entry(
-            self.run_id,
-            op_index,
-            op_id,
-            action,
-            &self.left_snapshot,
-            &self.right_snapshot,
-            now_ms,
-        );
-        fresh_entry.status = JournalStatus::InProgress;
-        self.verify_lease_held()?;
-        {
-            let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .insert_journal_entries(self.lease, &[fresh_entry])
-                .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
-        }
-        Ok(None)
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1905,48 +3634,8 @@ impl ExecutionContext<'_> {
         side: Side,
         path: &RelPath,
     ) -> Result<OpOutcome, RunnerError> {
-        self.check_lease_and_cancel()?;
-        let ep = self.endpoint(side);
-        if let Err(err) = ep.create_dir_all(path).await {
-            self.verify_lease_held()?;
-            if let StorageError::PreconditionFailed { reason, .. } = err {
-                return Ok(OpOutcome::SkippedConcurrent { side, reason });
-            }
-            return Err(RunnerError::Storage(err));
-        }
-
-        let created = ep.stat(path).await?.ok_or_else(|| {
-            RunnerError::Storage(StorageError::Transient(format!(
-                "created directory '{path}' vanished immediately after create_dir_all"
-            )))
-        })?;
-        if created.kind != EntryKind::Directory {
-            return Ok(OpOutcome::SkippedConcurrent {
-                side,
-                reason: format!(
-                    "created directory '{path}' was concurrently replaced by {:?}",
-                    created.kind
-                ),
-            });
-        }
-        self.snapshot_mut(side)
-            .entries
-            .insert(path.clone(), created.clone());
-
-        let now_ms = self.now_ms();
-        let mut mutations = Vec::new();
-        if let Some(other_entry) = self.snapshot(side.other()).entries.get(path) {
-            if other_entry.kind == EntryKind::Directory {
-                let (left_e, right_e) = order_pair(side, &created, other_entry);
-                mutations.push(BaselineMutation::Upsert(build_baseline_entry(
-                    path, left_e, right_e, None, now_ms,
-                )));
-            }
-        }
-
-        self.complete_op_and_maybe_commit(op_id, action, mutations)?;
-        self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
-        Ok(OpOutcome::Executed)
+        let success = self.env.run_create_dir_io(side, path).await?;
+        self.apply_worker_success(op_index, op_id, action, success)
     }
 
     fn refresh_expected_state(
@@ -1991,85 +3680,15 @@ impl ExecutionContext<'_> {
         target: &str,
         expected_target: &ExpectedEntryState,
     ) -> Result<OpOutcome, RunnerError> {
-        self.check_lease_and_cancel()?;
-        let ep = self.endpoint(side);
         let refreshed_target = self.refresh_expected_state(side, path, expected_target);
-        let mut effective_expected = refreshed_target.clone();
-        let mut versioned_victim: Option<RelPath> = None;
-
-        if refreshed_target.exists {
-            if let Some(versioning) = self.versioning {
-                match self
-                    .move_to_version_folder_fenced(
-                        ep.as_ref(),
-                        versioning,
-                        op_id,
-                        path,
-                        &refreshed_target,
-                    )
-                    .await
-                {
-                    Ok(vpath) => {
-                        versioned_victim = Some(vpath);
-                        effective_expected = ExpectedEntryState::absent();
-                    }
-                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        reason, ..
-                    })) => {
-                        return Ok(OpOutcome::SkippedConcurrent { side, reason });
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-
-        self.verify_lease_held()?;
-        if self.options.cancel.is_cancelled() {
-            self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
-                .await;
-            return Err(RunnerError::Cancelled);
-        }
-
-        let created = match ep.create_symlink(path, target, &effective_expected).await {
-            Ok(entry) => entry,
-            Err(StorageError::PreconditionFailed { reason, .. }) => {
-                self.verify_lease_held()?;
-                self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
-                    .await;
-                return Ok(OpOutcome::SkippedConcurrent { side, reason });
-            }
-            Err(err) => {
-                self.verify_lease_held()?;
-                self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
-                    .await;
-                return Err(RunnerError::Storage(err));
-            }
-        };
-
-        self.snapshot_mut(side)
-            .entries
-            .insert(path.clone(), created.clone());
-        self.counters.files_copied += 1;
-
-        let now_ms = self.now_ms();
-        let mut mutations = Vec::new();
-        if let Some(other_entry) = self.snapshot(side.other()).entries.get(path) {
-            if other_entry.kind == EntryKind::Symlink
-                && other_entry.symlink_target.as_deref() == Some(target)
-            {
-                let (left_e, right_e) = order_pair(side, &created, other_entry);
-                mutations.push(BaselineMutation::Upsert(build_baseline_entry(
-                    path, left_e, right_e, None, now_ms,
-                )));
-            }
-        }
-
-        self.complete_op_and_maybe_commit(op_id, action, mutations)?;
-        self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
-        Ok(OpOutcome::Executed)
+        let success = self
+            .env
+            .run_create_symlink_io(op_id, side, path, target, &refreshed_target)
+            .await?;
+        self.apply_worker_success(op_index, op_id, action, success)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn exec_copy(
         &mut self,
         op_index: usize,
@@ -2081,614 +3700,21 @@ impl ExecutionContext<'_> {
         expected_target: &ExpectedEntryState,
         resume_ctx: Option<ResumeContext>,
     ) -> Result<OpOutcome, RunnerError> {
-        self.check_lease_and_cancel()?;
-        let source_ep = self.endpoint(from);
-        let target_ep = self.endpoint(to);
-        let source_caps = self.caps(from).clone();
-        let target_caps = self.caps(to).clone();
-
-        // Snapshot source immediately before reading and ensure it still matches our scan.
-        let Some(source_pre) = source_ep.stat(path).await? else {
-            return Ok(OpOutcome::SkippedConcurrent {
-                side: from,
-                reason: "source file vanished before transfer".to_owned(),
-            });
-        };
-        if source_pre.kind != EntryKind::File {
-            return Ok(OpOutcome::SkippedConcurrent {
-                side: from,
-                reason: format!(
-                    "source entry kind changed to {:?} before transfer",
-                    source_pre.kind
-                ),
-            });
-        }
-        if let Some(scanned_src) = self.snapshot(from).entries.get(path) {
-            if !entry_matches_snapshot(&source_pre, scanned_src) {
-                return Ok(OpOutcome::SkippedConcurrent {
-                    side: from,
-                    reason: "source file modified between scan and transfer".to_owned(),
-                });
-            }
-        }
-
-        // Verify lease & cancellation immediately before any target versioning/mutation (I12).
-        self.check_lease_and_cancel()?;
-
-        // Versioning before destructive overwrite (§8.4), refreshing any etag rotated by Stage 2 Move.
+        let scanned_source = self.snapshot(from).entries.get(path).cloned();
         let refreshed_target = self.refresh_expected_state(to, path, expected_target);
-        let mut effective_expected_target = refreshed_target.clone();
-        let mut versioned_victim: Option<RelPath> = None;
-        if refreshed_target.exists {
-            if let Some(versioning) = self.versioning {
-                match self
-                    .move_to_version_folder_fenced(
-                        target_ep.as_ref(),
-                        versioning,
-                        op_id,
-                        path,
-                        &refreshed_target,
-                    )
-                    .await
-                {
-                    Ok(vpath) => {
-                        versioned_victim = Some(vpath);
-                        effective_expected_target = ExpectedEntryState::absent();
-                    }
-                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        reason, ..
-                    })) => {
-                        return Ok(OpOutcome::SkippedConcurrent { side: to, reason });
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-
-        // Determine streaming hash algorithm according to VerifyPolicy, CompareMethod, and capabilities.
-        let verify_policy = self.job.config.verify_policy;
-        let stream_hash_alg = select_transfer_hash_alg(
-            verify_policy,
-            self.job.config.compare_method,
-            &source_caps,
-            &target_caps,
-        );
-        let stream_state = StreamHashState::new(stream_hash_alg);
-
-        self.verify_lease_held()?;
-        if self.options.cancel.is_cancelled() {
-            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
-                .await;
-            return Err(RunnerError::Cancelled);
-        }
-
-        let mut raw_stream = match source_ep.read_stream(path, 0).await {
-            Ok(s) => s,
-            Err(err) => {
-                self.verify_lease_held()?;
-                self.best_effort_restore_victim(
-                    target_ep.as_ref(),
-                    versioned_victim.as_ref(),
-                    path,
-                )
-                .await;
-                if self.options.cancel.is_cancelled() {
-                    return Err(RunnerError::Cancelled);
-                }
-                return Err(RunnerError::Storage(err));
-            }
-        };
-
-        // When resuming an adopted upload at `offset > 0`, advance `raw_stream` across
-        // `[0..offset)` in bounded 64 KiB chunks so `StreamHashState` hashes the full file
-        // while `write_stream` transmits only the remaining suffix `[offset..total_size)`.
-        if let Some(ref rctx) = resume_ctx {
-            let mut remaining_prefix = rctx.bytes_transferred;
-            let mut prefix_buf = vec![0u8; 64 * 1024];
-            while remaining_prefix > 0 {
-                if self.options.cancel.is_cancelled() {
-                    self.verify_lease_held()?;
-                    self.best_effort_restore_victim(
-                        target_ep.as_ref(),
-                        versioned_victim.as_ref(),
-                        path,
-                    )
-                    .await;
-                    return Err(RunnerError::Cancelled);
-                }
-                let to_read = usize::try_from(remaining_prefix)
-                    .unwrap_or(prefix_buf.len())
-                    .min(prefix_buf.len());
-                let n = raw_stream
-                    .read(&mut prefix_buf[..to_read])
-                    .await
-                    .map_err(|err| {
-                        RunnerError::Storage(StorageError::Transient(format!(
-                            "failed hashing resumed source prefix for '{path}': {err}"
-                        )))
-                    })?;
-                if n == 0 {
-                    self.verify_lease_held()?;
-                    self.best_effort_restore_victim(
-                        target_ep.as_ref(),
-                        versioned_victim.as_ref(),
-                        path,
-                    )
-                    .await;
-                    return Ok(OpOutcome::SkippedConcurrent {
-                        side: from,
-                        reason: "source file truncated below resumable upload offset".to_owned(),
-                    });
-                }
-                stream_state.update_prefix(&prefix_buf[..n]);
-                remaining_prefix = remaining_prefix.saturating_sub(n as u64);
-            }
-        }
-
-        // Re-verify lease & cancellation after opening source stream and strictly before write_stream.
-        self.verify_lease_held()?;
-        if self.options.cancel.is_cancelled() {
-            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
-                .await;
-            return Err(RunnerError::Cancelled);
-        }
-
-        let wrapped_stream: BoxAsyncRead = Box::pin(HashingProgressStream::new(
-            raw_stream,
-            Arc::clone(&stream_state),
-            op_id.to_owned(),
-            path.clone(),
-            source_pre.size,
-            self.options.emitter.clone(),
-            self.options.cancel.clone(),
-        ));
-
-        // Build checkpoint callback sealing upload_session_url (when a session_protector is
-        // configured) and persisting progress/expiry without wiping existing envelopes.
-        let on_checkpoint = {
-            let lease_store = Arc::clone(self.store);
-            let lease_mon = self.lease_monitor.clone();
-            let job_id_owned = self.job.job_id.clone();
-            let run_id_owned = self.run_id.to_owned();
-            let op_id_owned = op_id.to_owned();
-            let now_override = self.options.now_ms_override;
-            let cancel_tok = self.options.cancel.clone();
-            let emitter = self.options.emitter.clone();
-            let session_protector = self.options.session_protector.clone();
-
-            CheckpointCallback::new(move |rctx| {
-                let lease_store = Arc::clone(&lease_store);
-                let lease_mon = lease_mon.clone();
-                let job_id_owned = job_id_owned.clone();
-                let run_id_owned = run_id_owned.clone();
-                let op_id_owned = op_id_owned.clone();
-                let cancel_tok = cancel_tok.clone();
-                let emitter = emitter.clone();
-                let session_protector = session_protector.clone();
-                async move {
-                    if lease_mon.verify(&lease_store, &emitter).is_err() {
-                        return Err(StorageError::Transient(
-                            "lease lost during upload checkpoint".to_owned(),
-                        ));
-                    }
-                    let sealed_enc = if let Some(ref protector) = session_protector {
-                        match protector.seal(
-                            &job_id_owned,
-                            &run_id_owned,
-                            &op_id_owned,
-                            &rctx.upload_session_url,
-                        ) {
-                            Ok(bytes) => Some(bytes),
-                            Err(err) => {
-                                return Err(StorageError::Transient(format!(
-                                    "failed to seal upload session URL at checkpoint: {err}"
-                                )));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let now_ms = now_override.unwrap_or_else(current_unix_ms);
-                    {
-                        let mut guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Err(err) = guard.checkpoint_upload_progress(
-                            lease_mon.lease(),
-                            &op_id_owned,
-                            rctx.bytes_transferred,
-                            sealed_enc.as_deref(),
-                            Some(rctx.session_expires_ms),
-                            now_ms,
-                        ) {
-                            if let StateError::LeaseLost {
-                                ref job_id,
-                                fencing_token,
-                            } = err
-                            {
-                                lease_mon.mark_lost(job_id.clone(), fencing_token, &emitter);
-                            }
-                            return Err(StorageError::Transient(format!(
-                                "failed to checkpoint upload progress: {err}"
-                            )));
-                        }
-                    }
-                    if cancel_tok.is_cancelled() {
-                        return Err(StorageError::Transient(
-                            "cancelled during upload checkpoint".to_owned(),
-                        ));
-                    }
-                    Ok(())
-                }
-            })
-        };
-
-        // Build PreCommitHook source stability, lease fencing, and dual-write pre-commit
-        // `expected_hash` persistence guard (§7.4, §8.2, I3 & I12).
-        let source_mutated = Arc::new(AtomicBool::new(false));
-        let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
-        let before_commit = {
-            let src_ep = Arc::clone(&source_ep);
-            let src_path = path.clone();
-            let src_pre = source_pre.clone();
-            let st = Arc::clone(&stream_state);
-            let mutated_flag = Arc::clone(&source_mutated);
-            let hash_out = Arc::clone(&source_hash_cell);
-            let cancel_tok = self.options.cancel.clone();
-            let lease_store = Arc::clone(self.store);
-            let lease_mon = self.lease_monitor.clone();
-            let emitter = self.options.emitter.clone();
-            let op_id_owned = op_id.to_owned();
-            let now_override = self.options.now_ms_override;
-
-            PreCommitHook::new(move || async move {
-                // Verify active SQLite fencing lease & self-fence monitor before target commit (I12).
-                if lease_mon.verify(&lease_store, &emitter).is_err() {
-                    return Err(StorageError::Transient(
-                        "lease lost before target commit".to_owned(),
-                    ));
-                }
-
-                if cancel_tok.is_cancelled() {
-                    return Err(StorageError::Transient(
-                        "cancelled before target commit".to_owned(),
-                    ));
-                }
-
-                let read_bytes = st.bytes_read();
-                if read_bytes != src_pre.size {
-                    mutated_flag.store(true, Ordering::Release);
-                    return Err(StorageError::PreconditionFailed {
-                        path: src_path,
-                        reason: format!(
-                            "source byte count changed mid-read (expected {}, read {})",
-                            src_pre.size, read_bytes
-                        ),
-                    });
-                }
-
-                let post_stat = src_ep.stat(&src_path).await?;
-                // Re-verify active lease and cancellation AFTER async source.stat() and strictly
-                // BEFORE persisting expected_hash / returning Ok(hash) into target commit (I12).
-                if lease_mon.verify(&lease_store, &emitter).is_err() {
-                    return Err(StorageError::Transient(
-                        "lease lost before target commit".to_owned(),
-                    ));
-                }
-                if cancel_tok.is_cancelled() {
-                    return Err(StorageError::Transient(
-                        "cancelled before target commit".to_owned(),
-                    ));
-                }
-
-                let stable = post_stat
-                    .as_ref()
-                    .is_some_and(|post| source_stable_across_read(&src_pre, post));
-                if !stable {
-                    mutated_flag.store(true, Ordering::Release);
-                    return Err(StorageError::PreconditionFailed {
-                        path: src_path,
-                        reason: "source modified during read".to_owned(),
-                    });
-                }
-
-                let computed = st.finalize_hash();
-                // Dual-Write Pre-Commit Hash Persistence (Invariant I3): durably persist
-                // `expected_hash` onto the active `in_progress` journal row strictly BEFORE
-                // atomic target commit so Case A recovery can verify exact committed bytes
-                // even if the source mutates or vanishes after a crash.
-                if let Some(ref hash) = computed {
-                    let now_ms = now_override.unwrap_or_else(current_unix_ms);
-                    let mut guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Err(err) = guard.set_journal_expected_hash(
-                        lease_mon.lease(),
-                        &op_id_owned,
-                        hash,
-                        now_ms,
-                    ) {
-                        if let StateError::LeaseLost {
-                            ref job_id,
-                            fencing_token,
-                        } = err
-                        {
-                            lease_mon.mark_lost(job_id.clone(), fencing_token, &emitter);
-                        }
-                        return Err(StorageError::Transient(format!(
-                            "failed to persist expected_hash before target commit: {err}"
-                        )));
-                    }
-                }
-                {
-                    let mut guard = hash_out.lock().unwrap_or_else(PoisonError::into_inner);
-                    (*guard).clone_from(&computed);
-                }
-                Ok(computed)
-            })
-        };
-
-        let write_res = target_ep
-            .write_stream(
+        let success = self
+            .env
+            .run_copy_io(
                 op_id,
+                from,
+                to,
                 path,
-                source_pre.size,
-                source_pre.mtime_ms,
-                wrapped_stream,
-                Some(&effective_expected_target),
-                verify_policy,
+                scanned_source.as_ref(),
+                &refreshed_target,
                 resume_ctx,
-                on_checkpoint,
-                before_commit,
             )
-            .await;
-        let receipt = match write_res {
-            Ok(r) => r,
-            Err(err) => {
-                // Verify lease BEFORE attempting any victim-restore endpoint mutation (Invariant I12).
-                self.verify_lease_held()?;
-
-                // Restore any versioned victim on write failure if the target slot is still vacant.
-                self.best_effort_restore_victim(
-                    target_ep.as_ref(),
-                    versioned_victim.as_ref(),
-                    path,
-                )
-                .await;
-
-                if self.options.cancel.is_cancelled() {
-                    return Err(RunnerError::Cancelled);
-                }
-
-                let mut is_source_mutated = source_mutated.load(Ordering::Acquire);
-                // On real filesystems (`LocalEndpoint`), a mid-read source size growth/shrink
-                // causes `write_stream` to return `VerificationMismatch` before invoking
-                // `before_commit`. Re-stat source to classify live source edits accurately (I12).
-                if !is_source_mutated
-                    && (matches!(err, StorageError::VerificationMismatch { .. })
-                        || stream_state.bytes_read() != source_pre.size)
-                {
-                    if let Ok(post_opt) = source_ep.stat(path).await {
-                        let stable = post_opt
-                            .as_ref()
-                            .is_some_and(|post| source_stable_across_read(&source_pre, post));
-                        if !stable {
-                            is_source_mutated = true;
-                        }
-                    }
-                }
-
-                if is_source_mutated {
-                    return Ok(OpOutcome::SkippedConcurrent {
-                        side: from,
-                        reason: "source modified during read".to_owned(),
-                    });
-                }
-                if let StorageError::PreconditionFailed { reason, .. } = err {
-                    return Ok(OpOutcome::SkippedConcurrent { side: to, reason });
-                }
-                return Err(RunnerError::Storage(err));
-            }
-        };
-
-        // Post-copy defense-in-depth verification (§8.3).
-        if receipt.bytes_written != source_pre.size {
-            self.verify_lease_held()?;
-            self.cleanup_unverified_target(
-                target_ep.as_ref(),
-                path,
-                &receipt.entry,
-                refreshed_target.exists,
-                versioned_victim.as_ref(),
-            )
-            .await;
-            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
-                path: path.clone(),
-                expected: format!("{} bytes", source_pre.size),
-                actual: format!("{} bytes", receipt.bytes_written),
-            }));
-        }
-
-        let source_hash = {
-            let guard = source_hash_cell
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.clone()
-        };
-        if verify_policy != VerifyPolicy::SizeOnly && source_hash.is_none() {
-            self.verify_lease_held()?;
-            self.cleanup_unverified_target(
-                target_ep.as_ref(),
-                path,
-                &receipt.entry,
-                refreshed_target.exists,
-                versioned_victim.as_ref(),
-            )
-            .await;
-            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
-                path: path.clone(),
-                expected: "source pre-commit hash".to_owned(),
-                actual: "missing (before_commit did not run)".to_owned(),
-            }));
-        }
-
-        let mut target_verified_hash = receipt.verified_hash.clone();
-        if verify_policy == VerifyPolicy::VerifyReadBack {
-            if let Some(ref src_h) = source_hash {
-                let already_matched_alg = target_verified_hash
-                    .as_ref()
-                    .is_some_and(|tgt_h| tgt_h.alg == src_h.alg);
-                if !already_matched_alg {
-                    let readback_res = if target_caps.supported_hashes.contains(&src_h.alg) {
-                        match target_ep.compute_hash(path, src_h.alg).await {
-                            Ok(h) => Ok(h),
-                            Err(StorageError::Unsupported { .. }) => {
-                                read_back_hash(
-                                    target_ep.as_ref(),
-                                    path,
-                                    src_h.alg,
-                                    &self.options.cancel,
-                                )
-                                .await
-                            }
-                            Err(err) => Err(RunnerError::Storage(err)),
-                        }
-                    } else {
-                        read_back_hash(target_ep.as_ref(), path, src_h.alg, &self.options.cancel)
-                            .await
-                    };
-                    match readback_res {
-                        Ok(h) => {
-                            target_verified_hash = Some(h);
-                        }
-                        Err(err) => {
-                            self.verify_lease_held()?;
-                            self.cleanup_unverified_target(
-                                target_ep.as_ref(),
-                                path,
-                                &receipt.entry,
-                                refreshed_target.exists,
-                                versioned_victim.as_ref(),
-                            )
-                            .await;
-                            if self.options.cancel.is_cancelled() {
-                                return Err(RunnerError::Cancelled);
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                // Fail closed under `VerifyReadBack`: target read-back hash MUST exist and match
-                // both the exact algorithm and digest of `source_hash` before committing baseline.
-                let matched = target_verified_hash.as_ref() == Some(src_h);
-                if !matched {
-                    self.verify_lease_held()?;
-                    self.cleanup_unverified_target(
-                        target_ep.as_ref(),
-                        path,
-                        &receipt.entry,
-                        refreshed_target.exists,
-                        versioned_victim.as_ref(),
-                    )
-                    .await;
-                    let actual_desc = target_verified_hash.as_ref().map_or_else(
-                        || "missing".to_owned(),
-                        |tgt_h| {
-                            if tgt_h.alg == src_h.alg {
-                                tgt_h.value.clone()
-                            } else {
-                                format!("{:?}:{}", tgt_h.alg, tgt_h.value)
-                            }
-                        },
-                    );
-                    let expected_desc = if target_verified_hash
-                        .as_ref()
-                        .is_some_and(|tgt_h| tgt_h.alg != src_h.alg)
-                    {
-                        format!("{:?}:{}", src_h.alg, src_h.value)
-                    } else {
-                        src_h.value.clone()
-                    };
-                    return Err(RunnerError::Storage(StorageError::VerificationMismatch {
-                        path: path.clone(),
-                        expected: expected_desc,
-                        actual: actual_desc,
-                    }));
-                }
-            }
-        } else if verify_policy == VerifyPolicy::StreamHash {
-            if let (Some(src_h), Some(tgt_h)) = (&source_hash, &target_verified_hash) {
-                if src_h.alg == tgt_h.alg && src_h.value != tgt_h.value {
-                    self.verify_lease_held()?;
-                    self.cleanup_unverified_target(
-                        target_ep.as_ref(),
-                        path,
-                        &receipt.entry,
-                        refreshed_target.exists,
-                        versioned_victim.as_ref(),
-                    )
-                    .await;
-                    return Err(RunnerError::Storage(StorageError::VerificationMismatch {
-                        path: path.clone(),
-                        expected: src_h.value.clone(),
-                        actual: tgt_h.value.clone(),
-                    }));
-                }
-            }
-        }
-
-        let verified_hash = target_verified_hash
-            .or(source_hash)
-            .or_else(|| source_pre.hash.clone())
-            .or_else(|| receipt.entry.hash.clone());
-
-        let mut updated_source = source_pre.clone();
-        if updated_source.hash.is_none() {
-            updated_source.hash.clone_from(&verified_hash);
-        }
-        let mut updated_target = receipt.entry.clone();
-        if updated_target.hash.is_none() {
-            updated_target.hash.clone_from(&verified_hash);
-        }
-
-        self.snapshot_mut(from)
-            .entries
-            .insert(path.clone(), updated_source.clone());
-        self.snapshot_mut(to)
-            .entries
-            .insert(path.clone(), updated_target.clone());
-
-        self.counters.files_copied += 1;
-        self.counters.bytes_transferred = self
-            .counters
-            .bytes_transferred
-            .saturating_add(receipt.bytes_written);
-
-        let now_ms = self.now_ms();
-        let (left_e, right_e) = order_pair(from, &updated_source, &updated_target);
-        let baseline_entry = build_baseline_entry(path, left_e, right_e, verified_hash, now_ms);
-
-        // Verify lease before persisting final progress or committing baseline (Invariant I12).
-        self.verify_lease_held()?;
-
-        // Persist final `bytes_transferred` on the transfer_journal row before completion.
-        {
-            let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .checkpoint_upload_progress(
-                    self.lease,
-                    op_id,
-                    receipt.bytes_written,
-                    None,
-                    None,
-                    now_ms,
-                )
-                .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
-        }
-
-        self.complete_op_and_maybe_commit(
-            op_id,
-            action,
-            vec![BaselineMutation::Upsert(baseline_entry)],
-        )?;
-        self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
-        Ok(OpOutcome::Executed)
+            .await?;
+        self.apply_worker_success(op_index, op_id, action, success)
     }
 
     /// Verifies that this run has neither self-fenced nor lost its active SQLite fencing lease.
@@ -2697,17 +3723,13 @@ impl ExecutionContext<'_> {
     /// so a paused or stale task aborts with [`RunnerError::LeaseLost`] before mutating endpoints
     /// (Invariant I12).
     fn verify_lease_held(&self) -> Result<(), RunnerError> {
-        self.lease_monitor.verify(self.store, &self.options.emitter)
+        self.env.verify_lease_held()
     }
 
     /// Checks active fencing lease first (surfacing [`RunnerError::LeaseLost`] over cancellation),
     /// then checks cooperative cancellation.
     fn check_lease_and_cancel(&self) -> Result<(), RunnerError> {
-        self.verify_lease_held()?;
-        if self.options.cancel.is_cancelled() {
-            return Err(RunnerError::Cancelled);
-        }
-        Ok(())
+        self.env.check_lease_and_cancel()
     }
 
     async fn move_to_version_folder_fenced(
@@ -2718,52 +3740,9 @@ impl ExecutionContext<'_> {
         rel_path: &RelPath,
         expected_victim: &ExpectedEntryState,
     ) -> Result<RelPath, RunnerError> {
-        move_to_version_folder(
-            endpoint,
-            versioning,
-            op_id,
-            rel_path,
-            expected_victim,
-            || self.verify_lease_held(),
-        )
-        .await
-    }
-
-    async fn cleanup_unverified_target(
-        &self,
-        target_ep: &dyn StorageEndpoint,
-        path: &RelPath,
-        written_entry: &FileEntry,
-        target_existed_before: bool,
-        versioned_victim: Option<&RelPath>,
-    ) {
-        if self.verify_lease_held().is_err() {
-            debug!(
-                path = %path,
-                "skipping unverified target cleanup after lease loss (Invariant I12)"
-            );
-            return;
-        }
-        // Only remove the unverified file if either the target slot was vacant before this copy
-        // or we have a versioned backup to restore into its place.
-        if !target_existed_before || versioned_victim.is_some() {
-            let expected_written = ExpectedEntryState::from_entry(written_entry);
-            if let Err(err) = target_ep
-                .delete_entry_if_unchanged(path, &expected_written)
-                .await
-            {
-                debug!(
-                    path = %path,
-                    error = %err,
-                    "best-effort cleanup of unverified target skipped"
-                );
-                return;
-            }
-            if versioned_victim.is_some() {
-                self.best_effort_restore_victim(target_ep, versioned_victim, path)
-                    .await;
-            }
-        }
+        self.env
+            .move_to_version_folder_fenced(endpoint, versioning, op_id, rel_path, expected_victim)
+            .await
     }
 
     async fn best_effort_restore_victim(
@@ -2772,45 +3751,9 @@ impl ExecutionContext<'_> {
         versioned_victim: Option<&RelPath>,
         original_path: &RelPath,
     ) {
-        let Some(vpath) = versioned_victim else {
-            return;
-        };
-        if self.verify_lease_held().is_err() {
-            debug!(
-                from = %vpath,
-                to = %original_path,
-                "skipping victim restore after lease loss (Invariant I12)"
-            );
-            return;
-        }
-        if let Ok(Some(v_entry)) = target_ep.stat(vpath).await {
-            // Re-verify lease after async stat and strictly before endpoint mutation (I12).
-            if self.verify_lease_held().is_err() {
-                debug!(
-                    from = %vpath,
-                    to = %original_path,
-                    "skipping victim restore after lease loss during stat (Invariant I12)"
-                );
-                return;
-            }
-            let expected_src = ExpectedEntryState::from_entry(&v_entry);
-            if let Err(err) = target_ep
-                .move_entry_if_unchanged(
-                    vpath,
-                    original_path,
-                    &expected_src,
-                    &ExpectedEntryState::absent(),
-                )
-                .await
-            {
-                debug!(
-                    from = %vpath,
-                    to = %original_path,
-                    error = %err,
-                    "best-effort victim restore skipped; backup remains safe in versions folder"
-                );
-            }
-        }
+        self.env
+            .best_effort_restore_victim(target_ep, versioned_victim, original_path)
+            .await;
     }
 
     /// Performs a best-effort no-clobber rollback of an evacuated `.sumsync.swap.*` staging entry
@@ -3280,63 +4223,12 @@ impl ExecutionContext<'_> {
         expected_target: &ExpectedEntryState,
         pre_replace: bool,
     ) -> Result<OpOutcome, RunnerError> {
-        self.check_lease_and_cancel()?;
-        let ep = self.endpoint(side);
         let refreshed_target = self.refresh_expected_state(side, path, expected_target);
-
-        // Stage 5 directory deletes MUST ALWAYS use non-recursive `delete_entry_if_unchanged`
-        // (`rmdir` semantics, `docs/specs/engine.md` §6.7.5) so a skipped Stage 4 child delete or
-        // concurrently created file inside `path` is never swept out of the working tree!
-        let use_versioning = self.versioning.is_some() && kind != EntryKind::Directory;
-
-        if use_versioning {
-            if let Some(versioning) = self.versioning {
-                match self
-                    .move_to_version_folder_fenced(
-                        ep.as_ref(),
-                        versioning,
-                        op_id,
-                        path,
-                        &refreshed_target,
-                    )
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        reason, ..
-                    })) => {
-                        return Ok(OpOutcome::SkippedConcurrent { side, reason });
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        } else {
-            self.verify_lease_held()?;
-            if let Err(err) = ep.delete_entry_if_unchanged(path, &refreshed_target).await {
-                self.verify_lease_held()?;
-                if let StorageError::PreconditionFailed { reason, .. } = err {
-                    return Ok(OpOutcome::SkippedConcurrent { side, reason });
-                }
-                return Err(RunnerError::Storage(err));
-            }
-        }
-
-        self.snapshot_mut(side).entries.remove(path);
-        if !pre_replace {
-            self.counters.files_deleted += 1;
-        }
-
-        let now_ms = self.now_ms();
-        // Always emit `BaselineMutation::Delete(path)`:
-        // - For standalone deletes (including ungrouped Stage 1 case-collision `pre_replace: true`
-        //   deletes like `A.txt` before `Copy(a.txt)`), this removes the deleted path immediately.
-        // - For grouped same-path replacements (`action_group_id.is_some()`), this queues inside
-        //   `group_mutations` and commits atomically alongside the follow-up `Upsert(path)`.
-        let mutations = vec![BaselineMutation::Delete(path.clone())];
-
-        self.complete_op_and_maybe_commit(op_id, action, mutations)?;
-        self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
-        Ok(OpOutcome::Executed)
+        let success = self
+            .env
+            .run_delete_io(op_id, side, path, kind, &refreshed_target, pre_replace)
+            .await?;
+        self.apply_worker_success(op_index, op_id, action, success)
     }
 
     #[allow(clippy::too_many_lines)]

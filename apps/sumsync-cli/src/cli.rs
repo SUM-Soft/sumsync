@@ -8,7 +8,7 @@ use sumsync_model::{
     AuditOutcome, CompareMethod, ConflictPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy,
     VersioningPolicy,
 };
-use sumsync_runner::ConflictChoice;
+use sumsync_runner::{ConflictChoice, DEFAULT_MAX_CONCURRENCY};
 
 /// SumSync — deterministic, zero-silent-data-loss file synchronization CLI.
 #[derive(Debug, Parser)]
@@ -538,6 +538,15 @@ pub struct SyncArgs {
     #[arg(long)]
     pub verbose: bool,
 
+    /// Maximum number of independent sync operations executed concurrently (default: 4).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_CONCURRENCY,
+        env = "SUMSYNC_CONCURRENCY",
+        value_name = "N"
+    )]
+    pub concurrency: usize,
+
     /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
@@ -611,6 +620,15 @@ pub struct ConflictsResolveArgs {
     /// Interactive-only single-run override for `DeleteThresholdExceeded` (forbidden with `--non-interactive`).
     #[arg(long)]
     pub force_delete_override: bool,
+
+    /// Maximum number of independent resolution operations executed concurrently (default: 4).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_CONCURRENCY,
+        env = "SUMSYNC_CONCURRENCY",
+        value_name = "N"
+    )]
+    pub concurrency: usize,
 
     /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]

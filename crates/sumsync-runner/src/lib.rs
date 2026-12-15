@@ -52,8 +52,8 @@ pub use endpoint_config::EndpointConfig;
 pub use error::RunnerError;
 pub use events::{EventCallback, EventEmitter};
 pub use executor::{
-    SyncOptions, SyncOutcome, UploadSessionProtector, plan_job, plan_job_with_endpoints,
-    resolve_job, sync_endpoints, sync_job, sync_job_with_endpoints,
+    DEFAULT_MAX_CONCURRENCY, SyncOptions, SyncOutcome, UploadSessionProtector, plan_job,
+    plan_job_with_endpoints, resolve_job, sync_endpoints, sync_job, sync_job_with_endpoints,
 };
 pub use lock::OsJobLock;
 pub use planner::{PlanOutcome, plan_endpoints};

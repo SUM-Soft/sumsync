@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -22,8 +22,9 @@ use serde::de::DeserializeOwned;
 use sumsync_model::RelPath;
 use sumsync_storage::{BoxAsyncRead, StorageError};
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::error::{
     format_transport_error, map_graph_error, redact_secret_url_for_log, redact_url_for_log,
@@ -488,9 +489,130 @@ impl UrlOrigin {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ThrottleSnapshot {
+    deadline: Option<Instant>,
+    active_sleepers: usize,
+}
+
+/// Shared `429`/`503` backoff gate across all concurrent requests sharing a [`GraphClient`].
+///
+/// When any worker receives `429 Too Many Requests` or `503 Service Unavailable`, it publishes
+/// a pause window via [`Self::record_and_sleep`] (or [`Self::record_exhausted_throttle`] when
+/// retries are exhausted). Sibling workers entering a request await [`Self::wait_if_throttled`]
+/// strictly BEFORE acquiring a concurrency semaphore permit so throttling never amplifies
+/// concurrent Graph pressure and semaphore slots are never held while sleeping.
+#[derive(Debug)]
+struct ThrottleCoordinator {
+    state: Mutex<ThrottleSnapshot>,
+    tx: watch::Sender<ThrottleSnapshot>,
+}
+
+struct ActiveThrottleGuard<'a> {
+    coordinator: &'a ThrottleCoordinator,
+    completed: bool,
+}
+
+impl Drop for ActiveThrottleGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.active_sleepers = guard.active_sleepers.saturating_sub(1);
+        if self.completed && guard.active_sleepers == 0 {
+            guard.deadline = None;
+        }
+        let _ = self.coordinator.tx.send_replace(*guard);
+    }
+}
+
+impl ThrottleCoordinator {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(ThrottleSnapshot::default());
+        Self {
+            state: Mutex::new(ThrottleSnapshot::default()),
+            tx,
+        }
+    }
+
+    /// Pauses the caller if another concurrent request on this [`GraphClient`] has an active
+    /// `429`/`503` backoff window. Fast-paths lock-free when unthrottled.
+    async fn wait_if_throttled(&self, sleeper: &Arc<dyn Sleeper>) {
+        let initial = *self.tx.borrow();
+        if initial.active_sleepers == 0 && initial.deadline.is_none() {
+            return;
+        }
+
+        let mut rx = self.tx.subscribe();
+        loop {
+            let snap = *rx.borrow_and_update();
+            if snap.active_sleepers > 0 {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if let Some(dl) = snap.deadline {
+                let now = Instant::now();
+                if dl > now {
+                    sleeper.sleep(dl - now).await;
+                    let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.active_sleepers == 0 && guard.deadline.is_some_and(|cur| cur <= dl) {
+                        guard.deadline = None;
+                        let _ = self.tx.send_replace(*guard);
+                    }
+                    continue;
+                }
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.active_sleepers == 0 && guard.deadline.is_some_and(|cur| cur <= now) {
+                    guard.deadline = None;
+                    let _ = self.tx.send_replace(*guard);
+                }
+            }
+            break;
+        }
+    }
+
+    /// Publishes an active throttle window across sibling workers and sleeps for `delay` via
+    /// `sleeper`. Cancellation-safe via [`ActiveThrottleGuard`].
+    async fn record_and_sleep(&self, sleeper: &Arc<dyn Sleeper>, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let target = Instant::now() + delay;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.deadline = Some(guard.deadline.map_or(target, |cur| cur.max(target)));
+            guard.active_sleepers = guard.active_sleepers.saturating_add(1);
+            let _ = self.tx.send_replace(*guard);
+        }
+        let mut active_guard = ActiveThrottleGuard {
+            coordinator: self,
+            completed: false,
+        };
+        sleeper.sleep(delay).await;
+        active_guard.completed = true;
+    }
+
+    /// Records a throttle deadline when a request hit `429`/`503` on its final attempt and is
+    /// returning [`StorageError::Throttled`] without sleeping itself, so sibling workers still
+    /// honor the server's `Retry-After` window.
+    fn record_exhausted_throttle(&self, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let target = Instant::now() + delay;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.deadline = Some(guard.deadline.map_or(target, |cur| cur.max(target)));
+        let _ = self.tx.send_replace(*guard);
+    }
+}
+
 /// Microsoft Graph HTTP client enforcing rustls TLS, ISV `User-Agent`, bearer token injection,
 /// same-origin auth protection, concurrency limits, strict `429`/`503` `Retry-After` + jitter
-/// retries, and Graph error mapping.
+/// retries, shared cross-worker throttling coordination, and Graph error mapping.
 #[derive(Clone)]
 pub struct GraphClient {
     config: GraphClientConfig,
@@ -499,6 +621,7 @@ pub struct GraphClient {
     http_stream: reqwest::Client,
     token_provider: Arc<dyn AccessTokenProvider>,
     concurrency: Arc<Semaphore>,
+    throttle: Arc<ThrottleCoordinator>,
     sleeper: Arc<dyn Sleeper>,
 }
 
@@ -602,6 +725,7 @@ impl GraphClient {
             })?;
 
         let concurrency = Arc::new(Semaphore::new(config.max_concurrent_requests));
+        let throttle = Arc::new(ThrottleCoordinator::new());
 
         Ok(Self {
             config,
@@ -610,6 +734,7 @@ impl GraphClient {
             http_stream,
             token_provider,
             concurrency,
+            throttle,
             sleeper,
         })
     }
@@ -622,6 +747,18 @@ impl GraphClient {
     /// Returns the client's configured [`Sleeper`].
     pub(crate) fn sleeper(&self) -> &Arc<dyn Sleeper> {
         &self.sleeper
+    }
+
+    /// Publishes a shared `429`/`503` throttle pause across all concurrent workers sharing this
+    /// [`GraphClient`] and sleeps for `delay` via the client's [`Sleeper`].
+    pub(crate) async fn sleep_for_throttle(&self, delay: Duration) {
+        self.throttle.record_and_sleep(&self.sleeper, delay).await;
+    }
+
+    /// Records a shared `429`/`503` throttle deadline when a worker exhausts retries and returns
+    /// [`StorageError::Throttled`] so sibling workers still pause cleanly.
+    pub(crate) fn record_exhausted_throttle(&self, delay: Duration) {
+        self.throttle.record_exhausted_throttle(delay);
     }
 
     /// Executes a single HTTP attempt without automatic `429`/`503`/`5xx`/transport retries.
@@ -661,6 +798,9 @@ impl GraphClient {
             .build_request(&self.http, req, parsed_url)
             .await
             .map_err(SingleAttemptError::Fatal)?;
+
+        // Honor any active shared 429/503 backoff window strictly BEFORE acquiring a permit.
+        self.throttle.wait_if_throttled(&self.sleeper).await;
 
         let permit = self.concurrency.acquire().await.map_err(|_| {
             SingleAttemptError::Fatal(StorageError::Permanent(
@@ -856,6 +996,9 @@ impl GraphClient {
                 builder = builder.body(body.clone());
             }
 
+            // Honor any active shared 429/503 backoff window strictly BEFORE acquiring a permit.
+            self.throttle.wait_if_throttled(&self.sleeper).await;
+
             // Acquire concurrency slot strictly around the network round-trip; drop before any retry sleep.
             let permit = self.concurrency.acquire().await.map_err(|_| {
                 StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
@@ -953,11 +1096,12 @@ impl GraphClient {
                         delay_ms = delay.as_millis(),
                         "throttled by Microsoft Graph; honoring Retry-After + jitter"
                     );
-                    self.sleeper.sleep(delay).await;
+                    self.throttle.record_and_sleep(&self.sleeper, delay).await;
                     attempt += 1;
                     continue;
                 }
 
+                self.throttle.record_exhausted_throttle(base_wait);
                 let retry_after_secs = duration_to_retry_after_secs(base_wait);
                 return Err(map_graph_error(
                     response.status,
@@ -1076,6 +1220,9 @@ impl GraphClient {
             if let Some(body) = &req.body {
                 builder = builder.body(body.clone());
             }
+
+            // Honor any active shared 429/503 backoff window strictly BEFORE acquiring a permit.
+            self.throttle.wait_if_throttled(&self.sleeper).await;
 
             let permit = Arc::clone(&self.concurrency)
                 .acquire_owned()
@@ -1207,11 +1354,12 @@ impl GraphClient {
                         delay_ms = delay.as_millis(),
                         "throttled during Graph streaming request; honoring Retry-After + jitter"
                     );
-                    self.sleeper.sleep(delay).await;
+                    self.throttle.record_and_sleep(&self.sleeper, delay).await;
                     attempt += 1;
                     continue;
                 }
 
+                self.throttle.record_exhausted_throttle(base_wait);
                 let retry_after_secs = duration_to_retry_after_secs(base_wait);
                 return Err(map_graph_error(
                     status,

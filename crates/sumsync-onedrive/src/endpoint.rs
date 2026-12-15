@@ -28,6 +28,7 @@ use sumsync_storage::{
 };
 
 use crate::delta::{enumerate_subtree, scan_delta, stat_path};
+use crate::folder_cache::FolderIdCache;
 use crate::http::{AccessTokenProvider, GraphClient, GraphClientConfig, GraphRequest};
 use crate::mutations::{self, UploadSession};
 use crate::retry::Sleeper;
@@ -114,6 +115,7 @@ pub struct OneDriveEndpoint {
     capabilities: EndpointCapabilities,
     upload_chunk_size: usize,
     client: GraphClient,
+    folder_cache: FolderIdCache,
 }
 
 impl fmt::Debug for OneDriveEndpoint {
@@ -125,7 +127,7 @@ impl fmt::Debug for OneDriveEndpoint {
             .field("root_prefix_len", &self.capabilities.root_prefix_len)
             .field("upload_chunk_size", &self.upload_chunk_size)
             .field("client", &self.client)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -177,6 +179,7 @@ impl OneDriveEndpoint {
             capabilities,
             upload_chunk_size: config.upload_chunk_size,
             client,
+            folder_cache: FolderIdCache::new(),
         })
     }
 
@@ -395,6 +398,8 @@ impl StorageEndpoint for OneDriveEndpoint {
             drive.id
         };
 
+        self.folder_cache.set_root_item_id(item.id.clone());
+
         Ok(RootInfo {
             fingerprint: format!("onedrive:{resolved_drive_id}:{}", item.id),
             root_id: Some(item.id),
@@ -404,6 +409,7 @@ impl StorageEndpoint for OneDriveEndpoint {
     async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
         let drive_prefix = self.drive_prefix();
         let batch = scan_delta(&self.client, &drive_prefix, cursor).await?;
+        self.folder_cache.apply_delta_batch(&batch);
         Ok(ScanResult::Delta(batch))
     }
 
@@ -477,12 +483,18 @@ impl StorageEndpoint for OneDriveEndpoint {
     }
 
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        let _ = self.create_dir_all_with_entry(path).await?;
+        Ok(())
+    }
+
+    async fn create_dir_all_with_entry(&self, path: &RelPath) -> Result<FileEntry, StorageError> {
         let drive_prefix = self.drive_prefix();
-        mutations::create_dir_all(
+        mutations::create_dir_all_with_entry(
             &self.client,
             &drive_prefix,
             self.root_path.as_ref(),
             self.capabilities.root_prefix_len,
+            &self.folder_cache,
             path,
         )
         .await
@@ -511,6 +523,7 @@ impl StorageEndpoint for OneDriveEndpoint {
             &drive_prefix,
             self.root_path.as_ref(),
             &self.capabilities,
+            &self.folder_cache,
             from,
             to,
             expected_source,
@@ -529,6 +542,7 @@ impl StorageEndpoint for OneDriveEndpoint {
             &self.client,
             &drive_prefix,
             self.root_path.as_ref(),
+            &self.folder_cache,
             path,
             expected,
         )

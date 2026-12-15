@@ -1447,6 +1447,173 @@ async fn create_dir_all_uses_conflict_fail_is_idempotent_on_folders_and_rejects_
     ));
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn create_dir_all_caches_ancestor_folder_ids_returns_entry_and_invalidates_on_stale_404_and_delete()
+ {
+    let server = MockGraphServer::start().await;
+    let endpoint = build_subfolder_endpoint(&server, "Sync");
+
+    // 1. Seed `a/b`: creates `a` then `b`, returning the live FileEntry directly (no extra stat).
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-a",
+            "name": "a",
+            "parentReference": { "path": "/drive/root:/Sync" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"a-etag\""
+        }),
+    ));
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-b",
+            "name": "b",
+            "parentReference": { "id": "dir-a", "path": "/drive/root:/Sync/a" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"b-etag\""
+        }),
+    ));
+    let entry_b = endpoint
+        .create_dir_all_with_entry(&rel("a/b"))
+        .await
+        .expect("create a/b ok");
+    assert_eq!(entry_b.path, rel("a/b"));
+    assert_eq!(entry_b.kind, EntryKind::Directory);
+    assert_eq!(entry_b.file_id.as_deref(), Some("dir-b"));
+    assert_eq!(entry_b.etag.as_deref(), Some("\"b-etag\""));
+    assert_eq!(server.request_count(), 2);
+
+    // 2. Create `a/b/c`: both `a` and `a/b` hit the in-endpoint FolderIdCache -> ONLY 1 HTTP POST!
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-c",
+            "name": "c",
+            "parentReference": { "id": "dir-b", "path": "/drive/root:/Sync/a/b" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"c-etag\""
+        }),
+    ));
+    let entry_c = endpoint
+        .create_dir_all_with_entry(&rel("a/b/c"))
+        .await
+        .expect("create a/b/c using cached ancestors ok");
+    assert_eq!(entry_c.file_id.as_deref(), Some("dir-c"));
+    assert_eq!(server.request_count(), 3);
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs[2].method, "POST");
+    assert_eq!(reqs[2].path, "/v1.0/me/drive/items/dir-b/children");
+
+    // 3. Stale cached ancestor `dir-b` returns 404 -> invalidates chain and retries from root!
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::NOT_FOUND,
+        "itemNotFound",
+        "Cached parent dir-b was deleted",
+    ));
+    // Uncached retry recreates/resolves `a`, `b`, `d`:
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-a-v2",
+            "name": "a",
+            "parentReference": { "path": "/drive/root:/Sync" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"a2-etag\""
+        }),
+    ));
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-b-v2",
+            "name": "b",
+            "parentReference": { "id": "dir-a-v2", "path": "/drive/root:/Sync/a" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"b2-etag\""
+        }),
+    ));
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-d",
+            "name": "d",
+            "parentReference": { "id": "dir-b-v2", "path": "/drive/root:/Sync/a/b" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"d-etag\""
+        }),
+    ));
+    let entry_d = endpoint
+        .create_dir_all_with_entry(&rel("a/b/d"))
+        .await
+        .expect("stale 404 invalidates cache and recovers cleanly");
+    assert_eq!(entry_d.file_id.as_deref(), Some("dir-d"));
+    assert_eq!(server.request_count(), 7);
+
+    // 4. Case-differing ancestor `A/b/x` MUST NOT hit cache for `a` (preserves I6 case check).
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::CONFLICT,
+        "nameAlreadyExists",
+        "Case clash",
+    ));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "dir-a-v2",
+        "name": "a",
+        "parentReference": { "path": "/drive/root:/Sync" },
+        "folder": { "childCount": 1 },
+        "eTag": "\"a2-etag\""
+    })));
+    assert!(matches!(
+        endpoint.create_dir_all_with_entry(&rel("A/b/x")).await,
+        Err(StorageError::PreconditionFailed { path, .. }) if path == rel("A")
+    ));
+
+    // 5. Deleting `a/b/d` invalidates `d` from cache so creating `a/b/d/e` re-creates `d`
+    //    under cached `dir-b-v2` instead of posting into the deleted `dir-d`!
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "dir-d",
+        "name": "d",
+        "parentReference": { "id": "dir-b-v2", "path": "/drive/root:/Sync/a/b" },
+        "folder": { "childCount": 0 },
+        "eTag": "\"d-etag\""
+    })));
+    server.enqueue(MockResponse::empty(StatusCode::NO_CONTENT));
+    endpoint
+        .delete_entry_if_unchanged(&rel("a/b/d"), &ExpectedEntryState::from_entry(&entry_d))
+        .await
+        .expect("delete dir-d ok");
+
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-d-new",
+            "name": "d",
+            "parentReference": { "id": "dir-b-v2", "path": "/drive/root:/Sync/a/b" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"d-new-etag\""
+        }),
+    ));
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &json!({
+            "id": "dir-e",
+            "name": "e",
+            "parentReference": { "id": "dir-d-new", "path": "/drive/root:/Sync/a/b/d" },
+            "folder": { "childCount": 0 },
+            "eTag": "\"e-etag\""
+        }),
+    ));
+    let entry_e = endpoint
+        .create_dir_all_with_entry(&rel("a/b/d/e"))
+        .await
+        .expect("recreates invalidated d and creates e");
+    assert_eq!(entry_e.file_id.as_deref(), Some("dir-e"));
+    let final_reqs = server.recorded_requests();
+    let last_two = &final_reqs[final_reqs.len() - 2..];
+    assert_eq!(last_two[0].path, "/v1.0/me/drive/items/dir-b-v2/children");
+    assert_eq!(last_two[1].path, "/v1.0/me/drive/items/dir-d-new/children");
+}
+
 // ============================================================================
 // 8. read_stream (Streaming Download via /content Redirect, Range & Errors)
 // ============================================================================
