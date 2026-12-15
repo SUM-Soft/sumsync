@@ -70,6 +70,11 @@ Download the archive for your platform along with `SHA256SUMS` from the [latest 
 - **macOS (Apple Silicon):** `sumsync-<version>-macos-arm64.tar.gz`
 - **macOS (Intel):** `sumsync-<version>-macos-x86_64.tar.gz`
 
+> **Linux glibc baseline:** `linux-x86_64` binaries are cross-linked against a **glibc 2.28** baseline
+> (Debian 10+, Ubuntu 20.04+, RHEL 8+) via `cargo-zigbuild`, and every release is verified in CI with
+> zero `GLIBC_*` linker warnings inside Debian 12 (glibc 2.36) and Ubuntu 22.04 LTS (glibc 2.35)
+> containers. Systems with glibc older than 2.28 are not supported.
+
 Verify the checksum, extract, and confirm the binary runs:
 
 ```bash
