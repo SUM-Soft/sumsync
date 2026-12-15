@@ -117,6 +117,9 @@ jobs:
           echo "${ZIG_SHA256}  zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | sha256sum -c -
           tar -xf "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          # GITHUB_PATH entries only apply to subsequent steps, so extend PATH
+          # explicitly for the in-step version check.
+          export PATH="${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}:${PATH}"
           zig version
 
       - name: Install cargo-zigbuild (pinned)
