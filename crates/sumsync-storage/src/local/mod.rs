@@ -1000,8 +1000,9 @@ impl StorageEndpoint for LocalEndpoint {
             }
 
             if (!capabilities_overridden && info.needs_case_sensitivity_probe) || forced_probe {
-                // Start macOS APFS roots on the safe conservative default (`UnicodeFull`) before
-                // probing so remounted or newly read-only roots never retain stale narrowing.
+                // Start probed local roots (macOS APFS volumes and non-native/unknown Linux
+                // mounts) on the safe conservative default (`UnicodeFull`) before probing so
+                // remounted or newly read-only roots never retain stale narrowing (issue #89).
                 info.capabilities = EndpointCapabilities::macos_apfs();
                 let probe_result = if info.is_read_only_mount {
                     None

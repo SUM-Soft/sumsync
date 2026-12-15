@@ -138,10 +138,11 @@ pub trait StorageEndpoint: Send + Sync {
     fn id(&self) -> &str;
     fn capabilities(&self) -> EndpointCapabilities;
 
-    /// Probes root availability, computes root fingerprint, and (for remote/APFS endpoints with
-    /// server- or volume-dependent case rules) dynamically probes case sensitivity when writable
-    /// using two temporary case-differing probe names — falling back conservatively to
-    /// `CaseFoldingMode::UnicodeFull` whenever probing is unavailable or read-only.
+    /// Probes root availability, computes root fingerprint, and (for remote endpoints and local
+    /// mounts with server- or volume-dependent case rules — macOS APFS, non-native/unknown Linux
+    /// mounts) dynamically probes case sensitivity when writable using two temporary
+    /// case-differing probe names — falling back conservatively to `CaseFoldingMode::UnicodeFull`
+    /// whenever probing is unavailable or read-only.
     async fn probe_root(&self) -> Result<RootInfo, StorageError>;
 
     /// Full scan or incremental `DeltaBatch` scan when `cursor` is provided and supported.
@@ -270,7 +271,10 @@ pub trait SecretStore: Send + Sync {
    - Write to `<parent>/.sumsync.tmp.<job8>.<op_id>` (opened on POSIX with `O_CREAT | O_EXCL | O_NOFOLLOW`) -> `flush()` + `sync_all()` -> `set_mtime()` -> **`sync_all()` again** (persisting metadata) -> run `before_commit` source stability & hash hook -> if `VerifyReadBack`, re-read and hash temp file against expected source hash -> atomically replace target (`rename()` on POSIX; `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows, noting `ReplaceFileW` fails when destination does not yet exist, with bounded retry backoff on `ERROR_SHARING_VIOLATION` / Defender locks before returning `StorageError::TargetLocked`).
    - On POSIX, call `fsync()` on the affected parent directory after `rename()`, `move_entry_if_unchanged()`, and `delete_entry_if_unchanged()`.
    - **Honest Local TOCTOU Limit:** Local POSIX/Windows filesystems do not provide atomic version-CAS across `stat + rename/unlink`. `LocalEndpoint` enforces pre-op `ExpectedEntryState` check (and no-clobber `Move` via `RENAME_NOREPLACE` / `MoveFileExW` without replace flag when `expected_target.exists == false`) and relies on **versioning before destructive ops** and crash recovery to prevent data loss from microsecond concurrent races.
-7. **Dynamic Case-Sensitivity Probing in `probe_root` (macOS APFS):** Start macOS roots on conservative `CaseFoldingMode::UnicodeFull` (`EndpointCapabilities::macos_apfs()`). When writable, `LocalEndpoint::probe_root` probes volume case sensitivity using two temporary case-differing probe files (narrowing to `CaseFoldingMode::None` on case-sensitive APFS volumes so legitimate `Readme.md`/`readme.md` pairs are not blocked, and falling back conservatively to `CaseFoldingMode::UnicodeFull` if read-only or probing fails).
+7. **Dynamic Case-Sensitivity Probing in `probe_root` (macOS APFS and non-native Linux mounts):** Start probed local roots on conservative `CaseFoldingMode::UnicodeFull` capabilities (`EndpointCapabilities::macos_apfs()`). When writable, `LocalEndpoint::probe_root` probes volume case sensitivity using two temporary case-differing probe files (narrowing to `CaseFoldingMode::None` on case-sensitive volumes so legitimate `Readme.md`/`readme.md` pairs are not blocked, and falling back conservatively to `CaseFoldingMode::UnicodeFull` if read-only or probing fails). On Linux, `statfs.f_type` classification gates probing:
+   - **Native case-sensitive filesystems** (`ext4`/`ext2`/`ext3`, `btrfs`, `xfs`, `tmpfs`, `overlayfs`, `zfs`) retain the zero-probe `linux_ext4()` fast path (`CaseFoldingMode::None`).
+   - **Case-insensitive filesystems** (`vfat`, `exfat`) statically use `fat32_usb()` capabilities without probing.
+   - **Mount-dependent and unknown filesystems** (`9p`/v9fs — Docker Desktop / WSL2 bind mounts, `cifs`/`smb`/`smb2` NAS shares, `ntfs`/`ntfs3`, FUSE/fuseblk, unrecognized magics, and failed `statfs`) start conservatively and probe dynamically, because their case sensitivity depends on the server or mount options (e.g. CIFS `casesensitive`, ntfs3 `casesensitive=1`) rather than the magic alone. A read-only or unprobable mount retains `CaseFoldingMode::UnicodeFull` (`supports_case_only_rename: false`) so §6.6.2 `CaseCollision` fires accurately at plan time instead of planning copies that can never converge (invariants I1/I6).
 
 ### 4.2 `MemoryEndpoint` (Chaos Test Harness)
 Located in `sumsync-storage::memory`. Implements `StorageEndpoint` in-memory with:
