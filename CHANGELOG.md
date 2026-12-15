@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Plain `ExcludedBySystemRule` rows are omitted from `DiffPlan.decisions`, `sumsync plan --json`, and `run_audit_events` unless verbose diagnostics are requested** (mirroring `UnchangedBothSides`): every scanned entry inside `.sumsync-versions` / reserved temp paths (SumSync's own artifacts, which never carry actions, conflicts, or issues) previously wrote O(N) `excluded_by_system_rule` rows into the plan output and SQLite audit history on every `plan`/`sync` run, undermining the §13 Memory & Scale Budgets. `--verbose` (`PlanOptions::verbose_decisions` / `SyncOptions::verbose_decisions`) still materializes the rows; the semantics are pinned in `docs/SPEC.md` §13, `docs/specs/engine.md` §6.1, `docs/specs/model.md`, `docs/specs/state.md`, and `docs/scale-budget.md` ([#90](https://github.com/SUM-Soft/sumsync/issues/90)).
+
 ### Fixed
 
 - **`[scan]` progress counts now exclude SumSync's own artifacts:** `ExecutionEvent::ScanProgress.entries_scanned` (rendered as `[scan] Left/Right: N entries` by `sumsync-cli`) previously reported the raw endpoint snapshot size, so every `.sumsync-versions` snapshot file (and reserved `.sumsync.tmp.*` / `.sumsync.case.*` / `.sumsync.swap.*` temp path) inflated the per-side counts even when the user's trees were unchanged. The runner now counts only planner-visible entries using the job's compiled filter rules (hard system exclusions, `docs/specs/engine.md` §6.1); user include/exclude filters intentionally do not affect the count. The semantics are pinned in `docs/specs/runner.md` §8.6 ([#94](https://github.com/SUM-Soft/sumsync/issues/94)).

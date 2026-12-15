@@ -196,6 +196,30 @@ fn run_plan(
     .expect("plan should succeed with valid config")
 }
 
+fn run_plan_verbose(
+    left: &EndpointSnapshot,
+    right: &EndpointSnapshot,
+    baseline: &BaselineMap,
+    left_caps: &EndpointCapabilities,
+    right_caps: &EndpointCapabilities,
+    config: &JobConfig,
+) -> DiffPlan {
+    plan(&PlanInput {
+        left,
+        right,
+        baseline,
+        left_caps,
+        right_caps,
+        config,
+        plan_now_ms: DEFAULT_NOW_MS,
+        options: PlanOptions {
+            verbose_decisions: true,
+            ..PlanOptions::default()
+        },
+    })
+    .expect("plan should succeed with valid config")
+}
+
 fn decision_for<'a>(p: &'a DiffPlan, path: &str) -> &'a sumsync_model::PathDecision {
     let target = rp(path);
     p.decisions
@@ -328,7 +352,7 @@ fn step0_hard_system_exclusions_are_non_overridable() {
         ..JobConfig::default()
     };
 
-    let res = run_plan(&left, &right, &baseline, &caps, &caps, &cfg);
+    let res = run_plan_verbose(&left, &right, &baseline, &caps, &caps, &cfg);
     assert_eq!(res.actions.len(), 1);
     assert!(matches!(
         &res.actions[0],
@@ -345,6 +369,66 @@ fn step0_hard_system_exclusions_are_non_overridable() {
         let dec = decision_for(&res, sys);
         assert_eq!(dec.reason, DecisionReason::ExcludedBySystemRule);
         assert_empty(&dec.action_indices);
+    }
+}
+
+#[test]
+fn step0_plain_system_excluded_decisions_omitted_unless_verbose() {
+    // `docs/specs/engine.md` §6.1 + `docs/SPEC.md` §13: plain `ExcludedBySystemRule` records
+    // (SumSync's own `.sumsync-versions` / reserved temp artifacts, never carrying actions,
+    // conflicts, or issues) are omitted from `DiffPlan.decisions` unless verbose diagnostics
+    // are requested — mirroring `UnchangedBothSides`.
+    let left = snap(vec![
+        file_entry(
+            ".sumsync-versions/2026-12-03/op1/old.txt",
+            10,
+            1000,
+            Some("L1"),
+            Some(b3(1)),
+        ),
+        file_entry(
+            ".sumsync-versions/2026-12-03/op1/nested",
+            0,
+            1000,
+            Some("L2"),
+            None,
+        ),
+        file_entry("keep.txt", 10, 1000, Some("L3"), Some(b3(3))),
+    ]);
+    let right = EndpointSnapshot::default();
+    let baseline = BaselineMap::new();
+    let caps = EndpointCapabilities::linux_ext4();
+    let cfg = JobConfig::default();
+
+    // Non-verbose (default): zero `ExcludedBySystemRule` rows materialized.
+    let res = run_plan(&left, &right, &baseline, &caps, &caps, &cfg);
+    assert_eq!(res.actions.len(), 1, "keep.txt must still be copied");
+    assert!(
+        !res.decisions
+            .iter()
+            .any(|d| d.reason == DecisionReason::ExcludedBySystemRule),
+        "non-verbose plan must omit plain ExcludedBySystemRule rows, got {:?}",
+        res.decisions
+    );
+    assert!(
+        !res.decisions
+            .iter()
+            .any(|d| d.path.as_str().starts_with(".sumsync-versions")),
+        "version-tree paths must not appear in non-verbose decisions: {:?}",
+        res.decisions
+    );
+
+    // Verbose: the rows materialize with no actions, conflicts, or issues.
+    let verbose = run_plan_verbose(&left, &right, &baseline, &caps, &caps, &cfg);
+    for sys in [
+        ".sumsync-versions/2026-12-03/op1/old.txt",
+        ".sumsync-versions/2026-12-03/op1/nested",
+    ] {
+        let dec = decision_for(&verbose, sys);
+        assert_eq!(dec.reason, DecisionReason::ExcludedBySystemRule);
+        assert_empty(&dec.action_indices);
+        assert!(dec.conflict.is_none());
+        assert_empty(&dec.issue_indices);
     }
 }
 

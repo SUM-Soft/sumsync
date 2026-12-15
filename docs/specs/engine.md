@@ -10,7 +10,7 @@
 `sumsync-engine` performs **ZERO I/O**. Given `(LeftSnapshot, RightSnapshot, BaselineMap, LeftCaps, RightCaps, JobConfig, plan_now_ms, unattended)`, it deterministically produces a [`DiffPlan`] with actions, hash requests, conflicts, structured [`PlanIssue`]s, [`SafetyViolation`]s, and complete per-path [`PathDecision`] records.
 
 ### 6.1 Step 0 — Pre-Filtering, System Exclusions, Unreadable Subtrees & Size Boundaries
-1. **Hard System Exclusions (non-overridable):** `.sumsync-versions` (or configured trash folder name), `.sumsync.tmp.*`, `.sumsync.case.*`, `.sumsync.swap.*` (including job-scoped `<job8>.<op_id>` variants).
+1. **Hard System Exclusions (non-overridable):** `.sumsync-versions` (or configured trash folder name), `.sumsync.tmp.*`, `.sumsync.case.*`, `.sumsync.swap.*` (including job-scoped `<job8>.<op_id>` variants). Plain `ExcludedBySystemRule` `PathDecision` rows for these paths (they never carry actions, conflicts, or issues) are omitted from `DiffPlan.decisions` — and therefore from `sumsync plan --json` and `run_audit_events` — unless `PlanOptions::verbose_decisions` is requested, mirroring `UnchangedBothSides` (`docs/SPEC.md` §13 Memory & Scale Budgets).
 2. **Unreadable Subtree Barriers (`ScanIssue::PermissionDenied`):**
    - If either side reports `PermissionDenied { path, is_directory: true, .. }`, register `path` as an unreadable subtree barrier.
    - Every path equal to `path` OR satisfying `p.is_descendant_of(path)` across Left, Right, and Baseline is blocked (`DecisionReason::BlockedByUnreadableAncestor` + `PlanIssue { kind: SubtreeScanIncomplete, scope: Subtree, can_be_overridden: false }`).

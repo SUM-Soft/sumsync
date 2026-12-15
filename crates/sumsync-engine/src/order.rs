@@ -81,6 +81,20 @@ pub(crate) fn finalize_plan(mut state: PlannerState<'_>) -> DiffPlan {
             }
         }
 
+        // Plain hard-system-exclusion records (`.sumsync-versions` snapshots, reserved temp
+        // prefixes; `docs/specs/engine.md` §6.1) are SumSync's own artifacts: omit them from
+        // `DiffPlan.decisions` unless verbose diagnostics are requested (mirrors
+        // `UnchangedBothSides`, `docs/SPEC.md` §13 Memory & Scale Budgets). They never carry
+        // actions, conflicts, or issues, so records with any of those still surface.
+        let is_plain_system_excluded = rec.reason == DecisionReason::ExcludedBySystemRule
+            && action_indices.is_empty()
+            && rec.conflict.is_none()
+            && rec.issue_indices.is_empty();
+
+        if is_plain_system_excluded && !state.verbose_decisions {
+            continue;
+        }
+
         decisions.push(PathDecision {
             path: rec.path,
             reason: rec.reason,
