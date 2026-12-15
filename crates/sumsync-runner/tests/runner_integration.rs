@@ -303,6 +303,83 @@ async fn two_way_local_sync_rename_delete_versioning_and_events() {
 }
 
 #[tokio::test]
+async fn scan_progress_counts_exclude_system_excluded_versions_entries() {
+    let ws = TempWorkspace::new("scan-count");
+    // Real planner-visible entries: Left = alpha.txt + nested/ + nested/doc.txt, Right = beta.txt.
+    write_file(&ws.left, "alpha.txt", b"left alpha");
+    write_file(&ws.left, "nested/doc.txt", b"left doc");
+    write_file(&ws.right, "beta.txt", b"right beta");
+
+    // Pre-existing `.sumsync-versions` snapshot trees (folder + subdirs + files on each side)
+    // are hard system exclusions and MUST NOT inflate the reported ScanProgress counts.
+    write_file(
+        &ws.left,
+        ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/alpha.txt",
+        b"old alpha",
+    );
+    write_file(
+        &ws.left,
+        ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/nested/doc.txt",
+        b"old doc",
+    );
+    write_file(
+        &ws.right,
+        ".sumsync-versions/2025-01-02_00-00-00_run-old/op-2/beta.txt",
+        b"old beta",
+    );
+
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "scan-count", JobConfig::default());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // Pin the run clock to 2025-01-15 so the seeded snapshot buckets (2025-01-01/02) stay
+    // inside the default 30-day retention window and are not pruned by retention cleanup.
+    let opts = SyncOptions {
+        now_ms_override: Some(1_736_900_000_000),
+        emitter: EventEmitter::from_channel(tx),
+        ..SyncOptions::default()
+    };
+    let outcome = sync_job(Arc::clone(&store), &job.name, opts).await.unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let scan_count = |side: Side| {
+        events.iter().find_map(|e| match e {
+            ExecutionEvent::ScanProgress {
+                side: s,
+                entries_scanned,
+            } if *s == side => Some(*entries_scanned),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        scan_count(Side::Left),
+        Some(3),
+        "Left scan count must exclude the .sumsync-versions tree (alpha.txt + nested + nested/doc.txt only)"
+    );
+    assert_eq!(
+        scan_count(Side::Right),
+        Some(1),
+        "Right scan count must exclude the .sumsync-versions tree (beta.txt only)"
+    );
+
+    // The seeded snapshot trees must remain untouched by the run.
+    assert!(
+        ws.left
+            .join(".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/alpha.txt")
+            .exists()
+    );
+    assert!(
+        ws.right
+            .join(".sumsync-versions/2025-01-02_00-00-00_run-old/op-2/beta.txt")
+            .exists()
+    );
+}
+
+#[tokio::test]
 async fn two_pass_hash_loop_converges_identical_files_and_flags_different_same_size() {
     let ws = TempWorkspace::new("two-pass-hash");
     // Identical content on both sides with no baseline -> two-pass hash loop converges with 0 copies.
