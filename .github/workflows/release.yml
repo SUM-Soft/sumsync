@@ -66,16 +66,12 @@ jobs:
             platform: windows-x86_64
             archive: zip
             bin_ext: ".exe"
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            platform: macos-arm64
-            archive: tar.gz
-            bin_ext: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            platform: macos-x86_64
-            archive: tar.gz
-            bin_ext: ""
+          # macOS is NOT part of this matrix: `macos-latest` is arm64-only
+          # (GitHub retired the Intel macOS images; `macos-15-intel` ends Aug
+          # 2027), so separate macos-arm64/macos-x86_64 matrix jobs only
+          # compete for the same runner pool and one can be cancelled while
+          # waiting (v0.3.2 release). Both Darwin targets are built by the
+          # dedicated single-runner `build-macos` job below instead.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -212,26 +208,8 @@ jobs:
           BIN="target/${{ matrix.target }}/release/sumsync${{ matrix.bin_ext }}"
           EXPECTED="sumsync ${{ steps.meta.outputs.expected_version }}"
 
-          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
-            lipo -info "${BIN}" | grep -q "arm64"
-            ACTUAL="$("${BIN}" --version)"
-            "${BIN}" --help >/dev/null
-          elif [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
-            lipo -info "${BIN}" | grep -q "x86_64"
-            if [[ "$(uname -m)" == "arm64" ]]; then
-              if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-                softwareupdate --install-rosetta --agree-to-license
-              fi
-              ACTUAL="$(arch -x86_64 "${BIN}" --version)"
-              arch -x86_64 "${BIN}" --help >/dev/null
-            else
-              ACTUAL="$("${BIN}" --version)"
-              "${BIN}" --help >/dev/null
-            fi
-          else
-            ACTUAL="$("${BIN}" --version)"
-            "${BIN}" --help >/dev/null
-          fi
+          ACTUAL="$("${BIN}" --version)"
+          "${BIN}" --help >/dev/null
 
           ACTUAL="${ACTUAL%$'\r'}"
           echo "Smoke check output: ${ACTUAL}"
@@ -240,7 +218,7 @@ jobs:
             exit 1
           fi
 
-      - name: Package tar.gz archive (Linux / macOS)
+      - name: Package tar.gz archive (Linux)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
@@ -273,9 +251,118 @@ jobs:
           path: dist/sumsync-${{ steps.meta.outputs.label }}-${{ matrix.platform }}.${{ matrix.archive }}
           if-no-files-found: error
 
+  # Single macOS job building BOTH Darwin targets from one arm64 runner:
+  # `macos-latest` is arm64-only, and Rust cross-compiles
+  # x86_64-apple-darwin on an arm64 host natively (the Xcode SDK carries both
+  # slices). The x86_64 smoke check runs the binary under Rosetta 2. Asset
+  # names (macos-arm64 / macos-x86_64) and the publish pipeline are unchanged.
+  build-macos:
+    name: Build (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Determine release label and expected version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            LABEL="${GITHUB_REF_NAME}"
+            EXPECTED_VERSION="${LABEL#v}"
+          else
+            PKG_ID="$(cargo pkgid -p sumsync-cli)"
+            PKG_VERSION="${PKG_ID##*#}"
+            PKG_VERSION="${PKG_VERSION##*@}"
+            LABEL="v${PKG_VERSION}"
+            EXPECTED_VERSION="${PKG_VERSION}"
+          fi
+          echo "label=${LABEL}" >> "${GITHUB_OUTPUT}"
+          echo "expected_version=${EXPECTED_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build release sumsync binary (arm64 + x86_64)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            echo "--- building ${TARGET} ---"
+            cargo build --release --locked --package sumsync-cli --bin sumsync --target "${TARGET}"
+          done
+
+      - name: Smoke check (sumsync --version & --help, both targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="sumsync ${{ steps.meta.outputs.expected_version }}"
+
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            BIN="target/${TARGET}/release/sumsync"
+            case "${TARGET}" in
+              aarch64-apple-darwin) lipo -info "${BIN}" | grep -q "arm64" ;;
+              x86_64-apple-darwin) lipo -info "${BIN}" | grep -q "x86_64" ;;
+            esac
+
+            if [[ "${TARGET}" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
+              # Run the x86_64 binary under Rosetta 2 on the arm64 host.
+              if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+                softwareupdate --install-rosetta --agree-to-license
+              fi
+              ACTUAL="$(arch -x86_64 "${BIN}" --version)"
+              arch -x86_64 "${BIN}" --help >/dev/null
+            else
+              ACTUAL="$("${BIN}" --version)"
+              "${BIN}" --help >/dev/null
+            fi
+
+            ACTUAL="${ACTUAL%$'\r'}"
+            echo "Smoke check [${TARGET}]: ${ACTUAL}"
+            if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+              echo "::error::Expected '${EXPECTED}', got '${ACTUAL}'"
+              exit 1
+            fi
+          done
+
+      - name: Package tar.gz archives (macos-arm64 + macos-x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            case "${TARGET}" in
+              aarch64-apple-darwin) PLATFORM="macos-arm64" ;;
+              x86_64-apple-darwin) PLATFORM="macos-x86_64" ;;
+            esac
+            NAME="sumsync-${{ steps.meta.outputs.label }}-${PLATFORM}"
+            STAGE="dist/${NAME}"
+            mkdir -p "${STAGE}"
+            cp "target/${TARGET}/release/sumsync" "${STAGE}/sumsync"
+            chmod +x "${STAGE}/sumsync"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+            tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+            tar -tzf "dist/${NAME}.tar.gz"
+          done
+
+      - name: Upload release archive artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: sumsync-macos
+          path: |
+            dist/sumsync-${{ steps.meta.outputs.label }}-macos-arm64.tar.gz
+            dist/sumsync-${{ steps.meta.outputs.label }}-macos-x86_64.tar.gz
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [verify, build]
+    needs: [verify, build, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
