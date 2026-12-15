@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux release binaries now build against a glibc 2.28 baseline** (`cargo-zigbuild` + `x86_64-unknown-linux-gnu.2.28`), removing the weak `GLIBC_2.39` version requirements (`pidfd_spawnp` / `pidfd_getpid`, referenced by Rust std's process-spawn fast path when linked on glibc 2.39) that made the official Linux artifacts print `weak version 'GLIBC_2.39' not found` on Debian 12 (glibc 2.36), Ubuntu 22.04 LTS (glibc 2.35), and RHEL 9 (glibc 2.34). The release workflow now enforces the baseline with a `readelf` maximum-`GLIBC_`-version check and smoke-runs each artifact inside `debian:12` and `ubuntu:22.04` containers asserting zero `stderr` output; the minimum supported Linux/glibc baseline is documented in `README.md` ([#87](https://github.com/SUM-Soft/sumsync/issues/87)).
+
 ## [0.3.1] - 2026-12-14
 
 ### Fixed

@@ -57,6 +57,10 @@ jobs:
             platform: linux-x86_64
             archive: tar.gz
             bin_ext: ""
+            # Build against an old glibc baseline via cargo-zigbuild so the
+            # release binary never inherits the build host's (ubuntu-latest)
+            # glibc version — see issue #87. Empty/absent => plain cargo build.
+            glibc: "2.28"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
@@ -102,13 +106,104 @@ jobs:
           echo "label=${LABEL}" >> "${GITHUB_OUTPUT}"
           echo "expected_version=${EXPECTED_VERSION}" >> "${GITHUB_OUTPUT}"
 
+      - name: Install zig (pinned, SHA256-verified)
+        if: matrix.glibc
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_VERSION="0.15.2"
+          ZIG_SHA256="02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239"
+          curl -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | sha256sum -c -
+          tar -xf "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          # GITHUB_PATH entries only apply to subsequent steps, so extend PATH
+          # explicitly for the in-step version check.
+          export PATH="${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}:${PATH}"
+          zig version
+
+      - name: Install cargo-zigbuild (pinned)
+        if: matrix.glibc
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-zigbuild --version 0.25.0
+          cargo zigbuild --help > /dev/null
+
       - name: Build release sumsync binary
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           set -euo pipefail
-          cargo build --release --locked --package sumsync-cli --bin sumsync --target "${{ matrix.target }}"
+          if [[ -n "${{ matrix.glibc }}" ]]; then
+            # cargo-zigbuild links against the pinned glibc baseline sysroot
+            # instead of the runner's glibc (ubuntu-latest = 24.04 / 2.39),
+            # so Rust std's weak pidfd_spawnp/pidfd_getpid references never
+            # create a GLIBC_2.39 version requirement (issue #87).
+            cargo zigbuild --release --locked --package sumsync-cli --bin sumsync \
+              --target "${{ matrix.target }}.${{ matrix.glibc }}"
+          else
+            cargo build --release --locked --package sumsync-cli --bin sumsync --target "${{ matrix.target }}"
+          fi
+
+      - name: Verify glibc baseline (max required GLIBC_ version)
+        if: matrix.glibc
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/sumsync"
+          BASELINE="${{ matrix.glibc }}"
+          MAX_GLIBC="$(LANG=C readelf -W -V "${BIN}" \
+            | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -V | tail -n 1)"
+          if [[ -z "${MAX_GLIBC}" ]]; then
+            echo "::error::Could not determine required GLIBC_ versions from ${BIN}"
+            exit 1
+          fi
+          echo "Maximum required glibc version: ${MAX_GLIBC} (declared baseline: ${BASELINE})"
+          NEWEST="$(printf '%s\n%s\n' "${BASELINE}" "${MAX_GLIBC}" | sort -V | tail -n 1)"
+          if [[ "${NEWEST}" != "${BASELINE}" ]]; then
+            echo "::error::Binary requires glibc ${NEWEST}, exceeding the declared baseline ${BASELINE} (issue #87: a dependency or Rust std started binding newer glibc symbols). Bump matrix.glibc only after re-validating on the oldest supported distro."
+            exit 1
+          fi
+
+      - name: Smoke run on old-glibc distros (Debian 12 / Ubuntu 22.04, zero stderr)
+        if: matrix.glibc
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$(pwd)/target/${{ matrix.target }}/release/sumsync"
+          STDER="${RUNNER_TEMP}/smoke-stderr.log"
+          for IMAGE in debian:12 ubuntu:22.04; do
+            echo "--- smoke-testing in ${IMAGE} ---"
+            # Pull first: `docker run` writes image-pull progress to stderr,
+            # which must never land in the container-stderr assertion file.
+            docker pull -q "${IMAGE}"
+            # Minimal base images may lack libgcc_s.so.1 (a DT_NEEDED of the
+            # binary); install it defensively if the first load attempt fails.
+            # Only the final run's stderr is asserted to be empty: a genuine
+            # glibc version problem (issue #87) still fails the step because
+            # the loader prints "version `GLIBC_x.y' not found" there.
+            if ! docker run --rm -v "${BIN}:/sumsync:ro" "${IMAGE}" sh -c '
+                  /sumsync --version >/dev/null 2>&1 || {
+                    if command -v apt-get >/dev/null 2>&1; then
+                      apt-get update -qq >/dev/null 2>&1 || true
+                      apt-get install -y -qq --no-install-recommends libgcc-s1 >/dev/null 2>&1 || true
+                    fi
+                  }
+                  exec /sumsync --version
+                ' 2> "${STDER}"; then
+              echo "::error::sumsync --version failed inside ${IMAGE}"
+              cat "${STDER}" || true
+              exit 1
+            fi
+            if [[ -s "${STDER}" ]]; then
+              echo "::error::${IMAGE} smoke run produced stderr output (glibc linker warnings must be zero, issue #87):"
+              cat "${STDER}"
+              exit 1
+            fi
+          done
+          echo "Old-glibc smoke runs clean: zero stderr output on debian:12 and ubuntu:22.04."
 
       - name: Smoke check (sumsync --version & --help)
         shell: bash
