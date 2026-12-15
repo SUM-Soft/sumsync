@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo install --locked cargo-zigbuild --version 0.25.0
-          cargo zigbuild --version
+          cargo zigbuild --help > /dev/null
 
       - name: Build release sumsync binary
         shell: bash
