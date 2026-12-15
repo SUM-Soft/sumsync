@@ -2597,6 +2597,160 @@ fn step4_safety_circuit_breakers_empty_root_delete_threshold_and_unattended_i8()
     );
 }
 
+#[test]
+fn step4_safety_percent_breaker_baseline_floor_19_vs_20_i8() {
+    let linux = EndpointCapabilities::linux_ext4();
+
+    // Case A: 19-entry baseline, 5 left-side deletions (5/19 = 26.3% > 25% default):
+    // baseline_count < 20 suppresses the percent breaker and the count breaker
+    // (5 <= 500) stays quiet -> ZERO safety violations!
+    let base_19 = base_map(
+        (0..19)
+            .map(|i| {
+                base_file(
+                    &format!("f{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("L{i}")),
+                    Some(&format!("R{i}")),
+                    Some(b3(1)),
+                )
+            })
+            .collect(),
+    );
+    let right_19 = snap(
+        (0..19)
+            .map(|i| {
+                file_entry(
+                    &format!("f{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("R{i}")),
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let left_19 = snap(
+        (5..19)
+            .map(|i| {
+                file_entry(
+                    &format!("f{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("L{i}")),
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let res_19 = run_plan(
+        &left_19,
+        &right_19,
+        &base_19,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+    );
+    assert_eq!(
+        res_19
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::Delete { .. }))
+            .count(),
+        5,
+        "the 5 left-deleted files must still be planned as deletes (breaker just stays quiet)"
+    );
+    assert_empty(&res_19.safety_violations);
+
+    // Case B: same shape with exactly 20 baseline entries, 6 left-side deletions
+    // (6/20 = 30% > 25%): the floor is met, so the percent breaker MUST fire
+    // DeleteThresholdExceeded!
+    let base_20 = base_map(
+        (0..20)
+            .map(|i| {
+                base_file(
+                    &format!("g{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("L{i}")),
+                    Some(&format!("R{i}")),
+                    Some(b3(1)),
+                )
+            })
+            .collect(),
+    );
+    let right_20 = snap(
+        (0..20)
+            .map(|i| {
+                file_entry(
+                    &format!("g{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("R{i}")),
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let left_20 = snap(
+        (6..20)
+            .map(|i| {
+                file_entry(
+                    &format!("g{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("L{i}")),
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let res_20 = run_plan(
+        &left_20,
+        &right_20,
+        &base_20,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+    );
+    assert!(matches!(
+        res_20.safety_violations.as_slice(),
+        [SafetyViolation::DeleteThresholdExceeded {
+            planned_deletes: 6,
+            baseline_count: 20,
+            delete_percent: 30.0,
+            max_count: Some(500),
+            max_percent: Some(25.0),
+        }]
+    ));
+
+    // Case C: exactly 25.0% (5/20) is NOT greater than the 25.0 default -> the
+    // breaker stays quiet (strict inequality at the threshold boundary).
+    let left_20_ok = snap(
+        (5..20)
+            .map(|i| {
+                file_entry(
+                    &format!("g{i:02}.txt"),
+                    10,
+                    1000,
+                    Some(&format!("L{i}")),
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let res_20_ok = run_plan(
+        &left_20_ok,
+        &right_20,
+        &base_20,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+    );
+    assert_empty(&res_20_ok.safety_violations);
+}
+
 // ---------------------------------------------------------------------------
 // 8. Step 5 — Mandatory 5-Stage Dependency-Safe Ordering
 // ---------------------------------------------------------------------------

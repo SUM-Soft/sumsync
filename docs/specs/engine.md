@@ -141,7 +141,7 @@ For every non-excluded, non-blocked `path` in `Union(Left, Right, Baseline)`:
 3. **Filename & Path Validity Check:** Validate all target paths against `T.capabilities()` (forbidden chars, control chars, leading space, trailing space/dot, Windows reserved names incl. with extensions, OneDrive `~$` prefix, `_vti_` substring anywhere, SharePoint root `forms`, `max_component_len`, and full UTF-16 decoded path `<= max_path_len`).
 4. **Non-Atomic Overwrite Safety Check:** If `!T.supports_atomic_rename` AND an action overwrites an existing file AND `VersioningPolicy::PermanentDelete` is active AND `!safety.allow_non_atomic_overwrite`, emit `PlanIssue { kind: NonAtomicOverwriteBlocked, scope: Path, can_be_overridden: true, override_requirement: ExplicitPolicyConfig { field: "safety.allow_non_atomic_overwrite" } }`.
 5. **Empty-Root Sentinel:** `SafetyViolation::PossibleUnmountedRoot`.
-6. **Delete Threshold Circuit Breaker:** `SafetyViolation::DeleteThresholdExceeded`.
+6. **Delete Threshold Circuit Breaker:** `SafetyViolation::DeleteThresholdExceeded`. The `max_delete_count` breaker is unconditional. The `max_delete_percent` breaker is enforced **only when `baseline_count >= 20`** — a fixed small-sample floor that suppresses percentage false-positives on tiny baselines (e.g. 3 deletes of 5 entries = 60%); when `baseline_count < 20`, only `max_delete_count` applies.
 7. **Unattended Delete Guard:** `SafetyViolation::UnattendedDeletesDisabled`.
 
 #### Formal Semantics of `--force-delete-override`

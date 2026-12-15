@@ -212,7 +212,7 @@ pub enum VersioningPolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SafetyPolicy {
     pub max_delete_count: Option<usize>,     // Default: Some(500)
-    pub max_delete_percent: Option<f32>,     // Default: Some(25.0) when baseline >= 20 entries; validated finite and within 0.0..=100.0
+    pub max_delete_percent: Option<f32>,     // Default: Some(25.0) unconditionally; enforced only when baseline_count >= 20 entries (engine evaluation guard, engine.md §6.6); validated finite and within 0.0..=100.0
     pub block_if_root_empty: bool,           // Default: true (catches unmounted NAS/USB)
     pub allow_unattended_deletes: bool,      // Default: false (must be explicitly enabled for unattended runs)
     pub allow_non_atomic_overwrite: bool,    // Default: false (blocks overwrite on non-atomic endpoints unless versioning active or opted in)
