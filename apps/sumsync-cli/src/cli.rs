@@ -270,7 +270,7 @@ pub struct JobCreateArgs {
     #[arg(long, value_name = "COUNT")]
     pub max_delete_count: Option<usize>,
 
-    /// Maximum percentage of baseline deleted per run without override (default: 25.0).
+    /// Maximum percentage of baseline deleted per run without override (default: 25.0; enforced only when the baseline has >= 20 entries).
     #[arg(long, value_name = "PERCENT")]
     pub max_delete_percent: Option<f32>,
 
@@ -399,7 +399,7 @@ pub struct JobUpdateArgs {
     #[arg(long, value_name = "COUNT")]
     pub max_delete_count: Option<usize>,
 
-    /// Maximum percentage of baseline deleted per run without override.
+    /// Maximum percentage of baseline deleted per run without override (enforced only when the baseline has >= 20 entries).
     #[arg(long, value_name = "PERCENT")]
     pub max_delete_percent: Option<f32>,
 
