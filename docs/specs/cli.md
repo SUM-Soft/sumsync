@@ -26,13 +26,13 @@ sumsync plan "Home-Backup"
 sumsync plan "Home-Backup" --json
 
 # Execute planned sync (--force-delete-override is interactive-only and forbidden with --non-interactive)
-sumsync sync "Home-Backup"
+sumsync sync "Home-Backup" [--concurrency <N>]
 
 # Inspect audit trail, conflicts, and version snapshots (v0.2+)
 sumsync audit <run-id> --json
 sumsync conflicts list "Home-Backup" [--run-id <run-id>] [--json]
-sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
-sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|newer> [--concurrency <N>] [--non-interactive] [--force-delete-override] [--json]
+sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--concurrency <N>] [--non-interactive] [--force-delete-override] [--json]
 sumsync versions list "Home-Backup" [--side <left|right>] [--path <rel-path>] [--json]
 sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
 
@@ -273,8 +273,8 @@ sumsync job create "Cloud-Docs" \
 
 # Preview dry-run plan and execute sync (pass --vault / --keyfile on headless vault setups)
 sumsync plan "Cloud-Docs" [--vault <path>] [--keyfile <path>] [--json]
-sumsync sync "Cloud-Docs" [--dry-run] [--vault <path>] [--keyfile <path>] [--json]
-sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--vault <path>] [--keyfile <path>] [--json]
+sumsync sync "Cloud-Docs" [--dry-run] [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
 ```
 
 - **Endpoint URI Grammar (`EndpointConfig::OneDrive`):**

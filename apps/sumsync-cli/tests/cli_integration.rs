@@ -2411,3 +2411,56 @@ fn cli_versions_rejects_traversal_symlinks_and_active_locks_or_leases() {
     );
     assert_eq!(fs::read(env.right.join("file.txt")).unwrap(), b"snap-bytes");
 }
+
+#[test]
+fn cli_sync_concurrency_flag_executes_and_rejects_zero() {
+    let env = CliTestEnv::new("sync-concurrency");
+    for i in 0..8 {
+        let path = env.left.join(format!("dir_{i}/file_{i}.txt"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("payload-{i}").as_bytes()).unwrap();
+    }
+
+    let create = env.run(&[
+        "job",
+        "create",
+        "Concurrent-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &env.left_uri(),
+        "--right",
+        &env.right_uri(),
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    // Reject `--concurrency 0` upfront.
+    let bad = env.run(&["sync", "Concurrent-Job", "--concurrency", "0"]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("--concurrency must be >= 1"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // Sync with explicit `--concurrency 4 --json` succeeds cleanly.
+    let ok = env.run(&["sync", "Concurrent-Job", "--concurrency", "4", "--json"]);
+    assert!(
+        ok.status.success(),
+        "sync with --concurrency 4 failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok.stdout).expect("valid json");
+    assert_eq!(parsed["run"]["status"], "completed");
+    assert_eq!(parsed["run"]["counters"]["files_copied"], 8);
+    for i in 0..8 {
+        assert_eq!(
+            fs::read(env.right.join(format!("dir_{i}/file_{i}.txt"))).unwrap(),
+            format!("payload-{i}").as_bytes()
+        );
+    }
+}

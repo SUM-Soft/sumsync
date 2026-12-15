@@ -35,7 +35,16 @@
   ```
 - Retention cleanup runs ONLY after a sync finishes with status `'completed'` and zero errors.
 
-### 8.5 Formal Execution Event Stream (`ExecutionEvent`)
+### 8.5 Bounded Concurrent Stage Execution
+- Independent operations within a stage execute concurrently up to a bounded concurrency limit (`SyncOptions::max_concurrency`, default `4`, validated `>= 1`), strictly preserving:
+  1. **5-stage barrier ordering:** Stage 1 (`PreReplaceDelete` & grouped `ReplaceSubtree + Copy/CreateSymlink`) runs sequentially before Stage 2; Stage 2 completes before Stage 3; Stage 3 before Stage 4; Stage 4 before Stage 5; Stage 5 before Stage 6 metadata-only baseline actions.
+  2. **Stage 2 topological & `Move` safety:** Standalone `CreateDir` operations on a side execute concurrently across independent parents/subtrees via a parent-completion DAG (ensuring every parent completes before its children start), while `Move` operations and grouped (`action_group_id`) operations run sequentially as barriers preserving swap-cycle evacuation and `eTag` transitions.
+  3. **Stage 3 & Stage 4 transfer/delete parallelism:** Independent `Copy` / `CreateSymlink` (Stage 3) and file/symlink `Delete` (Stage 4) operations execute concurrently up to `max_concurrency` while never running two operations sharing the same path/case-folded path or `action_group_id` simultaneously.
+  4. **Stage 5 deepest-first directory delete DAG:** Independent empty directory `Delete` operations run concurrently via a child-completion DAG (ensuring every descendant directory delete finishes before its parent `rmdir` runs).
+  5. **SQLite & memory discipline:** Workers never hold `StateStore` locks across endpoint I/O; snapshot updates, journal completions, `action_group_id` atomic baseline commits, and audit sequencing run on the coordinator as workers finish. At most `max_concurrency` operations are active at once, keeping chunk buffers bounded (`<= 10 MiB` per worker).
+  6. **Lease fencing & cooperative cancellation (I12):** On `LeaseLost`, in-flight workers are aborted and drained immediately without emitting `ActionCompleted` or mutating SQLite; on cooperative cancellation, no new operations are dispatched while in-flight workers clean up temp files / preserve valid unexpired `resumable` sessions before remaining pending ops are marked `aborted`.
+
+### 8.6 Formal Execution Event Stream (`ExecutionEvent`)
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]

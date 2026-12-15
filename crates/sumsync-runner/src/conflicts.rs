@@ -23,8 +23,9 @@ use crate::endpoint_config::EndpointConfig;
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
 use crate::executor::{
-    ConflictExecutionContext, SyncOptions, UploadSessionProtector, build_conflict_audit_events,
-    execute_plan_under_lease, finalize_run_record, format_safety_violation, resolve_job,
+    ConflictExecutionContext, DEFAULT_MAX_CONCURRENCY, SyncOptions, UploadSessionProtector,
+    build_conflict_audit_events, execute_plan_under_lease, finalize_run_record,
+    format_safety_violation, resolve_job,
 };
 use crate::lock::{FencedJobLock, LeaseMonitor, current_unix_ms};
 use crate::planner::{plan_conflict_resolution_from_outcome, plan_endpoints_with_state_fenced};
@@ -118,6 +119,8 @@ pub struct ResolveConflictsOptions {
     pub emitter: EventEmitter,
     /// Optional AEAD envelope protector for `transfer_journal.upload_session_url_enc`.
     pub session_protector: Option<Arc<dyn UploadSessionProtector>>,
+    /// Maximum number of independent sync operations executed concurrently (default: `4`).
+    pub max_concurrency: usize,
 }
 
 impl ResolveConflictsOptions {
@@ -135,6 +138,7 @@ impl ResolveConflictsOptions {
             cancel: CancellationToken::new(),
             emitter: EventEmitter::noop(),
             session_protector: None,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
         }
     }
 
@@ -144,6 +148,11 @@ impl ResolveConflictsOptions {
             return Err(RunnerError::InvalidFlags(
                 "--force-delete-override is interactive-only and cannot be combined with --non-interactive"
                     .to_owned(),
+            ));
+        }
+        if self.max_concurrency == 0 {
+            return Err(RunnerError::InvalidFlags(
+                "max_concurrency (--concurrency) must be >= 1".to_owned(),
             ));
         }
         Ok(())
@@ -162,6 +171,7 @@ impl ResolveConflictsOptions {
             cancel: self.cancel.clone(),
             emitter: self.emitter.clone(),
             session_protector: self.session_protector.clone(),
+            max_concurrency: self.max_concurrency,
         }
     }
 }

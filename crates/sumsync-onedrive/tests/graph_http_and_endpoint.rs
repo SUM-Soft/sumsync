@@ -1194,6 +1194,98 @@ async fn graph_client_retries_truncated_response_body_and_recovers() {
     assert_eq!(sleeper.delays(), vec![Duration::from_millis(50)]);
 }
 
+#[tokio::test]
+async fn graph_client_shared_throttle_coordinator_pauses_sibling_workers_on_429() {
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct GatedSleeper {
+        entered: Notify,
+        release: Notify,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl sumsync_onedrive::Sleeper for GatedSleeper {
+        async fn sleep(&self, _duration: Duration) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+        }
+    }
+
+    let server = MockGraphServer::start().await;
+    // Request 1 hits 429; retry + 2 sibling requests all return 200 OK.
+    server.enqueue(MockResponse::throttled(
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("5"),
+    ));
+    server.enqueue(MockResponse::ok_json(&json!({ "ok": 1 })));
+    server.enqueue(MockResponse::ok_json(&json!({ "ok": 2 })));
+    server.enqueue(MockResponse::ok_json(&json!({ "ok": 3 })));
+
+    let sleeper = Arc::new(GatedSleeper {
+        entered: Notify::new(),
+        release: Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut cfg = GraphClientConfig::with_base_url(server.base_url());
+    cfg.max_concurrent_requests = 4;
+    cfg.max_retries = 2;
+    cfg.max_jitter = Duration::ZERO;
+
+    let client = GraphClient::with_sleeper(
+        cfg,
+        Arc::new(StaticTokenProvider::new(SECRET_TOKEN)),
+        sleeper.clone(),
+    )
+    .expect("build client");
+
+    // Start worker 1 and wait until it receives 429 and enters the shared throttle sleep.
+    let c1 = client.clone();
+    let entered_wait = sleeper.entered.notified();
+    let h1 = tokio::spawn(async move {
+        let _: serde_json::Value = c1.get_json("/me/drive/root", None).await?;
+        Ok::<_, StorageError>(())
+    });
+    entered_wait.await;
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(sleeper.calls.load(Ordering::SeqCst), 1);
+
+    // Spawn two sibling workers while the throttle window is active: they MUST pause before
+    // hitting Graph instead of amplifying 429 pressure.
+    let c2 = client.clone();
+    let c3 = client.clone();
+    let h2 = tokio::spawn(async move {
+        let _: serde_json::Value = c2.get_json("/me/drive/items/a", None).await?;
+        Ok::<_, StorageError>(())
+    });
+    let h3 = tokio::spawn(async move {
+        let _: serde_json::Value = c3.get_json("/me/drive/items/b", None).await?;
+        Ok::<_, StorageError>(())
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        server.request_count(),
+        1,
+        "sibling workers MUST pause while 429 throttle window is active"
+    );
+
+    // Release the throttle sleep -> worker 1 retries and sibling workers 2 & 3 proceed cleanly.
+    sleeper.release.notify_waiters();
+    h1.await.expect("join 1").expect("worker 1 ok");
+    h2.await.expect("join 2").expect("worker 2 ok");
+    h3.await.expect("join 3").expect("worker 3 ok");
+    assert_eq!(server.request_count(), 4);
+    assert_eq!(
+        sleeper.calls.load(Ordering::SeqCst),
+        1,
+        "siblings should resume from coordinator notify without issuing duplicate sleeps"
+    );
+}
+
 fn format_imf_fixdate(unix_secs: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

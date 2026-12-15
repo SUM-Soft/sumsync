@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use sumsync_model::{
-    ContentHash, DeltaItem, EndpointCapabilities, ExpectedEntryState, FileEntry, HashAlgorithm,
-    RelPath, RootInfo, VerifyPolicy,
+    ContentHash, DeltaItem, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry,
+    HashAlgorithm, RelPath, RootInfo, VerifyPolicy,
 };
 
 use crate::error::StorageError;
@@ -86,6 +86,31 @@ pub trait StorageEndpoint: Send + Sync {
 
     /// Recursively creates the directory at `path` and any missing ancestor directories.
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError>;
+
+    /// Recursively creates the directory at `path` and any missing ancestor directories,
+    /// returning the fresh [`FileEntry`] for `path`.
+    ///
+    /// Endpoints whose creation API already returns the created directory's full metadata
+    /// (such as `OneDriveEndpoint`) can override this method to avoid a redundant post-creation
+    /// [`Self::stat`] roundtrip.
+    async fn create_dir_all_with_entry(&self, path: &RelPath) -> Result<FileEntry, StorageError> {
+        self.create_dir_all(path).await?;
+        let entry = self.stat(path).await?.ok_or_else(|| {
+            StorageError::Transient(format!(
+                "created directory '{path}' vanished immediately after create_dir_all"
+            ))
+        })?;
+        if entry.kind != EntryKind::Directory {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "created directory '{path}' was concurrently replaced by {:?}",
+                    entry.kind
+                ),
+            });
+        }
+        Ok(entry)
+    }
 
     /// Conditionally creates or replaces a symbolic link at `path` pointing to `target`.
     async fn create_symlink(

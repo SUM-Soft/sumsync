@@ -186,6 +186,11 @@ pub trait StorageEndpoint: Send + Sync {
 
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError>;
 
+    /// Defaulted helper creating `path` (and missing ancestors) and returning its fresh `FileEntry`.
+    /// Backends whose creation API already returns full metadata (e.g. OneDrive) override this
+    /// to avoid a redundant post-creation `stat()` roundtrip.
+    async fn create_dir_all_with_entry(&self, path: &RelPath) -> Result<FileEntry, StorageError> { ... }
+
     async fn create_symlink(
         &self,
         path: &RelPath,
