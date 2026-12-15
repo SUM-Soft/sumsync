@@ -47,7 +47,8 @@ pub struct RootPlatformInfo {
     pub emit_file_ids: bool,
     pub root_fingerprint: String,
     /// `true` when the volume has mount- or volume-dependent case sensitivity that should be
-    /// dynamically probed in `LocalEndpoint::probe_root` (macOS APFS / native volumes).
+    /// dynamically probed in `LocalEndpoint::probe_root` (macOS APFS volumes; non-native or
+    /// unknown Linux `statfs.f_type` mounts such as `9p`, `cifs`, `ntfs3`, and FUSE).
     pub needs_case_sensitivity_probe: bool,
     /// `true` when OS volume flags already indicate a read-only mount.
     pub is_read_only_mount: bool,
@@ -57,9 +58,33 @@ pub struct RootPlatformInfo {
     pub root_volume_serial: Option<u64>,
 }
 
-/// Classifies a Linux `statfs.f_type` magic number into `(optional_label, is_fat_or_exfat)`.
+/// Case-sensitivity classification of a Linux `statfs.f_type` mount.
+///
+/// Only the known native POSIX case-sensitive filesystems keep the zero-probe fast path;
+/// everything else (network/virtualized mounts and unrecognized magics) is mount-dependent
+/// and must be probed dynamically so case-insensitive mounts never masquerade as
+/// case-sensitive (issue #89, invariants I1/I6).
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const fn classify_linux_fs_magic(f_type: u64) -> (Option<&'static str>, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxFsCaseClass {
+    /// Definitively case-insensitive (`vfat` / `exfat`): static `fat32_usb` capabilities,
+    /// no probe needed.
+    FatOrExFat,
+    /// Known native POSIX case-sensitive filesystems: zero-probe `linux_ext4` fast path.
+    NativeCaseSensitive,
+    /// Mount-dependent or unknown (`9p`, `cifs`/`smb`/`smb2`, `ntfs`/`ntfs3`, FUSE,
+    /// unrecognized magics, failed `statfs`): case sensitivity depends on the server or
+    /// mount options (e.g. CIFS `casesensitive`, ntfs3 `casesensitive=1`), so start on
+    /// conservative `CaseFoldingMode::UnicodeFull` capabilities and probe dynamically in
+    /// `LocalEndpoint::probe_root`.
+    MountDependent,
+}
+
+/// Classifies a Linux `statfs.f_type` magic number into `(optional_label, case_class)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn classify_linux_fs_magic(
+    f_type: u64,
+) -> (Option<&'static str>, LinuxFsCaseClass) {
     const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
     const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
     const EXT4_SUPER_MAGIC: u64 = 0xef53;
@@ -68,17 +93,51 @@ pub(crate) const fn classify_linux_fs_magic(f_type: u64) -> (Option<&'static str
     const TMPFS_MAGIC: u64 = 0x0102_1994;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
     const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+    // Mount-dependent network/virtualized filesystems whose case sensitivity depends on the
+    // server or mount options rather than the magic alone.
+    const V9FS_SUPER_MAGIC: u64 = 0x0102_1997;
+    const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+    const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+    const SMB_SUPER_MAGIC: u64 = 0x517b;
+    const NTFS_SUPER_MAGIC: u64 = 0x5346_544e;
+    const NTFS3_SUPER_MAGIC: u64 = 0x7366_746e;
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
     match f_type {
-        MSDOS_SUPER_MAGIC => (Some("vfat"), true),
-        EXFAT_SUPER_MAGIC => (Some("exfat"), true),
-        EXT4_SUPER_MAGIC => (Some("ext4"), false),
-        BTRFS_SUPER_MAGIC => (Some("btrfs"), false),
-        XFS_SUPER_MAGIC => (Some("xfs"), false),
-        TMPFS_MAGIC => (Some("tmpfs"), false),
-        OVERLAYFS_SUPER_MAGIC => (Some("overlayfs"), false),
-        ZFS_SUPER_MAGIC => (Some("zfs"), false),
-        _ => (None, false),
+        MSDOS_SUPER_MAGIC => (Some("vfat"), LinuxFsCaseClass::FatOrExFat),
+        EXFAT_SUPER_MAGIC => (Some("exfat"), LinuxFsCaseClass::FatOrExFat),
+        EXT4_SUPER_MAGIC => (Some("ext4"), LinuxFsCaseClass::NativeCaseSensitive),
+        BTRFS_SUPER_MAGIC => (Some("btrfs"), LinuxFsCaseClass::NativeCaseSensitive),
+        XFS_SUPER_MAGIC => (Some("xfs"), LinuxFsCaseClass::NativeCaseSensitive),
+        TMPFS_MAGIC => (Some("tmpfs"), LinuxFsCaseClass::NativeCaseSensitive),
+        OVERLAYFS_SUPER_MAGIC => (Some("overlayfs"), LinuxFsCaseClass::NativeCaseSensitive),
+        ZFS_SUPER_MAGIC => (Some("zfs"), LinuxFsCaseClass::NativeCaseSensitive),
+        V9FS_SUPER_MAGIC => (Some("9p"), LinuxFsCaseClass::MountDependent),
+        CIFS_SUPER_MAGIC => (Some("cifs"), LinuxFsCaseClass::MountDependent),
+        SMB2_SUPER_MAGIC => (Some("smb2"), LinuxFsCaseClass::MountDependent),
+        SMB_SUPER_MAGIC => (Some("smb"), LinuxFsCaseClass::MountDependent),
+        NTFS_SUPER_MAGIC => (Some("ntfs"), LinuxFsCaseClass::MountDependent),
+        NTFS3_SUPER_MAGIC => (Some("ntfs3"), LinuxFsCaseClass::MountDependent),
+        FUSE_SUPER_MAGIC => (Some("fuse"), LinuxFsCaseClass::MountDependent),
+        _ => (None, LinuxFsCaseClass::MountDependent),
+    }
+}
+
+/// Maps a Linux filesystem case class to `(capabilities, emit_file_ids, needs_case_sensitivity_probe)`.
+///
+/// `MountDependent` / unknown mounts start on the conservative local POSIX preset
+/// ([`EndpointCapabilities::macos_apfs`]: `UnicodeFull` folding, no case-only rename) so
+/// `LocalEndpoint::probe_root` either narrows to `CaseFoldingMode::None` on case-sensitive
+/// writable volumes or keeps the conservative default when read-only or unprobable
+/// (issue #89).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_root_probe_policy(
+    case_class: LinuxFsCaseClass,
+) -> (EndpointCapabilities, bool, bool) {
+    match case_class {
+        LinuxFsCaseClass::FatOrExFat => (EndpointCapabilities::fat32_usb(), false, false),
+        LinuxFsCaseClass::NativeCaseSensitive => (EndpointCapabilities::linux_ext4(), true, false),
+        LinuxFsCaseClass::MountDependent => (EndpointCapabilities::macos_apfs(), true, true),
     }
 }
 
@@ -323,7 +382,7 @@ mod imp {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     use sumsync_model::EndpointCapabilities;
     use sumsync_model::RelPath;
 
@@ -392,8 +451,8 @@ mod imp {
 
     struct PosixFsInfo {
         fs_label: String,
-        #[cfg(not(target_os = "macos"))]
-        is_fat_or_exfat: bool,
+        #[cfg(target_os = "linux")]
+        linux_case_class: super::LinuxFsCaseClass,
         is_read_only_mount: bool,
     }
 
@@ -456,13 +515,13 @@ mod imp {
             super::classify_macos_fs_name(opt_name)
         };
 
-        #[cfg(not(target_os = "macos"))]
-        let (capabilities, emit_file_ids, needs_case_sensitivity_probe) = if fs_info.is_fat_or_exfat
-        {
-            (EndpointCapabilities::fat32_usb(), false, false)
-        } else {
-            (EndpointCapabilities::linux_ext4(), true, false)
-        };
+        #[cfg(target_os = "linux")]
+        let (capabilities, emit_file_ids, needs_case_sensitivity_probe) =
+            super::linux_root_probe_policy(fs_info.linux_case_class);
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (capabilities, emit_file_ids, needs_case_sensitivity_probe) =
+            (EndpointCapabilities::linux_ext4(), true, false);
 
         let os_tag = if cfg!(target_os = "macos") {
             "macos"
@@ -499,9 +558,11 @@ mod imp {
     #[cfg(target_os = "linux")]
     fn query_posix_fs_info(path: &Path) -> PosixFsInfo {
         let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            // `statfs` input unavailable: fail closed with a mount-dependent classification so
+            // `probe_root` probes case sensitivity instead of assuming case-sensitive (issue #89).
             return PosixFsInfo {
                 fs_label: "unknown".to_owned(),
-                is_fat_or_exfat: false,
+                linux_case_class: super::LinuxFsCaseClass::MountDependent,
                 is_read_only_mount: false,
             };
         };
@@ -510,19 +571,20 @@ mod imp {
         // SAFETY: `c_path` is a valid NUL-terminated path and `buf` is a writable `libc::statfs`.
         let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut buf) };
         if rc != 0 {
+            // Unreadable `statfs`: treat as mount-dependent/unknown and probe dynamically.
             return PosixFsInfo {
                 fs_label: "unknown".to_owned(),
-                is_fat_or_exfat: false,
+                linux_case_class: super::LinuxFsCaseClass::MountDependent,
                 is_read_only_mount: false,
             };
         }
         #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
         let f_type = (buf.f_type as u64) & 0xffff_ffff;
-        let (known_label, is_fat_or_exfat) = super::classify_linux_fs_magic(f_type);
+        let (known_label, case_class) = super::classify_linux_fs_magic(f_type);
         let fs_label = known_label.map_or_else(|| format!("0x{f_type:x}"), ToOwned::to_owned);
         PosixFsInfo {
             fs_label,
-            is_fat_or_exfat,
+            linux_case_class: case_class,
             is_read_only_mount: false,
         }
     }
@@ -574,7 +636,6 @@ mod imp {
     fn query_posix_fs_info(_path: &Path) -> PosixFsInfo {
         PosixFsInfo {
             fs_label: "unix".to_owned(),
-            is_fat_or_exfat: false,
             is_read_only_mount: false,
         }
     }
@@ -2079,15 +2140,77 @@ mod tests {
 
     #[test]
     fn linux_and_macos_filesystem_classification_handles_native_and_fat_exfat() {
+        use super::LinuxFsCaseClass::{FatOrExFat, MountDependent, NativeCaseSensitive};
         use sumsync_model::CaseFoldingMode;
 
-        assert_eq!(classify_linux_fs_magic(0x4d44), (Some("vfat"), true));
-        assert_eq!(classify_linux_fs_magic(0x2011_bab0), (Some("exfat"), true));
-        assert_eq!(classify_linux_fs_magic(0xef53), (Some("ext4"), false));
-        assert_eq!(classify_linux_fs_magic(0x9123_683e), (Some("btrfs"), false));
-        assert_eq!(classify_linux_fs_magic(0x5846_5342), (Some("xfs"), false));
-        assert_eq!(classify_linux_fs_magic(0x0102_1994), (Some("tmpfs"), false));
-        assert_eq!(classify_linux_fs_magic(0xdead_beef), (None, false));
+        // Definitively case-insensitive FAT/exFAT.
+        assert_eq!(classify_linux_fs_magic(0x4d44), (Some("vfat"), FatOrExFat));
+        assert_eq!(
+            classify_linux_fs_magic(0x2011_bab0),
+            (Some("exfat"), FatOrExFat)
+        );
+
+        // Known native POSIX case-sensitive filesystems keep the zero-probe fast path.
+        assert_eq!(
+            classify_linux_fs_magic(0xef53),
+            (Some("ext4"), NativeCaseSensitive)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x9123_683e),
+            (Some("btrfs"), NativeCaseSensitive)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x5846_5342),
+            (Some("xfs"), NativeCaseSensitive)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x0102_1994),
+            (Some("tmpfs"), NativeCaseSensitive)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x794c_7630),
+            (Some("overlayfs"), NativeCaseSensitive)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x2fc1_2fc1),
+            (Some("zfs"), NativeCaseSensitive)
+        );
+
+        // Mount-dependent network/virtualized filesystems (issue #89) must probe dynamically.
+        // NOTE: `9p` magic `0x01021997` differs from `tmpfs` `0x01021994` only in the last
+        // digit — exact matching is essential.
+        assert_eq!(
+            classify_linux_fs_magic(0x0102_1997),
+            (Some("9p"), MountDependent)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0xff53_4d42),
+            (Some("cifs"), MountDependent)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0xfe53_4d42),
+            (Some("smb2"), MountDependent)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x517b),
+            (Some("smb"), MountDependent)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x5346_544e),
+            (Some("ntfs"), MountDependent)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x7366_746e),
+            (Some("ntfs3"), MountDependent)
+        );
+        assert_eq!(
+            classify_linux_fs_magic(0x6573_5546),
+            (Some("fuse"), MountDependent)
+        );
+
+        // Unknown magics and 0 (many kernel drivers report 0) fail closed to probing.
+        assert_eq!(classify_linux_fs_magic(0xdead_beef), (None, MountDependent));
+        assert_eq!(classify_linux_fs_magic(0), (None, MountDependent));
 
         for apfs_like in [Some("apfs"), Some("APFS"), Some("hfs"), None] {
             let (caps, emit_ids, needs_probe) = classify_macos_fs_name(apfs_like);
@@ -2111,6 +2234,39 @@ mod tests {
             assert!(!emit_ids);
             assert!(!needs_probe);
         }
+    }
+
+    #[test]
+    fn linux_root_probe_policy_wires_mount_dependent_classes_to_dynamic_probing() {
+        use super::LinuxFsCaseClass::{FatOrExFat, MountDependent, NativeCaseSensitive};
+        use sumsync_model::CaseFoldingMode;
+
+        // Mount-dependent / unknown -> conservative UnicodeFull capabilities + dynamic probe.
+        let (caps, emit_ids, needs_probe) = linux_root_probe_policy(MountDependent);
+        assert_eq!(caps, EndpointCapabilities::macos_apfs());
+        assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!caps.supports_case_only_rename);
+        assert!(emit_ids);
+        assert!(
+            needs_probe,
+            "mount-dependent mounts MUST probe case sensitivity"
+        );
+
+        // Native case-sensitive -> zero-probe case-sensitive fast path.
+        let (caps, emit_ids, needs_probe) = linux_root_probe_policy(NativeCaseSensitive);
+        assert_eq!(caps, EndpointCapabilities::linux_ext4());
+        assert_eq!(caps.case_folding, CaseFoldingMode::None);
+        assert!(caps.supports_case_only_rename);
+        assert!(emit_ids);
+        assert!(!needs_probe);
+
+        // FAT/exFAT -> static case-insensitive capabilities, no probe.
+        let (caps, emit_ids, needs_probe) = linux_root_probe_policy(FatOrExFat);
+        assert_eq!(caps, EndpointCapabilities::fat32_usb());
+        assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeSimple);
+        assert!(!caps.supports_case_only_rename);
+        assert!(!emit_ids);
+        assert!(!needs_probe);
     }
 
     #[test]
