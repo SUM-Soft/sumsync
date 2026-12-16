@@ -94,8 +94,10 @@ pub enum RunnerError {
     #[error("invalid endpoint URI '{uri}': {reason}")]
     InvalidEndpointUri { uri: String, reason: String },
 
-    /// Endpoint scheme or kind is not supported in this build.
-    #[error("unsupported endpoint '{0}' (v0.1 supports local:// endpoints only)")]
+    /// Endpoint scheme or kind is not supported in this build. The message carries the
+    /// context-specific detail (offending scheme/URI, supported alternatives, or workaround
+    /// hints); this variant adds no build-scoped claims of its own.
+    #[error("unsupported endpoint: {0}")]
     UnsupportedEndpoint(String),
 
     /// Execution was blocked by one or more run-level safety violations or run-blocking issues.
