@@ -84,7 +84,9 @@ impl EndpointConfig {
             if scheme.eq_ignore_ascii_case("onedrive") {
                 return parse_onedrive_uri(uri, rest);
             }
-            return Err(RunnerError::UnsupportedEndpoint(format!("{scheme}://")));
+            return Err(RunnerError::UnsupportedEndpoint(format!(
+                "scheme '{scheme}://' (supported schemes: local, onedrive)"
+            )));
         }
 
         Ok(Self::Local {
@@ -160,7 +162,7 @@ impl EndpointConfig {
                 Ok(Arc::new(ep))
             }
             Self::OneDrive { .. } => Err(RunnerError::UnsupportedEndpoint(
-                "onedrive:// endpoints require constructing OneDriveEndpoint via sumsync-onedrive"
+                "onedrive:// endpoints must be constructed via sumsync-onedrive's OneDriveEndpoint (the runner does not depend on sumsync-onedrive)"
                     .to_owned(),
             )),
         }

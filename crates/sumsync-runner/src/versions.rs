@@ -221,9 +221,12 @@ pub fn list_job_versions(
             Side::Right => &right_cfg,
         };
         let local_root = cfg.local_path().ok_or_else(|| {
-            RunnerError::UnsupportedEndpoint(format!(
-                "version listing requires local endpoints (got {})",
-                cfg.display_uri()
+            RunnerError::UnsupportedEndpoint(mixed_endpoint_unsupported_message(
+                "listing",
+                side,
+                &cfg.display_uri(),
+                &left_cfg,
+                &right_cfg,
             ))
         })?;
         let side_snaps =
@@ -358,9 +361,12 @@ pub async fn restore_job_version(
         let local_root = cfg
             .local_path()
             .ok_or_else(|| {
-                RunnerError::UnsupportedEndpoint(format!(
-                    "version restore requires local endpoints (got {})",
-                    cfg.display_uri()
+                RunnerError::UnsupportedEndpoint(mixed_endpoint_unsupported_message(
+                    "restore",
+                    side,
+                    &cfg.display_uri(),
+                    &left_cfg,
+                    &right_cfg,
                 ))
             })?
             .to_path_buf();
@@ -402,7 +408,12 @@ pub async fn restore_job_version(
     };
     let target_local_root = target_cfg
         .local_path()
-        .ok_or_else(|| RunnerError::UnsupportedEndpoint(target_cfg.display_uri()))?
+        .ok_or_else(|| {
+            RunnerError::UnsupportedEndpoint(format!(
+                "cannot restore to '{}' (version restore requires local endpoints)",
+                target_cfg.display_uri()
+            ))
+        })?
         .to_path_buf();
 
     // Always instantiate restore endpoints with `SymlinkPolicy::Skip` (strict no-follow) regardless
@@ -1271,6 +1282,44 @@ const fn side_rank(side: Side) -> u8 {
     }
 }
 
+/// Lowercase CLI flag form of a side (matches `--side <left|right>`).
+const fn side_flag(side: Side) -> &'static str {
+    match side {
+        Side::Left => "left",
+        Side::Right => "right",
+    }
+}
+
+/// Fail-closed message for `versions list`/`restore` when the scanned endpoint side is not a
+/// local endpoint (`docs/specs/cli.md` §11.4 "Mixed local/remote endpoint jobs"). Suggests
+/// `--side <left|right>` when the opposite side is local so users can restrict the operation to
+/// the local side; never silently skips the remote side (which could mislead users into thinking
+/// remote-side snapshots do not exist).
+fn mixed_endpoint_unsupported_message(
+    operation: &str,
+    side: Side,
+    offending_uri: &str,
+    left_cfg: &EndpointConfig,
+    right_cfg: &EndpointConfig,
+) -> String {
+    let other_is_local = match side {
+        Side::Left => right_cfg.local_path().is_some(),
+        Side::Right => left_cfg.local_path().is_some(),
+    };
+    if other_is_local {
+        format!(
+            "version {operation} requires local endpoints (side '{}' is '{offending_uri}', which is remote); rerun with --side {} to restrict {operation} to the local side",
+            side_flag(side),
+            side_flag(side.other())
+        )
+    } else {
+        format!(
+            "version {operation} requires local endpoints (side '{}' is '{offending_uri}', which is remote, and the opposite side is remote too)",
+            side_flag(side),
+        )
+    }
+}
+
 fn sides_to_scan(filter: Option<Side>) -> Vec<Side> {
     match filter {
         Some(side) => vec![side],
@@ -2130,5 +2179,52 @@ fn system_time_to_mtime_ms(st: SystemTime) -> i64 {
             let mag = whole_ms.saturating_add(extra);
             i64::try_from(mag).map_or(i64::MIN, i64::saturating_neg)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_flag_matches_cli_flag_form() {
+        assert_eq!(side_flag(Side::Left), "left");
+        assert_eq!(side_flag(Side::Right), "right");
+    }
+
+    #[test]
+    fn mixed_endpoint_message_suggests_local_side_when_opposite_is_local() {
+        let left = EndpointConfig::local("/srv/data");
+        let right = EndpointConfig::onedrive("home", None);
+
+        let listing_msg = mixed_endpoint_unsupported_message(
+            "listing",
+            Side::Right,
+            &right.display_uri(),
+            &left,
+            &right,
+        );
+        assert!(listing_msg.contains("version listing requires local endpoints"));
+        assert!(listing_msg.contains("side 'right' is 'onedrive://home', which is remote"));
+        assert!(listing_msg.contains("rerun with --side left"));
+        assert!(listing_msg.contains("restrict listing to the local side"));
+    }
+
+    #[test]
+    fn mixed_endpoint_message_omits_hint_when_both_sides_remote() {
+        let left = EndpointConfig::onedrive("acct-a", None);
+        let right = EndpointConfig::onedrive("acct-b", Some(RelPath::new("Docs").unwrap()));
+
+        let msg = mixed_endpoint_unsupported_message(
+            "restore",
+            Side::Left,
+            &left.display_uri(),
+            &left,
+            &right,
+        );
+        assert!(msg.contains("version restore requires local endpoints"));
+        assert!(msg.contains("side 'left' is 'onedrive://acct-a', which is remote"));
+        assert!(msg.contains("the opposite side is remote too"));
+        assert!(!msg.contains("--side"));
     }
 }
