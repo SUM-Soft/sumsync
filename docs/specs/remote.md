@@ -1,17 +1,26 @@
 # SumSync Spec — NAS & Cloud Backends (`sumsync-remote`)
 
 > **Parent Index:** [docs/SPEC.md](../SPEC.md) (`SPEC.md` v0.3.3, Step 8 / `v0.4`)  
-> **Scope & Context:** Depends on `sumsync-model` and `sumsync-storage` (NEVER `sumsync-state`); see [`storage.md`](storage.md), [`runner.md`](runner.md), and [`security.md`](security.md)
+> **Scope & Context:** Depends on `sumsync-model` and `sumsync-storage` (NEVER `sumsync-state`); see [`storage.md`](storage.md), [`runner.md`](runner.md), [`security.md`](security.md), and [`cli.md`](cli.md)
 
 ---
 
 ## Status
 
-Target release: **`v0.4` (Step 8)** — detailed protocol contracts for `SFTP`, `WebDAV`, `S3`, and `SMB2/3` will be authored here before implementation begins.
+Normative specification for **`v0.4` (Step 8)** covering pure-Rust NAS & cloud storage backends: **`SFTP`**, **`WebDAV`**, **`S3`**, and **`SMB2/3`**.
 
-## Verified Pure-Rust Crate & MSRV 1.85 Matrix
+---
 
-Verified with `edition = "2024"` / Cargo resolver 3 (`rust-version = "1.85"`) and zero C/TLS system dependencies (`openssl-sys`, `native-tls`, `aws-lc-sys`, `libssh2`, `libsmbclient`):
+## 8.1 Architecture, Strict DAG & Verified Pure-Rust Crate Matrix
+
+1. **Strict Dependency Isolation (Enforced by `.github/scripts/check-dag.sh`):**
+   - `crates/sumsync-remote` depends ONLY on `sumsync-model` and `sumsync-storage` within the workspace — **NEVER** `sumsync-state`, `sumsync-engine`, `sumsync-runner`, or `sumsync-onedrive`.
+   - Once scaffolded in Step 8a, `.github/scripts/check-dag.sh` MUST enforce:
+     - `check_no_state_dep "sumsync-remote" "true"`
+     - `check_workspace_dep_allowlist "sumsync-remote" "sumsync-remote|sumsync-model|sumsync-storage" ...`
+     - `check_pure_rust_tls "sumsync-remote"` (rejecting `openssl-sys`, `native-tls`, `tokio-native-tls`, `hyper-tls`) PLUS zero `aws-lc-sys`, `libssh2-sys`, or `pavao` (`libsmbclient`) C dependencies.
+2. **Verified Pure-Rust Crate & MSRV 1.85 Matrix:**
+   Verified together with `edition = "2024"` / Cargo resolver 3 (`rust-version = "1.85"`) with zero higher-MSRV transitive crates and zero C/OpenSSL/`aws-lc-sys` dependencies:
 
 | Protocol | Crate(s) | MSRV 1.85 Baseline | Required Feature Hygiene |
 |---|---|---|---|
@@ -19,16 +28,244 @@ Verified with `edition = "2024"` / Cargo resolver 3 (`rust-version = "1.85"`) an
 | **S3 & WebDAV** | `opendal` + `rustls` | `opendal 0.57` + `rustls 0.23` | `opendal`: `default-features = false, features = ["reqwest-rustls-no-provider-tls", "executors-tokio", "services-s3", "services-webdav"]` paired with `rustls` `ring` provider (avoids `aws-lc-rs`) |
 | **SMB2/3** | `smb2` | `smb2 0.34` (`0.34.1`) | Default `tokio` feature; 100% pure Rust with zero OpenSSL/SSPI dependencies |
 
-*(Note: newer upstream releases such as `russh 0.66+` / `smb2 0.44+` / `opendal 0.60+` require Rust 1.89–1.95; the baseline above preserves workspace MSRV 1.85 cleanly without forcing an MSRV bump.)*
+*(Note: newer upstream releases such as `russh 0.66+`, `smb2 0.44+`, and `opendal 0.60+` require Rust 1.89–1.95; this baseline preserves workspace MSRV 1.85 cleanly without forcing an MSRV bump.)*
 
-## Baseline Constraints (Already Normative)
+3. **Crate Module Layout (`crates/sumsync-remote/src/`):**
+   - `lib.rs` — public exports, `#![forbid(unsafe_code)]`, crate-level error/config re-exports.
+   - `common.rs` — profile name & URI validation, dynamic case-sensitivity & atomicity probing helpers, NFC/raw path normalization & collision detection, system-folder filtering, bounded retry/timeout helpers.
+   - `sftp.rs` — `SftpEndpoint` (`StorageEndpoint`), `known_hosts` verifier, pooled/reconnecting SFTP channel.
+   - `webdav.rs` — `WebDavEndpoint` (`StorageEndpoint`) over `opendal` `services-webdav`.
+   - `s3.rs` — `S3Endpoint` (`StorageEndpoint`) over `opendal` `services-s3`.
+   - `smb.rs` — `SmbEndpoint` (`StorageEndpoint`) over `smb2`.
 
-1. **100% Pure Rust Dependencies ([`../SPEC.md` §1, §2.2](../SPEC.md#22-strict-dependency-dag-enforced-by-code-review--ci)):**
-   - Pure-Rust clients only (`smb2`, `russh`/`russh-sftp`, `opendal`, `rustls` with `ring`, `secrecy`) — no external C/Go system libraries (`libsmbclient`, `libssh2`, OpenSSL, `aws-lc-sys`).
-   - MUST NOT depend on `sumsync-state`; credentials use the shared `SecretStore` trait in [`storage.md`](storage.md) and rules in [`security.md`](security.md).
-2. **Case Folding & Probing ([`storage.md`](storage.md)):**
-   - Server-dependent remote endpoints (`SMB NAS`, `SFTP`, `WebDAV`) default conservatively to `CaseFoldingMode::UnicodeFull`, with `probe_root` dynamically probing case sensitivity when writable and falling back conservatively to `UnicodeFull` if unavailable.
-3. **Atomicity & Non-Atomic Overwrite Guards ([`runner.md` §8.1](runner.md#81-backend-atomicity-matrix)):**
-   - **S3:** `PutObject` / Multipart `CompleteMultipartUpload` (`supports_atomic_rename = true`); abort incomplete multipart uploads on failure.
-   - **SMB2/3:** `.sumsync.tmp.<job8>.<op_id>` -> `FileRenameInformation(ReplaceIfExists)` (`supports_atomic_rename = true`); fall back to versioning-before-overwrite if server rejects atomic replace.
-   - **SFTP / WebDAV:** Dynamically probe atomic replace (`posix-rename@openssh.com` / `PUT` temp + `MOVE Overwrite: T`); when unsupported, set `supports_atomic_rename = false` so the planner enforces versioning or explicit `allow_non_atomic_overwrite` + Case C crash recovery.
+---
+
+## 8.2 Endpoint URI Grammar, Non-Secret Profiles & Credential Storage
+
+### 8.2.1 Zero-Secret URI Grammar & `EndpointConfig`
+
+Per [`security.md`](security.md) §9.1, **ZERO credentials, passwords, access keys, or host secrets may ever appear in endpoint URIs, CLI flags persisted into jobs, or SQLite `jobs.{left,right}_endpoint_json` rows.**
+
+- **URI Grammar (`sumsync job create --left/--right`):**
+  - `sftp://<profile>[/<root_path>]` -> `EndpointConfig::Sftp { profile, root_path }`
+  - `webdav://<profile>[/<root_path>]` -> `EndpointConfig::WebDav { profile, root_path }`
+  - `s3://<profile>[/<root_path>]` -> `EndpointConfig::S3 { profile, root_path }`
+  - `smb://<profile>[/<root_path>]` -> `EndpointConfig::Smb { profile, root_path }`
+- **Strict Validation (Fail Closed):**
+  - `<profile>` MUST be a non-empty identifier matching `[A-Za-z0-9._-]{1,64}` (no `@`, `:`, `/`, `\`, whitespace, query `?`, or fragment `#`). Any URI containing embedded credentials (e.g. `sftp://user:pass@host/...`) MUST be rejected upfront with an actionable hint pointing to `sumsync remote add`.
+  - `<root_path>` (optional) is validated and NFC-normalized via `RelPath::new` (rejecting `.`, `..`, NUL, empty segments, and reserved system paths).
+  - `sumsync job create` validates that `<profile>` exists in `<state_dir>/remotes.json` AND matches the URI scheme's protocol before persisting the job row.
+
+### 8.2.2 Non-Secret Profile Registry (`<state_dir>/remotes.json`)
+
+Non-secret connection metadata is stored atomically in owner-only `<state_dir>/remotes.json` (`0600` on Unix; protected owner-only DACL on Windows, using the same `create_new_owner_only_file_handle` + atomic rename pattern as `accounts.json`), keeping `accounts.json` (OAuth accounts) 100% backward-compatible:
+
+```json
+{
+  "version": 1,
+  "remotes": [
+    {
+      "name": "home-nas",
+      "protocol": "sftp",
+      "secret_backend": "os-keyring",
+      "created_at_ms": 1766000000000,
+      "config": {
+        "host": "nas.local",
+        "port": 22,
+        "username": "backup",
+        "base_path": "/volume1/sync",
+        "auth_method": "key_file",
+        "private_key_path": "/home/user/.ssh/id_ed25519",
+        "known_hosts_policy": "strict"
+      }
+    }
+  ]
+}
+```
+
+Per-protocol non-secret fields:
+
+| Protocol | Non-Secret Fields in `remotes.json` | Secret Keys in `SecretStore` (NEVER in JSON/SQLite/logs) |
+|---|---|---|
+| **SFTP** | `host`, `port` (default `22`), `username`, `base_path`, `auth_method` (`key_file` \| `ssh_agent` \| `password`), `private_key_path` (path only), `known_hosts_policy` (`strict` default \| `accept_new`), `known_hosts_path` (optional; defaults to `<state_dir>/known_hosts`) | `sumsync:remote:sftp:password:v1:<name>` (when `password`), `sumsync:remote:sftp:key_passphrase:v1:<name>` (optional encrypted key passphrase) |
+| **WebDAV** | `endpoint_url` (`https://` required by default; loopback `http://` or explicit `--allow-insecure-http` for LAN/CI), `username` (optional for anonymous/tokenless test endpoints), `base_path`, `allow_insecure_http` (`bool`, default `false`) | `sumsync:remote:webdav:password:v1:<name>` |
+| **S3** | `endpoint_url` (optional for AWS; required for MinIO/R2/B2/Garage/Hetzner), `region`, `bucket`, `base_prefix` (optional), `access_key_id` (non-secret identifier), `path_style` (`bool`, default `false` for AWS / auto or opt-in for S3-compatible), `allow_insecure_http` (`bool`, default `false`) | `sumsync:remote:s3:secret_access_key:v1:<name>` |
+| **SMB2/3** | `host`, `port` (default `445`), `share`, `domain` (optional), `username`, `base_path`, `require_encryption` (`bool`, default `false`), `require_signing` (`bool`, default `true`) | `sumsync:remote:smb:password:v1:<name>` |
+
+All secrets are wrapped in `secrecy::SecretString` in memory, persisted exclusively via the active `SecretStore` (`OsKeyringSecretStore` on desktop or `EncryptedFileSecretStore` via `--keyfile` / `$SUMSYNC_KEYFILE` / `$CREDENTIALS_DIRECTORY/sumsync-vault-key` on headless systems), and NEVER echoed to stdout, stderr, logs, or error strings.
+
+### 8.2.3 CLI Surface (`sumsync remote`)
+
+```bash
+# Configure non-secret profile + store secret via interactive hidden prompt or --password-stdin / --secret-stdin
+sumsync remote add sftp   --name <name> --host <host> [--port 22] --user <user> [--base-path <path>] [--key <path> | --agent | --password-stdin] [--accept-new-host-key] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add webdav --name <name> --url <https://...> [--user <user>] [--base-path <path>] [--allow-insecure-http] [--password-stdin] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add s3     --name <name> --bucket <bucket> --region <region> [--endpoint <https://...>] [--base-prefix <prefix>] --access-key-id <id> [--path-style] [--allow-insecure-http] [--secret-stdin] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add smb    --name <name> --host <host> [--port 445] --share <share> --user <user> [--domain <domain>] [--base-path <path>] [--require-encryption] [--no-require-signing] [--password-stdin] [--vault <path>] [--keyfile <path>] [--json]
+
+# Inspect, connectivity/capability probe, and delete profiles
+sumsync remote list   [--protocol <sftp|webdav|s3|smb>] [--json]
+sumsync remote show   <name> [--json]
+sumsync remote test   <name> [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote remove <name> [--vault <path>] [--keyfile <path>] [--json]
+```
+
+- **No CLI-Argument Secrets:** Passwords and secret keys MUST NEVER be accepted as plain `--password <value>` CLI arguments (which leak via `ps` / shell history). Accept them ONLY via interactive hidden TTY prompt or `--password-stdin` / `--secret-stdin` (piped stdin for automation).
+- **`sumsync remote test <name>`:** Opens the endpoint, runs `probe_root()`, and reports root reachability, probed `CaseFoldingMode`, probed `supports_atomic_rename`, `preserves_mtime`, `supports_server_side_move`, `supports_dir_move`, and `supports_symlinks` (with zero secrets in output).
+- **`sumsync remote remove <name>`:** Deletes secrets from the active `SecretStore` and atomically removes the profile from `remotes.json` (fails closed if any existing job references `<name>`, unless `--force` is passed).
+
+---
+
+## 8.3 Cross-Protocol Safety Contracts
+
+Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants **I1–I8, I10–I12** hold identically for Local ↔ Remote and Remote ↔ Remote jobs:
+
+### 8.3.1 Dynamic Case-Sensitivity Probing (`probe_root`)
+
+- **S3:** Always `CaseFoldingMode::None` (`supports_case_only_rename: true`) — S3 keys are strictly byte/UTF-8 case-sensitive; no write probe is needed.
+- **SFTP, WebDAV, SMB2/3 (Server-Dependent Filesystems):**
+  1. Start conservatively from `CaseFoldingMode::UnicodeFull` (`supports_case_only_rename: false`).
+  2. During `probe_root()`, if the remote root is writable, execute the shared two-file case probe using job-scoped reserved temp names inside the root:
+     - `.sumsync.tmp.<job8>.caseprobe-a` (marker content `"a"`)
+     - `.sumsync.tmp.<job8>.caseprobe-A` (marker content `"A"`)
+  3. Re-read `.sumsync.tmp.<job8>.caseprobe-a` (and verify existence of both entries):
+     - If `.sumsync.tmp.<job8>.caseprobe-a` still contains `"a"` AND both entries exist distinctly -> narrow runtime capabilities to `CaseFoldingMode::None`, `supports_case_only_rename = true`.
+     - If `.sumsync.tmp.<job8>.caseprobe-a` was overwritten with `"A"` or creation aliased -> retain `CaseFoldingMode::UnicodeFull`, `supports_case_only_rename = false`.
+  4. **Mandatory cleanup:** Always remove both probe files in a `finally`-style cleanup block before returning from `probe_root()`, even on error.
+  5. **Fail-safe fallback:** On read-only mounts, permission denials, or any probe I/O error, retain `CaseFoldingMode::UnicodeFull` (`supports_case_only_rename: false`) so post-plan `CaseCollision` checks remain strictly sound (**I6**).
+
+### 8.3.2 Dynamic Atomicity Probing (`supports_atomic_rename`)
+
+| Backend | Initial Value | Dynamic Probe / Behavior | Non-Atomic Fallback (**I4**) |
+|---|---|---|---|
+| **S3** | `true` | Natively atomic `PutObject` / `CompleteMultipartUpload` | Abort incomplete multipart uploads on error/cancel |
+| **SMB2/3** | `true` | `.sumsync.tmp.<job8>.<op_id>` -> `FileRenameInformation(ReplaceIfExists)`; downgrade to `false` if probe/server rejects atomic replace | Planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
+| **SFTP** | `false` | Inspect SFTP v3 server extensions during handshake: set `true` ONLY when `posix-rename@openssh.com` is advertised | When `false`, planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
+| **WebDAV** | `false` | During writable `probe_root()`, create two temp probe files and issue `MOVE` with `Overwrite: T`: set `true` ONLY if server atomically replaces destination (`204 No Content`/`201 Created`) and destination contains source marker | When `false`, planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
+
+### 8.3.3 Scan Correctness, NFC Collisions & System-Folder Skipping
+
+- **NFC Normalization & Collisions:** Normalize every scanned path segment to Unicode NFC (`RelPath::new`). If two sibling entries in the same directory normalize to the same NFC `RelPath`, emit `ScanIssue::NormalizationCollision` and omit **both** colliding entries from `EndpointSnapshot.entries` (never guessing between colliding siblings).
+- **Unreadable Subtree Barriers (**I10**):** If listing a subdirectory returns permission denied, emit `ScanIssue::PermissionDenied { path, is_directory: true, .. }` and continue scanning sibling directories without deleting protected descendants.
+- **System Exclusion Skipping (Consistency with `LocalEndpoint` & #90):** Skip traversing the configured `<version_folder>` (default `.sumsync-versions`) and omit reserved temp prefixes (`.sumsync.tmp.*`, `.sumsync.case.*`, `.sumsync.swap.*`) during `scan()` so snapshot files never inflate `ScanProgress.entries_scanned` or scan runtime.
+- **Root Availability (**I8**):** Unreachable hosts, DNS/TLS/auth failures, or missing remote root directories/shares/buckets MUST return `StorageError::RootUnavailable` or `StorageError::PermissionDenied` — NEVER an empty `EndpointSnapshot`.
+
+### 8.3.4 Two-Sided TOCTOU, Verification & Temp Hygiene
+
+- **Streaming & Memory Budget:** Stream uploads and downloads in bounded chunks (`<= 10 MiB` per worker); NEVER buffer whole files in RAM (except S3 single-part threshold `<= 5 MiB` / multipart part buffer `8 MiB`).
+- **`PreCommitHook` (`before_commit`):** Every `write_stream` computes streaming `Blake3` while reading `stream`, invokes `before_commit` strictly **after source EOF and BEFORE final target commit** (`posix-rename` / `MOVE` / `FileRenameInformation` / `CompleteMultipartUpload` or `PutObject`). On `before_commit` error (`SkippedConcurrentModification`), delete temp file or abort multipart upload and leave target untouched (**I12**).
+- **`VerifyPolicy` Semantics:**
+  - `supported_hashes` defaults to `Vec::new()` (empty) on SFTP, WebDAV, S3, and SMB2/3 because none provide a standardized server-side cryptographic hash over metadata listing — avoiding O(N) full-file downloads on every `HashIfAvailable` scan.
+  - `VerifyPolicy::StreamHash` (default): computes streaming `Blake3` on transferred bytes, asserts `bytes_written == total_size`, and populates `WriteReceipt.verified_hash`.
+  - `VerifyPolicy::VerifyReadBack`: for temp-based backends (`SFTP`, `SMB2/3`, `WebDAV` atomic), reads back `.sumsync.tmp.<job8>.<op_id>` via `compute_temp_hash` and compares against `before_commit`'s source `Blake3` hash **BEFORE** renaming; for `S3` (and non-atomic writes), reads back target via `compute_hash` and returns `StorageError::VerificationMismatch` on mismatch without advancing baseline.
+- **Job-Scoped Temp Cleanup:** `cleanup_temp_files` removes ONLY `.sumsync.tmp.<job8>.*` partial temp files (never `.sumsync.swap.*` or `.sumsync.case.*`, which belong exclusively to Startup Reconciliation).
+
+### 8.3.5 Canonical Error Mapping Matrix
+
+| Remote Failure Condition | `StorageError` Variant |
+|---|---|
+| Host unreachable, DNS failure, missing share/bucket/root dir | `RootUnavailable` |
+| Auth failure, invalid/mismatched SSH host key, HTTP `401`/`403`, SMB `STATUS_ACCESS_DENIED` / `STATUS_LOGON_FAILURE` | `PermissionDenied` |
+| HTTP `412 Precondition Failed`, `expected_target` / `expected_source` mismatch, unexpected existing file on no-clobber | `PreconditionFailed` |
+| HTTP `423 Locked` (WebDAV), SMB `STATUS_SHARING_VIOLATION` / `STATUS_LOCK_CONFLICT` | `TargetLocked` |
+| HTTP `429 Too Many Requests` / `503 Service Unavailable` (honoring `Retry-After`) | `Throttled { retry_after_secs }` |
+| TCP reset, timeout, TLS/SSH disconnect, HTTP `500`/`502`/`504`, SFTP channel EOF | `Transient` |
+| Hash mismatch on `VerifyReadBack`, byte-count mismatch | `VerificationMismatch` |
+| Unsupported symlink / unsupported operation | `Unsupported` |
+| Invalid path/config, HTTP `400`/`405`/`413` | `Permanent` |
+
+---
+
+## 8.4 Protocol-Specific Contracts
+
+### 8.4.1 SFTP (`sumsync-remote::sftp` — `russh 0.55` + `russh-sftp 3.0`)
+
+- **Host-Key Verification (Security-Critical):**
+  - Default `known_hosts_policy = strict`: validates server host key against OpenSSH-format `<state_dir>/known_hosts` (or configured path) before authenticating. Unknown hosts fail closed with `StorageError::PermissionDenied` showing the SHA-256 fingerprint and instructing the user to verify and re-run with `--accept-new-host-key` (or add to `known_hosts`).
+  - `accept_new`: pins previously unseen host keys atomically into owner-only `<state_dir>/known_hosts` on first connection; a **changed** host key ALWAYS fails closed with a loud MITM mismatch error.
+- **Authentication:**
+  - `key_file`: loads OpenSSH/PEM private key (Ed25519, ECDSA, RSA); if encrypted, retrieves passphrase from `SecretStore` (`sumsync:remote:sftp:key_passphrase:v1:<name>`).
+  - `ssh_agent`: authenticates via local OpenSSH agent (`SSH_AUTH_SOCK` on Unix, OpenSSH named pipe / Pageant on Windows).
+  - `password`: retrieves password from `SecretStore` (`sumsync:remote:sftp:password:v1:<name>`).
+- **Capabilities:**
+  - `case_folding`: starts `UnicodeFull`, dynamically probed in `probe_root()`.
+  - `supports_atomic_rename`: `true` iff `posix-rename@openssh.com` is advertised; else `false`.
+  - `supports_server_side_move = true`, `supports_dir_move = true`, `preserves_mtime = true` (`SETSTAT`), `mtime_granularity_ms = 1_000`, `supports_symlinks = true` (enforcing `SymlinkPolicy` + root containment on `Follow`), `supports_delta_scan = false`, `preferred_hash = None`, `supported_hashes = []`.
+- **Operations & Concurrency:**
+  - Writes to `.sumsync.tmp.<job8>.<op_id>` -> flush -> `setstat(mtime)` -> `before_commit` -> optional `VerifyReadBack` -> `posix-rename@openssh.com` (atomic) or non-atomic delete+rename ONLY when `supports_atomic_rename == false` and caller/planner has already versioned or authorized overwrite.
+  - `move_entry_if_unchanged`: verifies `expected_source` and `expected_target` via `lstat`; refuses to clobber an occupied target when `expected_target.exists == false` (standard SFTP v3 `RENAME` fails on existing destination; when using `posix-rename`, MUST guard `expected_target.exists == false` explicitly via pre-check + versioning).
+  - Bounded SFTP session pool (matching `max_concurrency`, default `<= 4` channels/sessions) with transparent reconnect on idle channel drop.
+
+### 8.4.2 WebDAV (`sumsync-remote::webdav` — `opendal 0.57` `services-webdav` + `rustls` `ring`)
+
+- **TLS & Transport:** Uses `opendal` `reqwest-rustls-no-provider-tls` with `rustls` `ring` provider. Rejects plain `http://` unless host is loopback (`127.0.0.1` / `localhost` / `::1`) or `allow_insecure_http = true` was explicitly configured.
+- **Capabilities:**
+  - Starts from `EndpointCapabilities::non_atomic_webdav()` (`CaseFoldingMode::UnicodeFull`, `supports_atomic_rename = false`, `preserves_mtime = false`, `supports_server_side_move = true`, `supports_dir_move = true`, `supports_symlinks = false`, `mtime_granularity_ms = 1_000`, `preferred_hash = None`, `supported_hashes = []`).
+  - `probe_root()` dynamically probes:
+    1. Case sensitivity (§8.3.1), and
+    2. Atomic `PUT` temp + `MOVE Overwrite: T` (§8.3.2), setting `supports_atomic_rename = true` only when verified.
+- **ETags & Preconditions:**
+  - Persist server `ETag` in `FileEntry.etag` for `matches_baseline_fast_path` change detection and `ExpectedEntryState` verification (NEVER treat WebDAV `ETag` as a cryptographic `ContentHash`).
+  - Pass `If-Match` on overwrites/deletes/moves when a strong ETag (not prefixed with `W/`) is present; fall back to pre-op `stat()` check when the server emits weak or absent ETags.
+- **Mtime Reality:** Because standard RFC 4918 WebDAV does not guarantee writable `getlastmodified`, `preserves_mtime` remains `false`; `WriteReceipt.entry.mtime_ms` records the server's post-write `Last-Modified` timestamp so `baseline.right_mtime_ms` / `etag` converge cleanly on re-plan (**I1**).
+
+### 8.4.3 S3 (`sumsync-remote::s3` — `opendal 0.57` `services-s3` + `rustls` `ring`)
+
+- **Object-Store Capability Profile (`EndpointCapabilities::s3_object_store()`):**
+  - `case_folding = CaseFoldingMode::None`
+  - `supports_case_only_rename = true`
+  - `supports_atomic_rename = true` (`PutObject` / `CompleteMultipartUpload` are atomically visible on commit)
+  - `supports_server_side_move = true` (single-file `CopyObject` + `DeleteObject` for objects `<= 5 GiB`, enabling fast `.sumsync-versions` preservation and single-file renames; larger objects fail over or use multipart copy cleanly)
+  - `supports_dir_move = false` (S3 has no atomic directory rename; `sumsync-engine` & `sumsync-runner` already implement full `!supports_dir_move` per-file versioning and Startup Reconciliation fallback!)
+  - `supports_delta_scan = false`, `preserves_mtime = false`, `mtime_granularity_ms = 1_000`, `supports_symlinks = false`, `preferred_hash = None`, `supported_hashes = []`, `max_path_len = Some(1_024)` (UTF-8 byte limit for S3 object keys), `max_component_len = None`.
+- **Virtual Directories & Empty-Folder Markers:**
+  - `scan()` lists objects under `<base_prefix>/<root_path>/` (excluding `<version_folder>/` prefix and `.sumsync.tmp.*` keys), synthesizes intermediate `EntryKind::Directory` entries for nested keys, and recognizes explicit 0-byte trailing-`/` directory marker objects created by `create_dir_all()`.
+  - `delete_entry_if_unchanged` on an empty directory deletes its 0-byte `dir/` marker if present (verifying no child keys remain underneath first — failing closed with `PreconditionFailed` if children exist).
+- **Atomic Uploads, Multipart Abort & Conditional Preconditions:**
+  - Files `<= 8 MiB`: single `PutObject` after reading stream into bounded buffer and passing `before_commit` (passing `If-Match` when overwriting with known ETag or `If-None-Match: *` when `expected_target.exists == false`, where supported).
+  - Files `> 8 MiB`: S3 Multipart Upload (`8 MiB` parts); buffer the final part, invoke `before_commit` strictly BEFORE `CompleteMultipartUpload`; on any error, cancellation, or `before_commit` rejection, invoke `AbortMultipartUpload` so no orphan parts leak.
+  - **ETag Reality:** S3 `ETag` is NOT a content hash (multipart ETags are `<md5-of-md5s>-<parts>` and SSE-KMS ETags are opaque). Store `ETag` strictly in `FileEntry.etag` for `ExpectedEntryState` / baseline fast-pathing; NEVER populate `FileEntry.hash` from S3 `ETag`.
+  - **Mtime & I1 Idempotency:** S3 `LastModified` is server upload time (`preserves_mtime = false`). `WriteReceipt.entry` captures the fresh server `LastModified` + `ETag` via `stat()` after commit so immediate re-plan produces 0 actions (**I1**).
+
+### 8.4.4 SMB2/3 (`sumsync-remote::smb` — `smb2 0.34`)
+
+- **Protocol & Security:**
+  - Pure-Rust SMB2/3 client (`smb2 0.34.1`) over TCP (default port `445`); SMB1 is strictly forbidden.
+  - Enables SMB3 message signing by default (`require_signing = true`) when negotiated; supports optional SMB3 transport encryption (`require_encryption = true`) for untrusted networks.
+  - Authenticates with `username`, optional `domain`, and password retrieved from `SecretStore` (`sumsync:remote:smb:password:v1:<name>`).
+- **Capabilities:**
+  - Starts from `EndpointCapabilities::smb_nas()` (`CaseFoldingMode::UnicodeFull`, `supports_server_side_move = true`, `supports_dir_move = true`, `supports_case_only_rename = false`, `preserves_mtime = true`, `mtime_granularity_ms = 1_000`, `supports_atomic_rename = true`, `supports_symlinks = false`, `preferred_hash = None`, `supported_hashes = []`, Windows-safe disallowed chars `"*:<>?/\|` and reserved names).
+  - `probe_root()` verifies share & `base_path` reachability (`RootUnavailable` on missing share/path), dynamically probes case sensitivity (§8.3.1 — narrowing to `CaseFoldingMode::None` on case-sensitive Samba shares while retaining `UnicodeFull` on Windows/macOS/case-insensitive NAS shares), and verifies atomic `FileRenameInformation(ReplaceIfExists)` support.
+- **Atomic Writes & Mutations:**
+  - Writes to `.sumsync.tmp.<job8>.<op_id>` -> flush -> set `LastWriteTime` (`mtime_ms`) -> invoke `before_commit` -> optional `VerifyReadBack` -> `FileRenameInformation(ReplaceIfExists = true)` (or `ReplaceIfExists = false` for no-clobber `move_entry_if_unchanged` when `expected_target.exists == false`).
+  - Maps `STATUS_SHARING_VIOLATION` / `STATUS_LOCK_CONFLICT` cleanly to `StorageError::TargetLocked` (bounded retry backoff before returning `TargetLocked` so active NAS clients never cause data corruption or abort unrelated operations).
+
+---
+
+## 8.5 Verification Strategy & `v0.4` Implementation Breakdown (Step 8a–8f)
+
+### Mandatory Test Gates
+
+1. **Cross-Platform Unit & Mock Tests (Ubuntu, Windows, macOS CI + MSRV 1.85):**
+   - URI validation (rejecting embedded credentials, invalid profile names, traversal segments), `remotes.json` atomic owner-only persistence & zero-secret checks, `known_hosts` strict/TOFU/mismatch verification, error classification, NFC collision detection, and dynamic case/atomicity probing logic.
+2. **Real-Server Containerized Integration Suite (`ubuntu-latest` CI Docker services + local opt-in):**
+   - **OpenSSH SFTP** (testing both `posix-rename` enabled and legacy non-atomic mode, case-sensitive Linux root, and `known_hosts` rejection on key change).
+   - **WebDAV** (testing both atomic `MOVE Overwrite: T` and non-atomic `supports_atomic_rename = false` + Case C crash recovery).
+   - **S3-compatible (MinIO / Garage)** (testing virtual dirs, `> 8 MiB` multipart upload & mid-upload abort, `If-None-Match`/`If-Match`, `!supports_dir_move` per-file versioning, and **I1** idempotency under `preserves_mtime = false`).
+   - **Samba SMB2/3** (testing both case-sensitive and case-insensitive shares, `FileRenameInformation` atomic replace, and sharing-violation `TargetLocked` handling).
+3. **Invariant Coverage (`I1–I8, I10–I12`):**
+   - **I1** Idempotency across all 4 protocols (including `preserves_mtime = false` on S3/WebDAV).
+   - **I2** Zero silent data loss across `TwoWay`, `Mirror`, and `Update`.
+   - **I3 / I4** Crash recovery, mid-stream drop, S3 multipart abort, and WebDAV/legacy-SFTP non-atomic overwrite protection + Case C recovery.
+   - **I6** Dynamic `probe_root()` case-sensitive vs. case-insensitive remote roots (`Readme.md`/`readme.md`).
+   - **I8** Unreachable/empty remote root triggers `RootUnavailable` or `PossibleUnmountedRoot` with **0 deletes**.
+   - **I10 / I11 / I12** Unreadable remote directory barriers, `File <-> Dir` type transitions (including `!supports_dir_move` on S3), and `PreCommitHook` source mid-read mutation abort.
+
+### Phased Sub-Issues Under `#9` (`v0.4`)
+
+1. **Step 8a:** `sumsync-remote` crate scaffold, `check-dag.sh` DAG/TLS enforcement, shared probing & NFC utilities, `remotes.json` + `SecretStore` profile registry, and `sumsync remote` CLI (`add`/`list`/`show`/`remove`/`test`).
+2. **Step 8b:** SFTP backend (`russh 0.55` + `russh-sftp 3.0`), `known_hosts` verification, `posix-rename` probing, `sftp://` job/CLI wiring, and OpenSSH integration tests.
+3. **Step 8c:** WebDAV backend (`opendal 0.57` + `rustls` `ring`), dynamic case & `MOVE Overwrite: T` atomicity probing, non-atomic Case C recovery, `webdav://` job/CLI wiring, and WebDAV integration tests.
+4. **Step 8d:** S3 backend (`opendal 0.57` + `rustls` `ring`), `EndpointCapabilities::s3_object_store()`, virtual dirs, conditional `PutObject` & multipart abort, `s3://` job/CLI wiring, and S3-compatible (MinIO/Garage) integration tests.
+5. **Step 8e:** SMB2/3 backend (`smb2 0.34`), atomic `FileRenameInformation`, dynamic case probing, `TargetLocked` sharing-violation handling, `smb://` job/CLI wiring, and Samba integration tests.
+6. **Step 8f:** Cross-protocol E2E & **I1–I12** invariant test suite (Local ↔ Remote & Remote ↔ Remote), CI Docker integration workflow, and `README.md` NAS & Cloud setup guide.
