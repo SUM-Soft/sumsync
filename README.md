@@ -34,7 +34,7 @@
 SumSync focuses specifically on **deterministic dry-run planning, crash-recoverable dual-write state, and explicit conflict/version safety** in a single zero-FFI Rust binary:
 
 - **vs. `rsync`:** `rsync` excels at one-way mirroring over SSH, but does not maintain a 3-way baseline for bidirectional conflict detection or atomic crash-reconciled version recovery.
-- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync ships single-binary local and OneDrive Personal (`v0.3`) sync today, with OneDrive for Business/SharePoint (`v0.4`) and NAS/cloud (`v0.5`) next.
+- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync ships single-binary local and OneDrive Personal (`v0.3`) sync today, with NAS/cloud (`v0.4`) and OneDrive for Business/SharePoint (`v0.5`) next.
 - **vs. `rclone bisync`:** `rclone` supports dozens of remotes today, whereas SumSync trades breadth for a strictly verified, pure zero-I/O 3-way planner (`proptest` invariants **I1–I12**), fenced OS+SQLite locks, and built-in collision-free version snapshots.
 - **vs. `Syncthing`:** `Syncthing` is ideal for continuous peer-to-peer mesh sync between always-on devices; SumSync targets explicit, previewable job-based sync (`plan` → `sync` → `audit`) across local drives, removable media, OneDrive Personal, and upcoming OneDrive Business/NAS endpoints.
 
@@ -54,12 +54,12 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 - **`v0.1`:** Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`), pure 3-way planner, SQLite WAL state, dry-run `plan`, `sync`, and `audit`
 - **`v0.2`:** Full crash recovery reconciliation, `fencing_token` hardening, `VerifyPolicy`, collision-free versioning, property-based chaos invariants (**I1–I8, I10–I12**), and Linux/Windows OS integration tests
 - **`v0.3`:** OneDrive Personal (`sumsync-onedrive`, pure-Rust `QuickXorHash` + **I9**, PKCE & Device Code auth, transactional `/delta`, resumable 320 KiB chunked uploads)
-- **`v0.4`:** OneDrive for Business & SharePoint Document Libraries (BYO Entra ID Client/Tenant ID, admin consent diagnostics)
-- **`v0.5`:** Pure-Rust NAS & cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`)
+- **`v0.4`:** Pure-Rust NAS & cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`)
+- **`v0.5`:** OneDrive for Business & SharePoint Document Libraries (BYO Entra ID Client/Tenant ID, admin consent diagnostics)
 
 ## Installation
 
-> **Latest release:** See [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases/latest) and [CHANGELOG.md](CHANGELOG.md). The `v0.3` series delivers native **Local ↔ OneDrive Personal** synchronization (`sumsync-onedrive` over Microsoft Graph v1.0 with OAuth 2.0 PKCE & Device Code auth, pure-Rust `QuickXorHash` **I9**, transactional `/delta`, and AEAD-encrypted resumable 320 KiB chunked uploads) alongside the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. OneDrive for Business & SharePoint Document Libraries ship in `v0.4`.
+> **Latest release:** See [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases/latest) and [CHANGELOG.md](CHANGELOG.md). The `v0.3` series delivers native **Local ↔ OneDrive Personal** synchronization (`sumsync-onedrive` over Microsoft Graph v1.0 with OAuth 2.0 PKCE & Device Code auth, pure-Rust `QuickXorHash` **I9**, transactional `/delta`, and AEAD-encrypted resumable 320 KiB chunked uploads) alongside the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. Pure-Rust NAS & cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`) ship in `v0.4`, followed by OneDrive for Business & SharePoint Document Libraries in `v0.5`.
 
 ### Pre-built Binaries (GitHub Releases)
 
