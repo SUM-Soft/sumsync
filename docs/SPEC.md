@@ -2,7 +2,7 @@
 
 > **Version:** 0.3.3 (Endpoint-Driven Case Folding & Single-Source Capabilities)  
 > **Brand:** SUMsoft Solutions (`sumsoftsolutions.com`)  
-> **Scope:** `v0.1` Local CLI Core -> `v0.2` Hardening & Crash Recovery -> `v0.3` OneDrive Personal -> `v0.4` OneDrive Business/SharePoint -> `v0.5` NAS & Cloud Backends (SMB/SFTP/S3/WebDAV)  
+> **Scope:** `v0.1` Local CLI Core -> `v0.2` Hardening & Crash Recovery -> `v0.3` OneDrive Personal -> `v0.4` NAS & Cloud Backends (SMB/SFTP/S3/WebDAV) -> `v0.5` OneDrive Business/SharePoint  
 > **Core Principle:** **Zero silent data loss.** All sync planning is pure, deterministic, auditable, previewable, and protected by safety guardrails before any I/O occurs.
 
 ---
@@ -24,7 +24,7 @@ To keep specifications maintainable as SumSync grows across `v0.1`–`v0.5`, nor
 | **§10** | Verification & `proptest` Invariants (**I1–I12**) | This file (below) |
 | **§11** | CLI Surface (`sumsync-cli`) | [`specs/cli.md`](specs/cli.md) |
 | **§12–§13** | Phased Roadmap, Engineering Rules & Acceptance Criteria | This file (below) |
-| **Step 8 (`v0.5`)** | NAS & Cloud Backends (`sumsync-remote`) | [`specs/remote.md`](specs/remote.md) |
+| **Step 8 (`v0.4`)** | NAS & Cloud Backends (`sumsync-remote`) | [`specs/remote.md`](specs/remote.md) |
 
 ---
 
@@ -77,7 +77,7 @@ sumsync/                             # Public repository (MIT OR Apache-2.0)
 - `sumsync-state` depends on: `sumsync-model`, `rusqlite` (`bundled`), `serde_json`.
 - `sumsync-runner` depends on: `sumsync-model`, `sumsync-engine`, `sumsync-state`, `sumsync-storage`, `tokio`, `tokio-util` (`CancellationToken`), `blake3`, `uuid`, `tracing`, `fs4` (actively maintained fork of `fs2`, or `std::fs::File::try_lock` if MSRV is bumped to 1.89), `chacha20poly1305`, `secrecy`, `rand` / `getrandom` (12-byte CSPRNG AEAD nonces).
 - `sumsync-onedrive` depends on: `sumsync-model`, `sumsync-storage`, `reqwest` (`rustls-tls`), `secrecy`, `keyring`. *(Does **NOT** depend on `sumsync-state`! Uses the shared `SecretStore` trait.)*
-- `sumsync-remote` depends on: `sumsync-model`, `sumsync-storage`, `russh`, `russh-sftp`, `smb2`/`smb`, `opendal`, `secrecy`. *(Uses the shared `SecretStore` trait.)*
+- `sumsync-remote` depends on: `sumsync-model`, `sumsync-storage`, `russh`, `russh-sftp`, `smb2`, `opendal`, `rustls` (`ring`), `secrecy`. *(Uses the shared `SecretStore` trait; zero OpenSSL/`native-tls`/`aws-lc-sys`.)*
 
 ---
 
@@ -111,8 +111,8 @@ Every PR touching `sumsync-model`, `sumsync-engine`, `sumsync-state`, or `sumsyn
 | **v0.1** | Local ↔ Local CLI (`TwoWay` / `Mirror` / `Update`), dry-run `plan`, `sync`, `audit` | Steps 1–4 + core Step 5 + local Step 7 | Unit + exhaustive 3-way table tests |
 | **v0.2** | Full hardening: OS lock + `fencing_token`, Startup Reconciliation, `ReplaceSubtree` groups, `VerifyReadBack`, migrations, conflict/version CLI | Full Step 5 hardening | **All `proptest` invariants I1–I8, I10–I12 + Linux/Windows real FS integration tests passing** |
 | **v0.3** | OneDrive Personal (`PKCE` + Device Code, `/delta`, resumable chunked upload, `QuickXorHash`) | Step 6 (`sumsync-onedrive` Personal) | **I9** + mocked Graph HTTP chaos tests + real dogfooding |
-| **v0.4** | OneDrive for Business & SharePoint Document Libraries (BYO Entra ID, consent & assignment diagnostics) | Step 6 (Business/SharePoint) | Work M365 + SharePoint integration suite |
-| **v0.5** | NAS & Cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`) | Step 8 (`sumsync-remote`) | Cross-protocol integration tests |
+| **v0.4** | NAS & Cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`) | Step 8 (`sumsync-remote`) | Cross-protocol integration tests against real servers |
+| **v0.5** | OneDrive for Business & SharePoint Document Libraries (BYO Entra ID, consent & assignment diagnostics) | Step 6 (Business/SharePoint) | Work M365 + SharePoint integration suite & live tenant verification |
 
 ### 12.2 Implementation Order (Strict Dependency Order)
 1. **Step 1:** Scaffold `sumsync/` Cargo workspace + `sumsync-model` (`RelPath` NFC + `icu_casemap` full Unicode case folding, core types, `HashStrength`, `ExpectedEntryState`, policies with `HashIfAvailable` default, `DiffPlan`/`Action`/`PlanIssue` contracts + full unit tests).
