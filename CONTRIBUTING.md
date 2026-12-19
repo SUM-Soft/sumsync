@@ -37,7 +37,9 @@ Examples:
 
 ## Verification Checklist
 
-Before submitting a pull request, all checks must pass cleanly with zero warnings (and preserve MSRV **1.85**). Run the full CI-parity suite with a single command:
+Before submitting a pull request that changes code, Cargo manifests, scripts, or CI workflows, all checks must pass cleanly with zero warnings (and preserve MSRV **1.85**). Run the full CI-parity suite with a single command:
+
+*(PRs that touch only documentation or repository governance files — `docs/**`, top-level `*.md`, `LICENSE-*`, and `.github/` templates/Dependabot — automatically skip the Rust CI jobs and pass via `CI Gate`.)*
 
 ```bash
 # Linux / macOS / Git Bash
