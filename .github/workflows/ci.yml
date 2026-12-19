@@ -17,8 +17,97 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual workflow_dispatch: running full CI."
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            BASE="${PR_BASE_SHA}"
+            HEAD="HEAD"
+          else
+            BASE="${PUSH_BEFORE_SHA}"
+            HEAD="${GITHUB_SHA}"
+          fi
+
+          if [[ -z "${BASE}" || "${BASE}" == "0000000000000000000000000000000000000000" ]]; then
+            echo "No previous commit SHA (new branch or initial push): running full CI."
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE}" 2>/dev/null || true
+          fi
+
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "Base commit ${BASE} unavailable (e.g., force-push): running full CI."
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          DIFF_FILE="$(mktemp)"
+          trap 'rm -f "${DIFF_FILE}"' EXIT
+
+          if ! git diff --name-only -z --no-renames "${BASE}" "${HEAD}" > "${DIFF_FILE}"; then
+            echo "git diff failed: defaulting to full CI."
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Fail-safe denylist: skip Rust CI only when every changed path is a
+          # known non-code documentation/governance file. Any new crate, Cargo
+          # config, script, or workflow file triggers full CI automatically.
+          CODE_CHANGED=false
+          echo "Changed files (${BASE:0:12}..${HEAD:0:12}):"
+          while IFS= read -r -d '' file; do
+            case "${file}" in
+              docs/*|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md|.github/dependabot.yml|LICENSE-MIT|LICENSE-APACHE)
+                echo "  [skip] ${file}"
+                ;;
+              */*)
+                echo "  [code] ${file}"
+                CODE_CHANGED=true
+                ;;
+              *.md)
+                echo "  [skip] ${file}"
+                ;;
+              *)
+                echo "  [code] ${file}"
+                CODE_CHANGED=true
+                ;;
+            esac
+          done < "${DIFF_FILE}"
+
+          echo "code=${CODE_CHANGED}" >> "${GITHUB_OUTPUT}"
+          echo "Result: code=${CODE_CHANGED}"
+
   lint-and-dag:
     name: Format, Clippy, Docs & Strict DAG
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,6 +135,8 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +168,8 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.85.0)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -89,3 +182,51 @@ jobs:
 
       - name: Check & test on MSRV 1.85.0
         run: cargo test --workspace --locked
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, lint-and-dag, test, msrv]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required CI jobs
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          LINT_RESULT: ${{ needs.lint-and-dag.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} (code=${CODE_CHANGED})"
+          echo "lint-and-dag=${LINT_RESULT}"
+          echo "test=${TEST_RESULT}"
+          echo "msrv=${MSRV_RESULT}"
+
+          if [[ "${CHANGES_RESULT}" != "success" ]]; then
+            echo "::error::Change detection job did not succeed (${CHANGES_RESULT})."
+            exit 1
+          fi
+
+          if [[ "${CODE_CHANGED}" == "true" ]]; then
+            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}"; do
+              job="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "${res}" != "success" ]]; then
+                echo "::error::Required job '${job}' did not succeed (${res})."
+                exit 1
+              fi
+            done
+            echo "All required CI jobs succeeded."
+          else
+            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}"; do
+              job="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "${res}" != "skipped" && "${res}" != "success" ]]; then
+                echo "::error::Job '${job}' had unexpected result (${res})."
+                exit 1
+              fi
+            done
+            echo "Non-code changes only: Rust CI jobs skipped; CI Gate passed."
+          fi
