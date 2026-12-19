@@ -3,13 +3,53 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use sumsync_model::{ContentHash, DeltaBatch, EndpointSnapshot, FileEntry};
+use sumsync_model::{
+    CompiledFilterRules, ContentHash, DeltaBatch, DirectoryPruneDecision, EndpointSnapshot,
+    FileEntry, RelPath,
+};
 use tokio::io::AsyncRead;
 
 use crate::error::StorageError;
+
+/// Options for [`crate::StorageEndpoint::scan_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// When set, full scans do not descend into directories these rules exclude wholesale
+    /// (`docs/specs/storage.md` §4.3). `None` scans every directory.
+    pub prune_rules: Option<Arc<CompiledFilterRules>>,
+}
+
+impl ScanOptions {
+    /// Options that prune directories excluded by `rules`.
+    #[must_use]
+    pub fn pruned_by(rules: Arc<CompiledFilterRules>) -> Self {
+        Self {
+            prune_rules: Some(rules),
+        }
+    }
+}
+
+/// Applies the scan-pruning contract to a directory whose entry was just emitted into
+/// `snapshot`: returns `true` when the scanner must descend into `dir`, and records
+/// user-excluded directories in `pruned_excluded_dirs` otherwise.
+pub(crate) fn should_descend(
+    prune_rules: Option<&CompiledFilterRules>,
+    dir: &RelPath,
+    snapshot: &mut EndpointSnapshot,
+) -> bool {
+    match prune_rules.map(|rules| rules.classify_directory_prune(dir)) {
+        None | Some(DirectoryPruneDecision::Traverse) => true,
+        Some(DirectoryPruneDecision::PruneSystemExcluded) => false,
+        Some(DirectoryPruneDecision::PruneUserExcluded) => {
+            snapshot.pruned_excluded_dirs.insert(dir.clone());
+            false
+        }
+    }
+}
 
 /// Boxed, pinned `Send` future alias used by async storage callbacks.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

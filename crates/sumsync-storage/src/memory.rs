@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use secrecy::{ExposeSecret, SecretString};
 use sumsync_model::{
-    ContentHash, DeltaBatch, DeltaItem, EndpointCapabilities, EndpointSnapshot, EntryKind,
-    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RemoteItemMetadata, RootInfo, ScanIssue,
-    VerifyPolicy,
+    CompiledFilterRules, ContentHash, DeltaBatch, DeltaItem, EndpointCapabilities,
+    EndpointSnapshot, EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm, RelPath,
+    RemoteItemMetadata, RootInfo, ScanIssue, VerifyPolicy,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -27,7 +27,8 @@ use crate::error::StorageError;
 use crate::hash::{ContentHasher, compute_bytes_hash};
 use crate::temp::{is_matching_temp_file, job_prefix, temp_file_name};
 use crate::types::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, WriteReceipt,
+    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions, ScanResult,
+    WriteReceipt, should_descend,
 };
 
 const DEFAULT_BASE_CLOCK_MS: i64 = 1_700_000_000_000;
@@ -226,6 +227,8 @@ struct InnerState {
     next_session_id: u64,
     logical_clock_ms: i64,
     op_counter: usize,
+    /// Directories whose children were listed by the most recent full snapshot scan.
+    last_scan_dir_count: usize,
     delta_seq: u64,
     min_valid_cursor: u64,
     delta_log: Vec<(u64, DeltaItem)>,
@@ -249,6 +252,7 @@ impl InnerState {
             next_session_id: 1,
             logical_clock_ms: DEFAULT_BASE_CLOCK_MS,
             op_counter: 0,
+            last_scan_dir_count: 0,
             delta_seq: 0,
             min_valid_cursor: 0,
             delta_log: Vec::new(),
@@ -719,6 +723,15 @@ impl MemoryEndpoint {
         self.state
             .lock()
             .map(|guard| guard.op_counter)
+            .unwrap_or_default()
+    }
+
+    /// Returns how many directories (including the root) had their children listed by the
+    /// most recent full snapshot scan, so tests can assert pruned subtrees were not entered.
+    pub fn scanned_dir_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|guard| guard.last_scan_dir_count)
             .unwrap_or_default()
     }
 
@@ -1223,7 +1236,7 @@ impl MemoryEndpoint {
         if guard.faults.unmounted_root {
             return Ok(EndpointSnapshot::default());
         }
-        Ok(self.build_full_snapshot_locked(&mut guard))
+        Ok(self.build_full_snapshot_locked(&mut guard, None))
     }
 
     // -------------------------------------------------------------------------
@@ -1255,19 +1268,27 @@ impl MemoryEndpoint {
         Ok(())
     }
 
-    fn build_full_snapshot_locked(&self, guard: &mut InnerState) -> EndpointSnapshot {
+    fn build_full_snapshot_locked(
+        &self,
+        guard: &mut InnerState,
+        prune_rules: Option<&CompiledFilterRules>,
+    ) -> EndpointSnapshot {
         let mut snapshot = EndpointSnapshot::default();
         let mut new_exceptions = HashMap::new();
+        let mut dir_count = 0;
         let denied = guard.faults.permission_denied_dirs.clone();
         scan_dir_recursive(
             &guard.root,
             None,
             &denied,
             self.emit_file_ids,
+            prune_rules,
+            &mut dir_count,
             &mut snapshot,
             &mut new_exceptions,
         );
         guard.raw_name_exceptions = new_exceptions;
+        guard.last_scan_dir_count = dir_count;
         snapshot
     }
 
@@ -1542,8 +1563,17 @@ impl StorageEndpoint for MemoryEndpoint {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.scan_with_options(cursor, &ScanOptions::default())
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn scan_with_options(
+        &self,
+        cursor: Option<&str>,
+        options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
         let mut guard = self.lock_state()?;
         if guard.faults.root_unavailable {
             return Err(StorageError::RootUnavailable(format!(
@@ -1637,7 +1667,7 @@ impl StorageEndpoint for MemoryEndpoint {
             }
         }
 
-        let snapshot = self.build_full_snapshot_locked(&mut guard);
+        let snapshot = self.build_full_snapshot_locked(&mut guard, options.prune_rules.as_deref());
         Ok(ScanResult::Full {
             snapshot,
             new_cursor: None,
@@ -3516,14 +3546,18 @@ fn ensure_raw_dir_chain(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_dir_recursive(
     dir: &DirNode,
     parent_rel: Option<&RelPath>,
     denied_dirs: &BTreeSet<RelPath>,
     emit_file_ids: bool,
+    prune_rules: Option<&CompiledFilterRules>,
+    dir_count: &mut usize,
     snapshot: &mut EndpointSnapshot,
     exceptions: &mut HashMap<RelPath, String>,
 ) {
+    *dir_count += 1;
     // Group raw children by their NFC-normalized segment name to detect normalization collisions.
     let mut groups: BTreeMap<String, Vec<(&String, &Node)>> = BTreeMap::new();
     for (raw_name, node) in &dir.children {
@@ -3571,6 +3605,11 @@ fn scan_dir_recursive(
         );
 
         if let Node::Directory(sub_dir) = node {
+            // Prune before the unreadable-directory check: a pruned directory is never
+            // opened, so it cannot raise a `PermissionDenied` barrier.
+            if !should_descend(prune_rules, &child_rel, snapshot) {
+                continue;
+            }
             if denied_dirs.contains(&child_rel) {
                 snapshot.issues.push(ScanIssue::PermissionDenied {
                     path: child_rel.clone(),
@@ -3584,6 +3623,8 @@ fn scan_dir_recursive(
                 Some(&child_rel),
                 denied_dirs,
                 emit_file_ids,
+                prune_rules,
+                dir_count,
                 snapshot,
                 exceptions,
             );

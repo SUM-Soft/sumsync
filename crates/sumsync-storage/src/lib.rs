@@ -26,6 +26,6 @@ pub use temp::{
     swap_file_name, temp_file_name,
 };
 pub use types::{
-    BoxAsyncRead, BoxFuture, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult,
-    WriteReceipt,
+    BoxAsyncRead, BoxFuture, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions,
+    ScanResult, WriteReceipt,
 };

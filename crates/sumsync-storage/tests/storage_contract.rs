@@ -6,13 +6,14 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
 use sumsync_model::{
-    CaseFoldingMode, EndpointCapabilities, EntryKind, ExpectedEntryState, HashAlgorithm, RelPath,
-    ScanIssue, VerifyPolicy,
+    CaseFoldingMode, EndpointCapabilities, EntryKind, ExpectedEntryState, FilterRules,
+    HashAlgorithm, RelPath, ScanIssue, VerifyPolicy,
 };
 use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, ContentHasher, MemoryEndpoint, MemorySecretStore,
-    PreCommitHook, ResumeContext, ScanResult, SecretStore, StorageEndpoint, StorageError,
-    WriteReceipt, case_file_name, compute_bytes_hash, job_prefix, swap_file_name, temp_file_name,
+    PreCommitHook, ResumeContext, ScanOptions, ScanResult, SecretStore, StorageEndpoint,
+    StorageError, WriteReceipt, case_file_name, compute_bytes_hash, job_prefix, swap_file_name,
+    temp_file_name,
 };
 use tokio::io::AsyncReadExt;
 
@@ -2177,4 +2178,131 @@ proptest! {
             prop_assert_eq!(streamed.finalize(), expected);
         }
     }
+}
+
+// ============================================================================
+// Scan Pruning of Excluded Directory Subtrees (issue #104, `docs/specs/storage.md` §4.3)
+// ============================================================================
+
+fn prune_options(exclude_globs: &[&str]) -> ScanOptions {
+    let rules = FilterRules {
+        exclude_globs: exclude_globs.iter().map(|g| (*g).to_owned()).collect(),
+        ..FilterRules::default()
+    }
+    .compile(None)
+    .expect("valid filter rules");
+    ScanOptions::pruned_by(Arc::new(rules))
+}
+
+#[tokio::test]
+async fn pruned_scan_emits_bare_excluded_dirs_without_entering_them() {
+    let ep = MemoryEndpoint::linux_ext4("local");
+    for path in [
+        "src/main.rs",
+        "app/keep.txt",
+        "app/node_modules/pkg/index.js",
+        "app/node_modules/pkg/private/secret.js",
+        "vendor/lib.rs",
+        ".sumsync-versions/2026/old.txt",
+    ] {
+        ep.seed_file(&rel(path), Bytes::from_static(b"x"), 1_000)
+            .unwrap();
+    }
+    // An unreadable directory nested inside an excluded subtree.
+    ep.simulate_permission_denied_dir(rel("app/node_modules/pkg/private"));
+
+    // Unpruned scans (plain `scan` and default options) still enter everything.
+    let ScanResult::Full { snapshot: full, .. } = ep.scan(None).await.unwrap() else {
+        panic!("expected Full scan");
+    };
+    assert!(
+        full.entries
+            .contains_key(&rel("app/node_modules/pkg/index.js"))
+    );
+    assert!(full.pruned_excluded_dirs.is_empty());
+    assert_eq!(full.issues.len(), 1);
+    // Root + 7 readable directories; the unreadable `private` is never listed.
+    assert_eq!(ep.scanned_dir_count(), 8);
+    let ScanResult::Full {
+        snapshot: default_opts,
+        ..
+    } = ep
+        .scan_with_options(None, &ScanOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(default_opts, full);
+
+    let options = prune_options(&["**/node_modules/**", "**/vendor"]);
+    let ScanResult::Full { snapshot, .. } = ep.scan_with_options(None, &options).await.unwrap()
+    else {
+        panic!("expected Full scan");
+    };
+
+    // Only the root, `app`, and `src` are listed; pruned roots stay as bare entries.
+    assert_eq!(ep.scanned_dir_count(), 3);
+    let paths: Vec<&str> = snapshot.entries.keys().map(RelPath::as_str).collect();
+    assert_eq!(
+        paths,
+        vec![
+            ".sumsync-versions",
+            "app",
+            "app/keep.txt",
+            "app/node_modules",
+            "src",
+            "src/main.rs",
+            "vendor",
+        ]
+    );
+    for dir in [".sumsync-versions", "app/node_modules", "vendor"] {
+        assert_eq!(snapshot.entries[&rel(dir)].kind, EntryKind::Directory);
+    }
+    // Only user-excluded directories are recorded; hard system exclusions are not.
+    assert_eq!(
+        snapshot.pruned_excluded_dirs,
+        [rel("app/node_modules"), rel("vendor")]
+            .into_iter()
+            .collect()
+    );
+    // The unreadable directory inside the pruned subtree is never opened.
+    assert!(snapshot.issues.is_empty(), "{:?}", snapshot.issues);
+
+    // An unreadable excluded directory itself is not opened either, while an unreadable
+    // in-scope directory keeps its barrier.
+    ep.simulate_permission_denied_dir(rel("vendor"));
+    ep.simulate_permission_denied_dir(rel("src"));
+    let ScanResult::Full { snapshot, .. } = ep.scan_with_options(None, &options).await.unwrap()
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.pruned_excluded_dirs.contains(&rel("vendor")));
+    assert_eq!(snapshot.issues.len(), 1);
+    assert!(matches!(
+        &snapshot.issues[0],
+        ScanIssue::PermissionDenied { path, is_directory: true, .. } if path == &rel("src")
+    ));
+}
+
+#[tokio::test]
+async fn pruned_scan_still_reports_nfc_collision_on_excluded_dir_itself() {
+    // Siblings are grouped by NFC before the prune check, so two raw directories that
+    // normalize to the same excluded name collide instead of being silently pruned.
+    let ep = MemoryEndpoint::linux_ext4("local");
+    ep.seed_raw_dir(&["Café"], 1_000).unwrap();
+    ep.seed_raw_dir(&["Cafe\u{0301}"], 1_000).unwrap();
+
+    let options = prune_options(&["**/Café/**"]);
+    let ScanResult::Full { snapshot, .. } = ep.scan_with_options(None, &options).await.unwrap()
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.entries.is_empty());
+    assert!(snapshot.pruned_excluded_dirs.is_empty());
+    assert!(matches!(
+        snapshot.issues.as_slice(),
+        [ScanIssue::NormalizationCollision { normalized_path, .. }]
+            if normalized_path == &rel("Café")
+    ));
 }
