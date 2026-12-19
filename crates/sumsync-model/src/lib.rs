@@ -23,8 +23,8 @@ pub use error::{ConfigError, FilterError, HashError, PathError};
 pub use path::RelPath;
 pub use plan::{Action, Conflict, DiffPlan, PathDecision};
 pub use policy::{
-    CompareMethod, CompiledFilterRules, ConflictPolicy, FilterDecision, FilterRules, JobConfig,
-    SafetyPolicy, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
+    CompareMethod, CompiledFilterRules, ConflictPolicy, DirectoryPruneDecision, FilterDecision,
+    FilterRules, JobConfig, SafetyPolicy, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
 };
 pub use types::{
     BaselineEntry, ContentHash, DeltaBatch, DeltaItem, EndpointSnapshot, EntryKind,

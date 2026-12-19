@@ -85,6 +85,14 @@ pub enum ScanResult {
     Delta(DeltaBatch),
 }
 
+/// Options for `StorageEndpoint::scan_with_options` (issue #104, §4.3).
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// When set, full scans do not descend into directories these rules exclude wholesale.
+    /// `None` (the default) scans every directory.
+    pub prune_rules: Option<Arc<CompiledFilterRules>>,
+}
+
 /// In-memory resumable upload context. Never derives `Serialize`/`Deserialize` or plain `Debug`.
 pub struct ResumeContext {
     pub upload_session_url: secrecy::SecretString,
@@ -148,6 +156,16 @@ pub trait StorageEndpoint: Send + Sync {
     /// Full scan or incremental `DeltaBatch` scan when `cursor` is provided and supported.
     /// Must return `StorageError::CursorExpired` on HTTP 410 so runner retries with `cursor = None`.
     async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError>;
+
+    /// Like `scan`, additionally honoring `ScanOptions` (scan pruning, §4.3). The default
+    /// implementation ignores the options and performs an unpruned scan, which is always safe.
+    async fn scan_with_options(
+        &self,
+        cursor: Option<&str>,
+        _options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
+        self.scan(cursor).await
+    }
 
     /// Recursively enumerates a remote subtree by backend `item_id` (used by `sumsync-runner`
     /// when a folder moves INTO the sync root during `/delta` without listing its children).
@@ -281,3 +299,21 @@ Located in `sumsync-storage::memory`. Implements `StorageEndpoint` in-memory wit
 - **Raw-name storage:** Stores entries by their raw (non-normalized) segment names rather than pre-normalized `RelPath` keys, applying the exact same NFC normalization-collision detection, sparse `RelPath -> raw` resolution, case-alias checks, and `file_id` preconditions as `LocalEndpoint` so `proptest` and chaos invariants (**I3, I5, I11**) exercise real raw-name resolution and races.
 - Capability presets: `linux_ext4()`, `windows_ntfs()`, `macos_apfs()`, `fat32_usb()`, `onedrive_business()`, `smb_nas()`, `non_atomic_webdav()`.
 - Fault hooks: `fail_after_bytes(n)`, `fail_on_op_index(k)`, `crash_after_write_before_ack(op_index)`, `inject_clock_skew_ms(delta)`, `mutate_target_during_execution(path, bytes)`, `mutate_source_during_read(path, after_bytes, bytes)`, `simulate_unmounted_root()`, `simulate_permission_denied_dir(path)`, `simulate_normalization_collision(parent, nfc_name, nfd_name)`.
+- **Scan pruning:** implements `scan_with_options` with the same pruning semantics as `LocalEndpoint` (§4.3) so the runner's `proptest` invariants exercise pruned scans, and exposes `scanned_dir_count()` (directories, including the root, whose children were listed by the most recent full snapshot scan) so tests can assert that pruned subtrees were never entered.
+
+### 4.3 Scan Pruning of Excluded Directory Subtrees (`scan_with_options`, issue #104)
+Traversing subtrees the planner excludes wholesale (`**/node_modules/**`, `**/.git/**`, `.sumsync-versions`) can dominate scan time and snapshot memory while contributing nothing to the plan. `scan_with_options` lets the caller hand the scanner the job's `CompiledFilterRules` so such subtrees are skipped. `sumsync-storage` already depends on `sumsync-model`, so this needs no DAG change.
+
+1. **Contract.** When `options.prune_rules` is `Some(rules)`, a full scan evaluates `rules.classify_directory_prune(dir)` (`docs/specs/model.md` §3.3) for every directory **after** emitting its `FileEntry` into `entries`, and:
+   - `Traverse`: descends as usual.
+   - `PruneSystemExcluded` (version trash folder, reserved temp artifacts): does not descend. The bare directory entry stays in `entries`; nothing is recorded, because the planner ignores system-excluded paths wholesale.
+   - `PruneUserExcluded`: does not descend and inserts `dir` into `EndpointSnapshot::pruned_excluded_dirs`. The bare directory entry MUST stay in `entries` — it is what keeps the planner's safety passes sound (`docs/specs/engine.md` §6.1.5).
+
+   With `prune_rules == None` the result is identical to `scan(cursor)`. `scan(cursor)` itself never prunes, so callers that need a complete listing (version-root enumeration, Startup Reconciliation, standalone storage tests) are unaffected.
+2. **Never opened.** A pruned directory is not listed at all. Consequently an unreadable pruned directory, and unreadable entries, NFC collisions, or unrepresentable names anywhere inside it, raise no `ScanIssue`. Unreadable directories outside pruned subtrees keep their `PermissionDenied` barrier (§4.1.3, **I10**).
+3. **NFC collisions on the directory itself.** Siblings are grouped by NFC-normalized name *before* the prune check, so two raw directories normalizing to the same excluded `RelPath` are reported as `ScanIssue::NormalizationCollision` and omitted from `entries`, exactly as without pruning; neither is recorded as pruned.
+4. **`SymlinkPolicy::Follow`.** Pruning is decided by the entry's own `RelPath`, never by where a symlink points:
+   - a symlink whose own `RelPath` is excluded (e.g. `app/node_modules -> ../real_dir`) is emitted as a bare dereferenced `EntryKind::Directory` (after the usual containment and cycle guards) and not followed;
+   - a symlink outside any excluded directory that points *into* one (e.g. `src/dep -> ../node_modules`) has a non-excluded `RelPath` and is traversed normally.
+5. **Raw-name exception cache.** `LocalEndpoint` rebuilds its sparse `RelPath -> raw` exception map from each scan, so non-NFC names inside pruned subtrees are not cached. Direct operations on such paths still resolve correctly through the parent-directory NFC-equivalent fallback (§4.1.2).
+6. **Delta feeds are not pruned by the endpoint.** `ScanResult::Delta` batches stay complete so `remote_item_index` remains faithful to the delta cursor; `sumsync-runner` applies the same pruning while reconstructing the `EndpointSnapshot` (`docs/specs/runner.md` §8.7). Endpoints that do not override `scan_with_options` simply return unpruned results, which is always safe.

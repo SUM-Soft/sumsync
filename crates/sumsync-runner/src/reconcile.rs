@@ -3454,8 +3454,12 @@ async fn list_live_descendants(
             .collect()),
         ScanResult::Delta(batch) if batch.is_full_reset => {
             let root = endpoint.probe_root().await?;
-            let snapshot =
-                crate::planner::snapshot_from_scan(endpoint.id(), &root, ScanResult::Delta(batch))?;
+            let snapshot = crate::planner::snapshot_from_scan(
+                endpoint.id(),
+                &root,
+                ScanResult::Delta(batch),
+                None,
+            )?;
             Ok(snapshot
                 .entries
                 .into_iter()

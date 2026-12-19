@@ -132,6 +132,10 @@ pub enum ScanIssue {
 pub struct EndpointSnapshot {
     pub entries: BTreeMap<RelPath, FileEntry>,
     pub issues: Vec<ScanIssue>,
+    /// User-excluded directories whose contents were intentionally not traversed during scan (issue #104).
+    /// Every path here MUST also be present in `entries` as `EntryKind::Directory`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pruned_excluded_dirs: BTreeSet<RelPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +144,8 @@ pub struct RootInfo {
     pub root_id: Option<String>,
 }
 ```
+
+> **Opaque Pruned Subtrees (`EndpointSnapshot::pruned_excluded_dirs`, issue #104):** A scanner that skips traversal of a user-excluded directory (`DirectoryPruneDecision::PruneUserExcluded`, §3.3) MUST still emit the bare directory `FileEntry` in `entries` and record its path in `pruned_excluded_dirs`. The surviving directory entry is what keeps every planner safety pass sound (**I2/I6/I8/I10**, `docs/specs/engine.md` §6.1); the set tells the planner that the absence of descendants in `entries` means "not looked at", never "deleted". The field is additive and backwards compatible: it defaults to empty on deserialization and is omitted from serialized output when empty. Hard system-excluded directories (`PruneSystemExcluded`) are never recorded here because the planner ignores system-excluded paths wholesale.
 
 ### 3.3 Job Configuration & Policies
 
@@ -249,6 +255,23 @@ pub struct JobConfig {
 > 3. `entry.kind == EntryKind::File && !matches_size(entry.size)` — size bounds apply strictly to `EntryKind::File`, never `Directory` or `Symlink`. Pass `size: None` to evaluate path/glob rules only (engine Step 0 evaluates cross-side size boundary protection jointly per `docs/specs/engine.md` §6.1.3 instead of per side).
 >
 > `SymlinkPolicy::Skip` is a symlink policy, **not** a user `FilterRules` exclusion, so skipped symlinks are user-excluded only when they also fail path/glob rules. Consistent with this rule, `CompiledFilterRules::evaluate` applies `min_size`/`max_size` strictly to `EntryKind::File` entries — `Symlink` entries are never size-filtered.
+
+> **Canonical Directory-Pruning Predicate (issue #104):** `CompiledFilterRules::classify_directory_prune(dir) -> DirectoryPruneDecision` is the single predicate endpoint scanners consult before descending into a directory. It maps `evaluate_path(dir, EntryKind::Directory)` one-to-one:
+>
+> ```rust
+> pub enum DirectoryPruneDecision {
+>     Traverse,             // FilterDecision::Included: MUST descend
+>     PruneSystemExcluded,  // ExcludedBySystemRule: emit bare directory entry, do not descend
+>     PruneUserExcluded,    // ExcludedByUserFilter: emit bare directory entry, record it in
+>                           // `EndpointSnapshot::pruned_excluded_dirs`, do not descend
+> }
+> ```
+>
+> **Soundness:** pruning never changes which paths the planner treats as in scope, because
+> 1. `exclude_globs` and the directory-only `/**`-derived set are evaluated strictly **before** `include_globs`, and `FilterRules` has no negation (`!`) re-include rules, so `include_globs` can never re-admit a descendant of an excluded directory;
+> 2. `is_user_excluded` (above) already excludes every descendant of such a directory via ancestor matching, including `baseline_entries` descendants that need no live scan data;
+> 3. file-only excludes (`*.exe`), include-only rules, and `min_size`/`max_size` never yield `ExcludedByUserFilter` for `EntryKind::Directory` (a directory literally named `foo.exe` is excluded as a whole subtree by rule 2 either way);
+> 4. scanner and planner evaluate the same `CompiledFilterRules`, so glob matching cannot diverge. A caller that nevertheless passes mismatched scan/plan filters is caught by the planner's fail-closed barrier (`docs/specs/engine.md` §6.1).
 
 ### 3.4 Formal Planning, Conflict, Issue, Safety & Audit Contracts
 

@@ -384,7 +384,8 @@ async fn scan_progress_counts_exclude_system_excluded_versions_entries() {
 async fn scan_progress_reports_user_excluded_counts_per_side() {
     // Issue #103: `entries_excluded` must report the user-`FilterRules`-excluded subset of
     // planner-visible entries per side, while hard system exclusions (#94) stay uncounted
-    // in BOTH counts and excluded entries remain scanned for I2/I10 ancestor protection.
+    // in BOTH counts. Excluded directory subtrees are pruned from the scan (issue #104):
+    // only the bare directory entry is reported, which keeps I2/I10 ancestor protection.
     let ws = TempWorkspace::new("scan-excluded");
     // Left: 1 in-scope file, 1 glob-excluded file, a `/**`-excluded directory subtree, a
     // bare-directory-excluded subtree, plus a hard system-excluded version tree.
@@ -429,17 +430,16 @@ async fn scan_progress_reports_user_excluded_counts_per_side() {
     .unwrap();
 
     // `PlanOutcome` exposes the exact per-side counts without re-walking snapshots.
-    // Left planner-visible: keep.txt, tool.exe, node_modules, node_modules/pkg,
-    // node_modules/pkg/index.js, vendor, vendor/lib.rb = 7 (the `.sumsync-versions`
-    // tree is a hard system exclusion and is never counted).
+    // Left planner-visible: keep.txt, tool.exe, node_modules, vendor = 4 (the pruned
+    // directories contribute their bare entry only; the `.sumsync-versions` tree is a
+    // hard system exclusion and is never counted).
     // Left excluded: tool.exe (*.exe glob), node_modules (/**-derived directory exclude),
-    // node_modules/pkg + node_modules/pkg/index.js (ancestor exclude), vendor (bare
-    // directory exclude), vendor/lib.rb (ancestor exclude) = 6.
+    // vendor (bare directory exclude) = 3.
     assert_eq!(
         outcome.left_scan_counts,
         ScanCounts {
-            entries_scanned: 7,
-            entries_excluded: 6,
+            entries_scanned: 4,
+            entries_excluded: 3,
         },
         "Left scan counts must include the .sumsync-versions tree in NEITHER count"
     );
@@ -470,8 +470,60 @@ async fn scan_progress_reports_user_excluded_counts_per_side() {
             _ => None,
         })
     };
-    assert_eq!(scan_counts(Side::Left), Some((7, 6)));
+    assert_eq!(scan_counts(Side::Left), Some((4, 3)));
+    assert_eq!(
+        outcome.left_snapshot.pruned_excluded_dirs,
+        ["node_modules", "vendor"]
+            .into_iter()
+            .map(|p| RelPath::new(p).unwrap())
+            .collect()
+    );
     assert_eq!(scan_counts(Side::Right), Some((1, 0)));
+}
+
+#[tokio::test]
+async fn excluded_subtree_on_real_fs_survives_parent_delete_and_is_never_synced() {
+    // Issue #104 on a real filesystem: Right keeps un-synced files inside an excluded
+    // `node_modules`, which the pruned scan never enters. Deleting the parent on Left must
+    // never delete it on Right (I2/I10).
+    let ws = TempWorkspace::new("prune-real-fs");
+    for base in [&ws.left, &ws.right] {
+        write_file(base, "keep.txt", b"keep");
+        write_file(base, "app/main.rs", b"fn main() {}");
+    }
+    write_file(&ws.right, "app/node_modules/pkg/index.js", b"dependency");
+
+    let store = ws.open_store();
+    let job = ws.create_local_job(
+        &store,
+        "prune-real-fs",
+        JobConfig {
+            filters: FilterRules {
+                exclude_globs: vec!["**/node_modules/**".to_owned()],
+                ..FilterRules::default()
+            },
+            ..JobConfig::default()
+        },
+    );
+
+    let first = sync_job(Arc::clone(&store), &job.name, SyncOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.run.status, RunStatus::Completed);
+    assert!(!ws.left.join("app/node_modules").exists());
+
+    std::fs::remove_dir_all(ws.left.join("app")).unwrap();
+    let second = sync_job(Arc::clone(&store), &job.name, SyncOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(second.run.status, RunStatus::Completed);
+
+    assert!(!ws.right.join("app/main.rs").exists());
+    assert_eq!(
+        std::fs::read(ws.right.join("app/node_modules/pkg/index.js")).unwrap(),
+        b"dependency"
+    );
+    assert!(!ws.left.join("app").exists());
 }
 
 #[tokio::test]

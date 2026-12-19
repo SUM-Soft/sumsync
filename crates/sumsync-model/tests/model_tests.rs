@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use proptest::prelude::*;
 use sumsync_model::{
     Action, AuditOutcome, BaselineEntry, CaseFoldingMode, CompareMethod, CompareOutcome,
     ConfigError, Conflict, ConflictKind, ConflictPolicy, ContentHash, DecisionReason, DeltaBatch,
-    DeltaItem, DiffPlan, EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent,
-    ExpectedEntryState, FileEntry, FilterDecision, FilterError, FilterRules, HashAlgorithm,
-    HashError, HashStrength, IssueScope, IssueSeverity, JobConfig, JournalStatus,
+    DeltaItem, DiffPlan, DirectoryPruneDecision, EndpointCapabilities, EndpointSnapshot, EntryKind,
+    ExecutionEvent, ExpectedEntryState, FileEntry, FilterDecision, FilterError, FilterRules,
+    HashAlgorithm, HashError, HashStrength, IssueScope, IssueSeverity, JobConfig, JournalStatus,
     OverrideRequirement, PathDecision, PathError, PlanIssue, PlanIssueKind, RelPath,
     RemoteItemMetadata, SafetyPolicy, SafetyViolation, ScanIssue, Side, SymlinkPolicy, SyncMode,
     VerifyPolicy, VersioningPolicy,
@@ -870,6 +870,49 @@ fn is_user_excluded_never_reports_hard_system_excluded_paths() {
 }
 
 #[test]
+fn classify_directory_prune_only_prunes_wholly_excluded_directories() {
+    // Issue #104: only directories whose whole subtree the planner excludes may be pruned.
+    let compiled = FilterRules {
+        include_globs: vec!["**/*.rs".to_owned()],
+        exclude_globs: vec![
+            "**/node_modules/**".to_owned(),
+            "**/vendor".to_owned(),
+            "*.exe".to_owned(),
+        ],
+        min_size: Some(10),
+        max_size: Some(1_000),
+    }
+    .compile(Some(".trash"))
+    .unwrap();
+    let classify = |p: &str| compiled.classify_directory_prune(&RelPath::new(p).unwrap());
+
+    // `/**`-derived and bare-directory excludes prune, at any depth.
+    for dir in ["node_modules", "app/node_modules", "vendor", "a/b/vendor"] {
+        assert_eq!(classify(dir), DirectoryPruneDecision::PruneUserExcluded);
+    }
+    // A directory literally matching a file-style exclude is excluded as a whole subtree.
+    assert_eq!(
+        classify("tool.exe"),
+        DirectoryPruneDecision::PruneUserExcluded
+    );
+
+    // Include-only rules and size bounds never prune a directory; neither do near-misses.
+    for dir in ["src", "docs/notes", "vendorx", "node_modules_backup"] {
+        assert_eq!(classify(dir), DirectoryPruneDecision::Traverse);
+    }
+
+    // Hard system exclusions win over user excludes, including reserved temp artifacts.
+    for dir in [
+        ".sumsync-versions",
+        ".trash",
+        "vendor/.sumsync-versions",
+        "src/.sumsync.tmp.1a2b3c4d.op-uuid",
+    ] {
+        assert_eq!(classify(dir), DirectoryPruneDecision::PruneSystemExcluded);
+    }
+}
+
+#[test]
 fn size_bounds_apply_to_files_only_including_evaluate_and_helper() {
     // `max_size` excludes oversized `File` entries only — `Directory` and `Symlink` are
     // never size-filtered (`docs/specs/engine.md` §6.1.3) — in BOTH the canonical
@@ -1174,10 +1217,21 @@ fn delta_baseline_and_event_contracts_roundtrip_json() {
             normalized_path: RelPath::new("Caf\u{00e9}").unwrap(),
             raw_names: vec!["Caf\u{00e9}".to_owned(), "Cafe\u{0301}".to_owned()],
         }],
+        pruned_excluded_dirs: BTreeSet::new(),
     };
-    let snap_rt: EndpointSnapshot =
-        serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    let snap_json = serde_json::to_string(&snap).unwrap();
+    // Additive field (issue #104): omitted when empty, defaulted when absent.
+    assert!(!snap_json.contains("pruned_excluded_dirs"));
+    let snap_rt: EndpointSnapshot = serde_json::from_str(&snap_json).unwrap();
     assert_eq!(snap_rt, snap);
+
+    let pruned_snap = EndpointSnapshot {
+        pruned_excluded_dirs: BTreeSet::from([RelPath::new("app/node_modules").unwrap()]),
+        ..EndpointSnapshot::default()
+    };
+    let pruned_rt: EndpointSnapshot =
+        serde_json::from_str(&serde_json::to_string(&pruned_snap).unwrap()).unwrap();
+    assert_eq!(pruned_rt, pruned_snap);
 
     let ev = ExecutionEvent::LockAcquired {
         job_id: "job-1".to_owned(),

@@ -36,9 +36,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sumsync_model::{
-    CaseFoldingMode, ContentHash, EndpointCapabilities, EndpointSnapshot, EntryKind,
-    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy,
-    VerifyPolicy,
+    CaseFoldingMode, CompiledFilterRules, ContentHash, EndpointCapabilities, EndpointSnapshot,
+    EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue,
+    SymlinkPolicy, VerifyPolicy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
@@ -48,7 +48,8 @@ use crate::error::StorageError;
 use crate::hash::ContentHasher;
 use crate::temp::{is_matching_temp_file, job_prefix, temp_file_name};
 use crate::types::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, WriteReceipt,
+    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions, ScanResult,
+    WriteReceipt, should_descend,
 };
 
 pub use os::LockRetryConfig;
@@ -519,6 +520,7 @@ fn scan_dir_recursive(
     parent_rel: Option<&RelPath>,
     symlink_policy: SymlinkPolicy,
     platform: &os::RootPlatformInfo,
+    prune_rules: Option<&CompiledFilterRules>,
     active_dirs: &mut HashSet<os::DirIdentity>,
     snapshot: &mut EndpointSnapshot,
     raw_exceptions: &mut HashMap<RelPath, OsString>,
@@ -753,6 +755,11 @@ fn scan_dir_recursive(
                                         .insert(child_rel.clone(), OsString::from(raw_name));
                                 }
                                 snapshot.entries.insert(child_rel.clone(), entry);
+                                // A dereferenced directory is pruned by its own `RelPath`,
+                                // wherever the symlink points.
+                                if !should_descend(prune_rules, &child_rel, snapshot) {
+                                    continue;
+                                }
                                 active_dirs.insert(dir_id.clone());
                                 scan_dir_recursive(
                                     canonical_root,
@@ -760,6 +767,7 @@ fn scan_dir_recursive(
                                     Some(&child_rel),
                                     symlink_policy,
                                     platform,
+                                    prune_rules,
                                     active_dirs,
                                     snapshot,
                                     raw_exceptions,
@@ -822,6 +830,10 @@ fn scan_dir_recursive(
             }
             snapshot.entries.insert(child_rel.clone(), entry);
 
+            if !should_descend(prune_rules, &child_rel, snapshot) {
+                continue;
+            }
+
             let dir_id = os::dir_identity(&child_path, &lmeta, &child_path);
             if active_dirs.insert(dir_id.clone()) {
                 scan_dir_recursive(
@@ -830,6 +842,7 @@ fn scan_dir_recursive(
                     Some(&child_rel),
                     symlink_policy,
                     platform,
+                    prune_rules,
                     active_dirs,
                     snapshot,
                     raw_exceptions,
@@ -1038,11 +1051,21 @@ impl StorageEndpoint for LocalEndpoint {
         .await
     }
 
-    async fn scan(&self, _cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.scan_with_options(cursor, &ScanOptions::default())
+            .await
+    }
+
+    async fn scan_with_options(
+        &self,
+        _cursor: Option<&str>,
+        options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
         let canonical_root = self.canonical_root.clone();
         let symlink_policy = self.symlink_policy;
         let platform = self.runtime_state_snapshot().platform;
         let cache = self.raw_name_exceptions.clone();
+        let prune_rules = options.prune_rules.clone();
 
         let snapshot = run_blocking(move || {
             ensure_root_available(&canonical_root)?;
@@ -1062,6 +1085,7 @@ impl StorageEndpoint for LocalEndpoint {
                 None,
                 symlink_policy,
                 &platform,
+                prune_rules.as_deref(),
                 &mut active_dirs,
                 &mut snapshot,
                 &mut new_exceptions,

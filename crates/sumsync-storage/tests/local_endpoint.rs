@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sumsync_model::{
-    CaseFoldingMode, EndpointCapabilities, EntryKind, ExpectedEntryState, HashAlgorithm, RelPath,
-    ScanIssue, SymlinkPolicy, VerifyPolicy,
+    CaseFoldingMode, EndpointCapabilities, EntryKind, ExpectedEntryState, FilterRules,
+    HashAlgorithm, RelPath, ScanIssue, SymlinkPolicy, VerifyPolicy,
 };
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, LocalEndpoint, PreCommitHook, ScanResult, StorageEndpoint,
-    StorageError, TMP_PREFIX, case_file_name, compute_bytes_hash, job_prefix, swap_file_name,
-    temp_file_name,
+    BoxAsyncRead, CheckpointCallback, LocalEndpoint, PreCommitHook, ScanOptions, ScanResult,
+    StorageEndpoint, StorageError, TMP_PREFIX, case_file_name, compute_bytes_hash, job_prefix,
+    swap_file_name, temp_file_name,
 };
 use tokio::io::AsyncReadExt;
 
@@ -3214,4 +3214,161 @@ async fn macos_apfs_probe_root_dynamically_probes_case_sensitivity_and_cleans_up
             "read-only APFS probe_root must leave zero probe temp files: {names:?}"
         );
     }
+}
+
+// ============================================================================
+// Scan Pruning of Excluded Directory Subtrees (issue #104, `docs/specs/storage.md` §4.3)
+// ============================================================================
+
+fn prune_options(exclude_globs: &[&str]) -> ScanOptions {
+    let rules = FilterRules {
+        exclude_globs: exclude_globs.iter().map(|g| (*g).to_owned()).collect(),
+        ..FilterRules::default()
+    }
+    .compile(None)
+    .expect("valid filter rules");
+    ScanOptions::pruned_by(Arc::new(rules))
+}
+
+async fn full_scan(ep: &LocalEndpoint, options: &ScanOptions) -> sumsync_model::EndpointSnapshot {
+    let ScanResult::Full { snapshot, .. } = ep
+        .scan_with_options(None, options)
+        .await
+        .expect("scan succeeds")
+    else {
+        panic!("expected Full scan");
+    };
+    snapshot
+}
+
+#[tokio::test]
+async fn pruned_scan_skips_excluded_and_system_subtrees_on_real_fs() {
+    let dir = TempDir::new("prune_scan");
+    for (path, bytes) in [
+        ("src/main.rs", b"fn main() {}".as_slice()),
+        ("app/keep.txt", b"keep"),
+        ("app/node_modules/pkg/index.js", b"module"),
+        ("app/node_modules/locked/secret.js", b"secret"),
+        ("vendor/lib.rs", b"lib"),
+        (".sumsync-versions/2026/old.txt", b"old"),
+    ] {
+        let full = dir.path().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, bytes).unwrap();
+    }
+    let ep = LocalEndpoint::new("prune", dir.path()).unwrap();
+    let options = prune_options(&["**/node_modules/**", "**/vendor"]);
+
+    // An unreadable directory nested inside the excluded subtree (skipped when the test
+    // runs as root, where directory permissions are not enforced).
+    let locked = dir.path().join("app/node_modules/locked");
+    let guard = UnreadableDirGuard::lock(&locked);
+
+    let unpruned = full_scan(&ep, &ScanOptions::default()).await;
+    assert!(unpruned.pruned_excluded_dirs.is_empty());
+    assert!(
+        unpruned
+            .entries
+            .contains_key(&rel("app/node_modules/pkg/index.js"))
+    );
+    assert!(
+        unpruned
+            .entries
+            .contains_key(&rel(".sumsync-versions/2026/old.txt"))
+    );
+    if guard.is_some() {
+        assert!(unpruned.issues.iter().any(|issue| matches!(
+            issue,
+            ScanIssue::PermissionDenied { path, is_directory: true, .. }
+                if path == &rel("app/node_modules/locked")
+        )));
+    }
+
+    let pruned = full_scan(&ep, &options).await;
+    let paths: Vec<&str> = pruned.entries.keys().map(RelPath::as_str).collect();
+    assert_eq!(
+        paths,
+        vec![
+            ".sumsync-versions",
+            "app",
+            "app/keep.txt",
+            "app/node_modules",
+            "src",
+            "src/main.rs",
+            "vendor",
+        ]
+    );
+    for dir_path in [".sumsync-versions", "app/node_modules", "vendor"] {
+        assert_eq!(pruned.entries[&rel(dir_path)].kind, EntryKind::Directory);
+    }
+    assert_eq!(
+        pruned.pruned_excluded_dirs,
+        [rel("app/node_modules"), rel("vendor")]
+            .into_iter()
+            .collect()
+    );
+    // The unreadable directory inside the pruned subtree is never opened.
+    assert!(pruned.issues.is_empty(), "{:?}", pruned.issues);
+
+    // Bare entries of pruned directories match what an unpruned scan reports for them.
+    for dir_path in [".sumsync-versions", "app/node_modules", "vendor"] {
+        assert_eq!(
+            pruned.entries[&rel(dir_path)].file_id,
+            unpruned.entries[&rel(dir_path)].file_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn pruned_scan_under_follow_prunes_by_rel_path_not_symlink_target() {
+    let dir = TempDir::new("prune_follow");
+    let root = dir.path();
+    for (path, bytes) in [
+        ("node_modules/m.js", b"module".as_slice()),
+        ("real_dir/inner.txt", b"inner"),
+        ("src/main.rs", b"fn main() {}"),
+        ("app/keep.txt", b"keep"),
+    ] {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, bytes).unwrap();
+    }
+    // A symlink outside any excluded directory pointing INTO one ...
+    if !try_create_dir_symlink(&root.join("src/dep"), &root.join("node_modules")) {
+        return;
+    }
+    // ... and a symlink whose own path is excluded pointing OUT to an in-scope directory.
+    assert!(try_create_dir_symlink(
+        &root.join("app/node_modules"),
+        &root.join("real_dir")
+    ));
+
+    let ep = LocalEndpoint::new("prune_follow", root)
+        .unwrap()
+        .with_symlink_policy(SymlinkPolicy::Follow);
+    let pruned = full_scan(&ep, &prune_options(&["**/node_modules/**"])).await;
+    assert!(pruned.issues.is_empty(), "{:?}", pruned.issues);
+
+    // `src/dep` is not excluded, so its dereferenced contents are in scope.
+    assert_eq!(pruned.entries[&rel("src/dep")].kind, EntryKind::Directory);
+    assert!(pruned.entries.contains_key(&rel("src/dep/m.js")));
+    // The same directory reached through its excluded real path is pruned.
+    assert!(!pruned.entries.contains_key(&rel("node_modules/m.js")));
+    // The excluded symlink is emitted as a bare directory and never followed.
+    assert_eq!(
+        pruned.entries[&rel("app/node_modules")].kind,
+        EntryKind::Directory
+    );
+    assert!(
+        !pruned
+            .entries
+            .contains_key(&rel("app/node_modules/inner.txt"))
+    );
+    assert!(pruned.entries.contains_key(&rel("real_dir/inner.txt")));
+    assert_eq!(
+        pruned.pruned_excluded_dirs,
+        [rel("app/node_modules"), rel("node_modules")]
+            .into_iter()
+            .collect()
+    );
 }

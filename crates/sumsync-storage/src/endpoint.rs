@@ -8,7 +8,8 @@ use sumsync_model::{
 
 use crate::error::StorageError;
 use crate::types::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, WriteReceipt,
+    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions, ScanResult,
+    WriteReceipt,
 };
 
 /// Unified async conditional storage abstraction implemented by `MemoryEndpoint`,
@@ -39,6 +40,25 @@ pub trait StorageEndpoint: Send + Sync {
     /// Delta-capable endpoints MUST return [`StorageError::CursorExpired`] on `HTTP 410` so
     /// the runner clears its cursor and retries with `cursor = None`.
     async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError>;
+
+    /// Like [`Self::scan`], additionally honoring [`ScanOptions`].
+    ///
+    /// With `options.prune_rules` set, a full scan MUST NOT descend into a directory
+    /// classified as pruned by `CompiledFilterRules::classify_directory_prune`: it emits
+    /// the bare directory entry and, for `PruneUserExcluded`, records the path in
+    /// `EndpointSnapshot::pruned_excluded_dirs` (`docs/specs/storage.md` §4.3). Delta
+    /// feeds are never pruned here; `sumsync-runner` prunes while reconstructing the
+    /// snapshot so `remote_item_index` stays complete.
+    ///
+    /// The default implementation ignores the options and performs an unpruned scan, which
+    /// is always safe.
+    async fn scan_with_options(
+        &self,
+        cursor: Option<&str>,
+        _options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
+        self.scan(cursor).await
+    }
 
     /// Recursively enumerates a remote subtree by backend `item_id` (used by `sumsync-runner`
     /// when a folder moves into the sync root during `/delta` without listing its children).

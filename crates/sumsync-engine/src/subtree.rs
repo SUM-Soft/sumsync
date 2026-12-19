@@ -43,7 +43,9 @@ fn finalize_conflict_dir_renames(state: &mut PlannerState<'_>) {
             continue;
         }
 
-        if has_hard_blocker_descendant(state, &item.path) {
+        if has_hard_blocker_descendant(state, &item.path)
+            || hides_pruned_paths_under_length_limit(state, &item)
+        {
             veto_conflict_dir_rename(state, item);
             continue;
         }
@@ -114,6 +116,21 @@ fn has_hard_blocker_descendant(state: &PlannerState<'_>, root: &RelPath) -> bool
             !rec.excluded_by_system
                 && (rec.blocked_by_scan || rec.needs_hash || !rec.issue_indices.is_empty())
         })
+}
+
+/// Renaming a loser directory moves everything inside it, including the un-scanned
+/// contents of pruned user-excluded directories (issue #104). Those hidden paths cannot be
+/// validated against `max_path_len`, so the rename is vetoed on length-limited endpoints.
+fn hides_pruned_paths_under_length_limit(
+    state: &PlannerState<'_>,
+    item: &PendingConflictDirRename,
+) -> bool {
+    state.caps(item.loser_side).max_path_len.is_some()
+        && !descendants_in_set(
+            &state.snapshot(item.loser_side).pruned_excluded_dirs,
+            &item.path,
+        )
+        .is_empty()
 }
 
 fn veto_conflict_dir_rename(state: &mut PlannerState<'_>, item: PendingConflictDirRename) {

@@ -10,7 +10,7 @@ use sumsync_model::{
     HashAlgorithm, JobConfig, RelPath, RootInfo, ScanIssue, Side,
 };
 use sumsync_state::StateStore;
-use sumsync_storage::{ScanResult, StorageEndpoint, StorageError};
+use sumsync_storage::{ScanOptions, ScanResult, StorageEndpoint, StorageError};
 use tokio_util::sync::CancellationToken;
 
 use crate::delta::{
@@ -90,7 +90,11 @@ pub async fn plan_endpoints(
     let left_caps = left.capabilities();
     let right_caps = right.capabilities();
 
-    let (left_scan, right_scan) = tokio::try_join!(left.scan(None), right.scan(None))?;
+    let scan_options = pruning_scan_options(&compiled_filters);
+    let (left_scan, right_scan) = tokio::try_join!(
+        left.scan_with_options(None, &scan_options),
+        right.scan_with_options(None, &scan_options),
+    )?;
     let left_full_scan_cursor = match &left_scan {
         ScanResult::Full { new_cursor, .. } => new_cursor.clone(),
         ScanResult::Delta(_) => None,
@@ -99,8 +103,10 @@ pub async fn plan_endpoints(
         ScanResult::Full { new_cursor, .. } => new_cursor.clone(),
         ScanResult::Delta(_) => None,
     };
-    let left_snapshot = snapshot_from_scan(left.id(), &left_root, left_scan)?;
-    let right_snapshot = snapshot_from_scan(right.id(), &right_root, right_scan)?;
+    let left_snapshot =
+        snapshot_from_scan(left.id(), &left_root, left_scan, Some(&compiled_filters))?;
+    let right_snapshot =
+        snapshot_from_scan(right.id(), &right_root, right_scan, Some(&compiled_filters))?;
 
     run_two_pass_planning(
         left,
@@ -158,6 +164,7 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
     let left_caps = left.capabilities();
     let right_caps = right.capabilities();
 
+    let scan_options = pruning_scan_options(&compiled_filters);
     let (left_scanned, right_scanned) = tokio::try_join!(
         scan_endpoint_with_state_fenced(
             store,
@@ -166,6 +173,7 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
             left,
             &left_root,
             &left_caps,
+            &scan_options,
             plan_now_ms,
             cancel,
             emitter,
@@ -177,6 +185,7 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
             right,
             &right_root,
             &right_caps,
+            &scan_options,
             plan_now_ms,
             cancel,
             emitter,
@@ -236,6 +245,7 @@ pub(crate) async fn plan_endpoints_with_state_readonly(
     let left_caps = left.capabilities();
     let right_caps = right.capabilities();
 
+    let scan_options = pruning_scan_options(&compiled_filters);
     let (left_snapshot, right_snapshot) = tokio::try_join!(
         scan_endpoint_with_state_readonly(
             store,
@@ -244,6 +254,7 @@ pub(crate) async fn plan_endpoints_with_state_readonly(
             left,
             &left_root,
             &left_caps,
+            &scan_options,
             cancel,
         ),
         scan_endpoint_with_state_readonly(
@@ -253,6 +264,7 @@ pub(crate) async fn plan_endpoints_with_state_readonly(
             right,
             &right_root,
             &right_caps,
+            &scan_options,
             cancel,
         ),
     )?;
@@ -526,12 +538,23 @@ pub(crate) async fn plan_conflict_resolution_from_outcome(
     Ok(diff_plan)
 }
 
+/// Scan options used by every runner-driven planning scan: prune directory subtrees the
+/// job's own filters exclude wholesale (`docs/specs/runner.md` §8.7, issue #104). The same
+/// compiled rules are handed to `sumsync-engine`, so scanner and planner cannot disagree.
+fn pruning_scan_options(compiled_filters: &CompiledFilterRules) -> ScanOptions {
+    ScanOptions::pruned_by(Arc::new(compiled_filters.clone()))
+}
+
 /// Converts a full scan (or full-reset [`DeltaBatch`]) into a normalized [`EndpointSnapshot`],
 /// reconstructing `RelPath` top-down from `root.root_id` (`docs/specs/onedrive.md`).
+///
+/// `prune_rules` prunes the snapshot reconstructed from a full-reset delta feed; a
+/// [`ScanResult::Full`] snapshot is returned as the endpoint produced it.
 pub(crate) fn snapshot_from_scan(
     endpoint_id: &str,
     root: &RootInfo,
     scan_result: ScanResult,
+    prune_rules: Option<&CompiledFilterRules>,
 ) -> Result<EndpointSnapshot, RunnerError> {
     match scan_result {
         ScanResult::Full { snapshot, .. } => Ok(snapshot),
@@ -539,15 +562,15 @@ pub(crate) fn snapshot_from_scan(
             let Some(root_id) = root.root_id.as_deref().filter(|id| !id.trim().is_empty()) else {
                 if batch.items.is_empty() {
                     return Ok(EndpointSnapshot {
-                        entries: std::collections::BTreeMap::new(),
                         issues: batch.issues,
+                        ..EndpointSnapshot::default()
                     });
                 }
                 return Err(RunnerError::Storage(StorageError::RootUnavailable(
                     format!("delta endpoint '{endpoint_id}' probe_root returned no root_item_id"),
                 )));
             };
-            Ok(reconstruct_full_reset_snapshot(root_id, batch))
+            Ok(reconstruct_full_reset_snapshot(root_id, batch, prune_rules))
         }
         ScanResult::Delta(_) => Err(RunnerError::UnsupportedEndpoint(format!(
             "incremental delta scan from '{endpoint_id}' requires remote_item_index merge"
@@ -721,7 +744,7 @@ mod tests {
             is_full_reset: true,
         };
 
-        let snap = snapshot_from_scan("od", &root, ScanResult::Delta(batch))
+        let snap = snapshot_from_scan("od", &root, ScanResult::Delta(batch), None)
             .expect("full-reset delta reconstruct");
         assert!(snap.entries.contains_key(&RelPath::new("docs").unwrap()));
         assert!(
@@ -789,7 +812,7 @@ mod tests {
             is_full_reset: false,
         };
         assert!(matches!(
-            snapshot_from_scan("od", &root, ScanResult::Delta(batch)),
+            snapshot_from_scan("od", &root, ScanResult::Delta(batch), None),
             Err(RunnerError::UnsupportedEndpoint(_))
         ));
     }
@@ -816,7 +839,7 @@ mod tests {
         }
         EndpointSnapshot {
             entries: map,
-            issues: Vec::new(),
+            ..EndpointSnapshot::default()
         }
     }
 
