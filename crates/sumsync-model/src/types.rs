@@ -1,6 +1,6 @@
 //! Core domain entities for `sumsync-model`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -281,6 +281,11 @@ pub enum ScanIssue {
 pub struct EndpointSnapshot {
     pub entries: BTreeMap<RelPath, FileEntry>,
     pub issues: Vec<ScanIssue>,
+    /// User-excluded directories whose contents were intentionally not traversed during
+    /// scan (issue #104). Every path here MUST also be present in `entries` as
+    /// [`EntryKind::Directory`]; the planner fails closed on any path that is not.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pruned_excluded_dirs: BTreeSet<RelPath>,
 }
 
 /// Lightweight root identity returned by `StorageEndpoint::probe_root`.

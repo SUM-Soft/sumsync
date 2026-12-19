@@ -263,6 +263,23 @@ pub enum FilterDecision {
     ExcludedByUserFilter,
 }
 
+/// Scan-time traversal decision for a directory (`docs/specs/model.md` §3.3, issue #104).
+///
+/// Returned by [`CompiledFilterRules::classify_directory_prune`] so endpoint scanners can
+/// skip descending into subtrees the planner would exclude wholesale anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryPruneDecision {
+    /// The scanner MUST descend into this directory.
+    Traverse,
+    /// Hard system exclusion (version trash folder or reserved temp artifact): the scanner
+    /// emits the bare directory entry and does not descend.
+    PruneSystemExcluded,
+    /// User `exclude_globs` exclusion (including the directory-only `/**`-derived set):
+    /// the scanner MUST emit the bare directory entry, record the path in
+    /// `EndpointSnapshot::pruned_excluded_dirs`, and not descend.
+    PruneUserExcluded,
+}
+
 /// Pure, compiled filter evaluator used by `sumsync-engine` prior to 3-way classification.
 #[derive(Debug, Clone)]
 pub struct CompiledFilterRules {
@@ -397,6 +414,22 @@ impl CompiledFilterRules {
         }
 
         kind == EntryKind::File && size.is_some_and(|sz| !self.matches_size(sz))
+    }
+
+    /// Canonical scan-pruning predicate for a directory at `dir` (issue #104).
+    ///
+    /// Pruning is sound because `exclude_globs` (and the directory-only `/**`-derived set)
+    /// are evaluated strictly before `include_globs` and `FilterRules` has no negation
+    /// rules, so nothing can re-admit a descendant of an excluded directory:
+    /// [`Self::is_user_excluded`] marks every such descendant excluded via ancestor
+    /// matching. File-only excludes, include-only rules, and size bounds never exclude a
+    /// directory and therefore never prune.
+    pub fn classify_directory_prune(&self, dir: &RelPath) -> DirectoryPruneDecision {
+        match self.evaluate_path(dir, EntryKind::Directory) {
+            FilterDecision::Included => DirectoryPruneDecision::Traverse,
+            FilterDecision::ExcludedBySystemRule => DirectoryPruneDecision::PruneSystemExcluded,
+            FilterDecision::ExcludedByUserFilter => DirectoryPruneDecision::PruneUserExcluded,
+        }
     }
 }
 
