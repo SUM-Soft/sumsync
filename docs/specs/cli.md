@@ -291,5 +291,50 @@ sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--concurrency <
   - `sumsync sync` and `sumsync conflicts resolve` automatically load (or initialize and persist) the §9.3 `UploadSessionCipher` keyring in the active `SecretStore` so `transfer_journal.upload_session_url_enc` is always AEAD-encrypted at chunk checkpoints and seamlessly adopted across crashes/restarts.
   - Optional `SUMSYNC_ONEDRIVE_GRAPH_URL` overrides the Microsoft Graph base URL (defaults to `https://graph.microsoft.com/v1.0`) for hermetic local/CI testing against a mocked Graph server; validated to require `https://` or loopback-only `http://` (`127.0.0.1` / `localhost` / `::1`) with no query parameters, fragments, or embedded credentials.
 
+### 11.7 Run Durations & Per-Phase Timings (`sumsync plan` / `sumsync sync`)
+
+After `sumsync plan`, `sumsync sync`, and `sumsync sync --dry-run` (which delegates to the plan path), the CLI reports the total monotonic run duration and per-phase timings so large jobs can be quantified, compared across runs, and profiled (which phase dominates: reconcile vs. scan vs. plan vs. execute) — including from unattended/scheduled run logs. `sumsync conflicts resolve` is out of scope.
+
+- **Scope & Public API Boundary:** Timing collection, formatting, and the JSON DTOs live entirely inside `apps/sumsync-cli`. The public APIs of `sumsync-model` (`ExecutionEvent`), `sumsync-runner` (`SyncOutcome`, `PlanOutcome`), and `sumsync-state` (SQLite schema) are unchanged; timings are derived solely from the existing `ExecutionEvent` stream plus a CLI-side monotonic observer.
+- **Monotonic Clock Only:** All durations are measured with `std::time::Instant` — never wall-clock `SystemTime` / `started_at_ms` differences — so NTP steps, manual clock adjustments, or DST transitions can never produce negative or skewed durations. `Duration::as_millis()` is converted via `u64::try_from(...).unwrap_or(u64::MAX)`.
+- **Tracker Start Point:** The phase tracker starts right after CLI argument validation and job resolution, so usage errors and `JobNotFound` errors never emit spurious timing lines or `[aborted]` footers.
+- **Per-Side Left/Right Scan Durations Are Intentionally Out of Scope:** The runner scans both endpoints concurrently via `tokio::try_join!` and emits both `ExecutionEvent::ScanProgress` events (`Left`, then `Right`) back-to-back *after* both scans finish, so a CLI-only observer cannot attribute separate Left vs. Right durations. The `scan` phase therefore reports the **combined parallel scan phase** (probe_root + concurrent Left/Right scan + delta merge).
+- **Phase Boundaries (measured intervals over the `ExecutionEvent` stream):**
+
+  | Field | Commands | Measured Interval (monotonic `Instant`) |
+  |---|---|---|
+  | `reconcile_ms` | `sync` | `ReconciliationStarted` -> `ReconciliationCompleted` (omitted / `None` when no reconciliation runs) |
+  | `scan_ms` | `plan`, `sync` | End of `ReconciliationCompleted` (else `LockAcquired` for `sync`, or command start for `plan`) -> second `ScanProgress` event |
+  | `plan_ms` | `plan`, `sync` | Second `ScanProgress` event -> `PlanReady` (pure 3-way diff + two-pass `compute_hash` loop) |
+  | `execute_ms` | `sync` | `PlanReady` -> `RunFinished` / return from `sync_job_with_endpoints` (omitted / `None` when blocked at the safety gate or aborted before execution began) |
+  | `duration_ms` | `plan`, `sync` | Total monotonic elapsed time from run start to completion or error termination |
+
+- **Human-Readable Duration Formatting:** Compact, at-most-two-unit, **truncating** rules (never rounding, so `59.9s` stays `59s` instead of carrying to `60s`):
+
+  | Range | Format | Examples |
+  |---|---|---|
+  | `< 1s` (`0 ..= 999 ms`) | `{ms}ms` | `0ms`, `850ms`, `999ms` |
+  | `1s .. < 60s` (`1_000 ..= 59_999 ms`) | `{s}s` | `1s`, `42s`, `59s` |
+  | `1m .. < 1h` (`60 ..= 3_599 s`) | `{m}m {s:02}s` | `1m 00s`, `2m 10s`, `59m 59s` |
+  | `1h .. < 1d` (`3_600 ..= 86_399 s`) | `{h}h {m:02}m` | `1h 00m`, `1h 03m`, `23h 59m` |
+  | `>= 1d` (`>= 86_400 s`) | `{d}d {h:02}h` | `1d 00h`, `1d 01h`, `2d 05h` |
+
+- **stderr Progress Lines (only when not `--json`; `sumsync plan` is now wired to the progress observer for both human-readable and `--json` runs):**
+  - `[lock] acquired job=... fencing_token=...`, `[scan] Left: N entries`, `[scan] Right: N entries` keep their existing clean format (coordinated with issue #103's optional `(N excluded by filters)` suffix).
+  - `[scan] complete (<dur>)` prints once both parallel scans finish (before any Pass-2 hashing starts).
+  - When reconciliation ran, `[reconcile] done ...` gains a trailing `(<dur>)`.
+  - `[plan] actions=... conflicts=... issues=... safety_violations=... (<dur>)` gains the plan-phase duration.
+  - `[done] run=... status=... copied=... moved=... deleted=... conflicts=... duration=<total> (<phase breakdown>)` gains the total duration and the phases that ran (e.g. `(scan 1m 52s, plan 400ms, execute 200ms)`; `reconcile <dur>, ` is included when reconciliation ran).
+- **stdout Final Summary (only when not `--json`):**
+  - `sumsync sync`: the existing `Sync '<job>' finished: run_id=... status=... fencing_token=...` line gains `duration=<dur>`, followed by a `  timings: reconcile=<dur> scan=<dur> plan=<dur> execute=<dur>` line (`=`-joined, space-separated; phases that did not run are omitted; the counters line is unchanged).
+  - `sumsync plan` / `sumsync sync --dry-run`: the header line gains ` [duration=<dur>]:` before the colon (`Dry-Run Plan for '<job>' (<job_id>, mode=<mode>) [duration=1m 52s]:`), followed by a `  Timings: scan=<dur> plan=<dur>` line after the intact `Summary: ...` line.
+- **Failed, Cancelled, and Safety-Blocked Runs:**
+  - When `sync_job_with_endpoints` returns `Ok(outcome)` with `status != Completed`, the summary (including `duration` and `timings`) is rendered before the CLI exits non-zero with `RunUnsuccessful`.
+  - When `plan_job_with_endpoints` or `sync_job_with_endpoints` returns `Err(err)` (e.g. `SafetyBlocked`, `Cancelled`, `LeaseLost`, `StorageError`), human-readable mode prints an elapsed-time footer `[aborted] elapsed=<dur> (<phases that completed>)` to `stderr` before propagating the error (same space-separated breakdown style as `[done]`, e.g. `[aborted] elapsed=2s (scan 1m 52s, plan 400ms)`), so the user still sees how long the run ran before terminating. `execute <dur>` is omitted from the footer when the run was blocked at the safety gate or aborted before execution began.
+- **Machine-Readable `--json` Output (additive, backwards-compatible CLI DTOs):**
+  - `sumsync plan --json` / `sumsync sync --dry-run --json` (`PlanReport`): adds `duration_ms: u64` and `timings` (`PhaseTimings` with `reconcile_ms`, `scan_ms`, `plan_ms`, `execute_ms` — each an optional `u64` omitted when the phase did not run), while preserving all existing top-level keys (`job_id`, `job_name`, `mode`, `dry_run`, `summary`, `plan`).
+  - `sumsync sync --json` (`SyncReport`): wraps the runner's `SyncOutcome` verbatim via `#[serde(flatten)]` — preserving every existing top-level key (`run`, `plan`, `actions_executed`, `actions_skipped_concurrent`, `actions_failed`, `versions_pruned`, `history_runs_pruned`) — and appends `duration_ms` and `timings`.
+  - In `--json` mode, `stdout` remains strictly valid JSON and `stderr` stays free of progress lines and timing footers (timing collection is still active so the additive fields are populated).
+
 
 

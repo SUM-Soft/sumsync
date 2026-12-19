@@ -5,6 +5,7 @@ mod auth_store;
 mod cli;
 mod commands;
 mod format;
+mod timing;
 
 use std::process::ExitCode;
 

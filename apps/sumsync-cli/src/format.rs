@@ -1,6 +1,7 @@
 //! Human-readable and structured JSON formatting for `sumsync-cli`.
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use serde::Serialize;
 use sumsync_model::{
@@ -38,6 +39,137 @@ pub struct JobDeleteReport {
     pub lock_file_removed: bool,
 }
 
+/// Converts a monotonic [`Duration`] to whole milliseconds, saturating at [`u64::MAX`]
+/// so absurd elapsed times can never overflow the CLI's JSON DTOs.
+pub fn duration_to_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Formats a monotonic [`Duration`] as a compact, at-most-two-unit, **truncating** human-
+/// readable string (never rounding, so `59.9s` stays `59s` instead of carrying to `60s`):
+///
+/// | Range | Format | Example |
+/// |---|---|---|
+/// | `< 1s` | `{ms}ms` | `850ms` |
+/// | `1s .. < 60s` | `{s}s` | `42s` |
+/// | `1m .. < 1h` | `{m}m {s:02}s` | `2m 10s` |
+/// | `1h .. < 1d` | `{h}h {m:02}m` | `1h 03m` |
+/// | `>= 1d` | `{d}d {h:02}h` | `1d 01h` |
+pub fn format_duration(duration: Duration) -> String {
+    let total_ms = duration.as_millis();
+    if total_ms < 1_000 {
+        return format!("{total_ms}ms");
+    }
+
+    let total_secs = total_ms / 1_000;
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+
+    let total_mins = total_secs / 60;
+    if total_mins < 60 {
+        return format!("{total_mins}m {:02}s", total_secs % 60);
+    }
+
+    let total_hours = total_secs / 3_600;
+    if total_hours < 24 {
+        return format!("{total_hours}h {:02}m", total_mins % 60);
+    }
+
+    let total_days = total_secs / 86_400;
+    format!("{total_days}d {:02}h", total_hours % 24)
+}
+
+/// Per-phase monotonic elapsed times for a `sumsync plan` / `sumsync sync` run. Phases that
+/// did not run (e.g. no startup reconciliation, or execution blocked at the safety gate) are
+/// omitted from `--json` output via `skip_serializing_if`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[allow(clippy::struct_field_names)]
+pub struct PhaseTimings {
+    /// `ReconciliationStarted` -> `ReconciliationCompleted` (only when reconciliation ran).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconcile_ms: Option<u64>,
+    /// Lock/reconciliation end (or command start) -> second `ScanProgress` event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_ms: Option<u64>,
+    /// Second `ScanProgress` event -> `PlanReady`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_ms: Option<u64>,
+    /// `PlanReady` -> `RunFinished` (omitted when blocked at the safety gate or aborted
+    /// before execution began).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_ms: Option<u64>,
+}
+
+impl PhaseTimings {
+    /// Renders the phases that ran as `reconcile=<dur> scan=<dur> plan=<dur> execute=<dur>`
+    /// (`=`-joined, space-separated) for the stdout summary lines, or `None` when no phase
+    /// was measured.
+    pub fn human_breakdown(&self) -> Option<String> {
+        self.render_breakdown("=", " ")
+    }
+
+    /// Renders the phases that ran as `reconcile <dur>, scan <dur>, plan <dur>, execute <dur>`
+    /// (space-separated, comma-joined) for the `[done]` progress line and `[aborted]` stderr
+    /// footer, or `None` when no phase was measured.
+    pub fn human_breakdown_spaced(&self) -> Option<String> {
+        self.render_breakdown(" ", ", ")
+    }
+
+    fn render_breakdown(&self, assign: &str, join: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(ms) = self.reconcile_ms {
+            parts.push(format!(
+                "reconcile{assign}{}",
+                format_duration(Duration::from_millis(ms))
+            ));
+        }
+        if let Some(ms) = self.scan_ms {
+            parts.push(format!(
+                "scan{assign}{}",
+                format_duration(Duration::from_millis(ms))
+            ));
+        }
+        if let Some(ms) = self.plan_ms {
+            parts.push(format!(
+                "plan{assign}{}",
+                format_duration(Duration::from_millis(ms))
+            ));
+        }
+        if let Some(ms) = self.execute_ms {
+            parts.push(format!(
+                "execute{assign}{}",
+                format_duration(Duration::from_millis(ms))
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(join))
+        }
+    }
+}
+
+/// Total monotonic run duration plus per-phase timings for one `plan`/`sync` invocation.
+#[derive(Debug, Clone, Default)]
+pub struct RunTimings {
+    /// Total elapsed monotonic time from run start to completion or error termination.
+    pub duration_ms: u64,
+    /// Per-phase breakdown (`None` entries mark phases that did not run).
+    pub timings: PhaseTimings,
+}
+
+/// Structured JSON payload for `sumsync sync --json`. Wraps the runner's [`SyncOutcome`]
+/// verbatim via `#[serde(flatten)]` (preserving every existing top-level key) and appends
+/// the CLI-only additive `duration_ms` / `timings` fields.
+#[derive(Debug, Serialize)]
+pub struct SyncReport {
+    #[serde(flatten)]
+    pub outcome: SyncOutcome,
+    pub duration_ms: u64,
+    pub timings: PhaseTimings,
+}
+
 /// Summary counts derived from a [`DiffPlan`].
 #[derive(Debug, Serialize)]
 pub struct PlanSummary {
@@ -63,6 +195,8 @@ pub struct PlanReport {
     pub dry_run: bool,
     pub summary: PlanSummary,
     pub plan: DiffPlan,
+    pub duration_ms: u64,
+    pub timings: PhaseTimings,
 }
 
 /// Secret-hygiene-safe transfer journal DTO for `sumsync audit --json` (omits encrypted
@@ -236,10 +370,11 @@ pub fn format_plan_report(report: &PlanReport) -> String {
     };
     let _ = writeln!(
         out,
-        "{header} for '{}' ({}, mode={}):",
+        "{header} for '{}' ({}, mode={}) [duration={}]:",
         report.job_name,
         report.job_id,
-        mode_label(report.mode)
+        mode_label(report.mode),
+        format_duration(Duration::from_millis(report.duration_ms))
     );
     let s = &report.summary;
     let _ = writeln!(
@@ -257,6 +392,9 @@ pub fn format_plan_report(report: &PlanReport) -> String {
         s.safety_violations,
         s.unchanged
     );
+    if let Some(breakdown) = report.timings.human_breakdown() {
+        let _ = writeln!(out, "  Timings: {breakdown}");
+    }
 
     if !report.plan.actions.is_empty() {
         let _ = writeln!(out, "\nPlanned Actions:");
@@ -296,16 +434,17 @@ pub fn format_plan_report(report: &PlanReport) -> String {
     out
 }
 
-pub fn format_sync_outcome(job_name: &str, outcome: &SyncOutcome) -> String {
+pub fn format_sync_outcome(job_name: &str, outcome: &SyncOutcome, timings: &RunTimings) -> String {
     let run = &outcome.run;
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Sync '{}' finished: run_id={} status={} fencing_token={}",
+        "Sync '{}' finished: run_id={} status={} fencing_token={} duration={}",
         job_name,
         run.run_id,
         run.status.as_str(),
-        run.fencing_token
+        run.fencing_token,
+        format_duration(Duration::from_millis(timings.duration_ms))
     );
     let _ = writeln!(
         out,
@@ -317,6 +456,9 @@ pub fn format_sync_outcome(job_name: &str, outcome: &SyncOutcome) -> String {
         run.counters.unchanged_count,
         run.counters.bytes_transferred
     );
+    if let Some(breakdown) = timings.timings.human_breakdown() {
+        let _ = writeln!(out, "  timings: {breakdown}");
+    }
     if outcome.actions_skipped_concurrent > 0 || outcome.actions_failed > 0 {
         let _ = writeln!(
             out,
@@ -910,9 +1052,102 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use sumsync_model::{Action, DiffPlan, RelPath, SyncMode};
 
-    use super::{PlanReport, format_plan_report, summarize_plan};
+    use super::{
+        PhaseTimings, PlanReport, duration_to_ms, format_duration, format_plan_report,
+        summarize_plan,
+    };
+
+    // Exact millisecond boundaries are asserted deliberately, so suboptimal-unit
+    // construction (`Duration::from_millis` for whole seconds) is expected here.
+    #[allow(clippy::duration_suboptimal_units)]
+    #[test]
+    fn format_duration_covers_exact_unit_boundaries() {
+        assert_eq!(format_duration(Duration::from_millis(0)), "0ms");
+        assert_eq!(format_duration(Duration::from_millis(1)), "1ms");
+        assert_eq!(format_duration(Duration::from_millis(850)), "850ms");
+        assert_eq!(format_duration(Duration::from_millis(999)), "999ms");
+        assert_eq!(format_duration(Duration::from_millis(1_000)), "1s");
+        assert_eq!(format_duration(Duration::from_millis(42_000)), "42s");
+        assert_eq!(format_duration(Duration::from_millis(59_999)), "59s");
+        assert_eq!(format_duration(Duration::from_millis(60_000)), "1m 00s");
+        assert_eq!(format_duration(Duration::from_millis(130_000)), "2m 10s");
+        assert_eq!(format_duration(Duration::from_millis(3_599_000)), "59m 59s");
+        assert_eq!(format_duration(Duration::from_millis(3_600_000)), "1h 00m");
+        assert_eq!(format_duration(Duration::from_millis(3_780_000)), "1h 03m");
+        assert_eq!(format_duration(Duration::from_millis(86_400_000)), "1d 00h");
+        assert_eq!(format_duration(Duration::from_millis(90_000_000)), "1d 01h");
+
+        // Sub-millisecond truncation and absurd durations never panic and never round up.
+        assert_eq!(format_duration(Duration::from_nanos(999_999)), "0ms");
+        assert!(format_duration(Duration::MAX).ends_with('h'));
+    }
+
+    #[test]
+    fn duration_to_ms_truncates_and_saturates() {
+        assert_eq!(duration_to_ms(Duration::from_millis(42)), 42);
+        assert_eq!(duration_to_ms(Duration::from_nanos(1_999_999)), 1);
+        // `Duration::MAX` still fits in `u64` milliseconds, but the saturating conversion
+        // guarantees JSON DTOs never overflow regardless of the platform.
+        assert!(duration_to_ms(Duration::MAX) > 0);
+        assert!(duration_to_ms(Duration::from_millis(u64::MAX)) > 0);
+    }
+
+    #[test]
+    fn phase_timings_human_breakdown_skips_phases_that_did_not_run() {
+        let timings = PhaseTimings {
+            reconcile_ms: None,
+            scan_ms: Some(112_000),
+            plan_ms: Some(400),
+            execute_ms: None,
+        };
+        // stdout summary lines use `=`-joined, space-separated parts.
+        assert_eq!(
+            timings.human_breakdown().as_deref(),
+            Some("scan=1m 52s plan=400ms")
+        );
+        // `[done]` progress line and `[aborted]` footer use space-separated, comma-joined.
+        assert_eq!(
+            timings.human_breakdown_spaced().as_deref(),
+            Some("scan 1m 52s, plan 400ms")
+        );
+
+        let all = PhaseTimings {
+            reconcile_ms: Some(200),
+            scan_ms: Some(1_500),
+            plan_ms: Some(300),
+            execute_ms: Some(1_100),
+        };
+        assert_eq!(
+            all.human_breakdown().as_deref(),
+            Some("reconcile=200ms scan=1s plan=300ms execute=1s")
+        );
+        assert_eq!(
+            all.human_breakdown_spaced().as_deref(),
+            Some("reconcile 200ms, scan 1s, plan 300ms, execute 1s")
+        );
+
+        assert_eq!(PhaseTimings::default().human_breakdown(), None);
+        assert_eq!(PhaseTimings::default().human_breakdown_spaced(), None);
+    }
+
+    #[test]
+    fn phase_timings_json_omits_absent_phases() {
+        let timings = PhaseTimings {
+            reconcile_ms: None,
+            scan_ms: Some(2_000),
+            plan_ms: Some(400),
+            execute_ms: None,
+        };
+        let json = serde_json::to_value(&timings).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "scan_ms": 2_000, "plan_ms": 400 })
+        );
+    }
 
     #[test]
     fn plan_summary_counts_baseline_only_actions() {
@@ -961,10 +1196,23 @@ mod tests {
             dry_run: true,
             summary,
             plan,
+            duration_ms: 112_400,
+            timings: PhaseTimings {
+                reconcile_ms: None,
+                scan_ms: Some(112_000),
+                plan_ms: Some(400),
+                execute_ms: None,
+            },
         };
         let rendered = format_plan_report(&report);
         assert!(rendered.contains(
             "Summary: 3 action(s) [copy=0, move=0, delete=0, mkdir=0, replace_subtree=0, baseline=3], 0 conflict(s), 0 issue(s), 0 safety violation(s), 115 unchanged"
         ));
+        assert!(
+            rendered.contains(
+                "Dry-Run Plan for 'sumsync-test' (job-1, mode=two-way) [duration=1m 52s]:"
+            )
+        );
+        assert!(rendered.contains("  Timings: scan=1m 52s plan=400ms"));
     }
 }

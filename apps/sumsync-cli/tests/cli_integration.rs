@@ -2520,3 +2520,264 @@ fn cli_sync_concurrency_flag_executes_and_rejects_zero() {
         );
     }
 }
+
+#[test]
+fn cli_plan_and_dry_run_report_durations_and_phase_timings() {
+    let env = CliTestEnv::new("run-timings-plan");
+    write_file(&env.left, "notes.txt", b"hello cli");
+    create_local_two_way_job(&env, "Timed-Job");
+
+    // 1. Human-readable `plan`: stdout summary carries duration + timings; stderr carries
+    //    the `[scan] complete` / `[plan] actions` progress lines with durations.
+    let plan = env.run(&["plan", "Timed-Job"]);
+    assert!(
+        plan.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        plan_stdout.contains("[duration="),
+        "missing duration header: {plan_stdout}"
+    );
+    assert!(
+        plan_stdout.contains("  Timings: scan="),
+        "missing timings summary: {plan_stdout}"
+    );
+    let plan_stderr = String::from_utf8_lossy(&plan.stderr);
+    assert!(
+        plan_stderr.contains("[scan] complete ("),
+        "missing scan-complete progress line: {plan_stderr}"
+    );
+    assert!(
+        plan_stderr.contains("[plan] actions="),
+        "missing plan progress line: {plan_stderr}"
+    );
+
+    // 2. `plan --json`: additive `duration_ms` / `timings` keys, existing keys preserved,
+    //    and stderr stays completely quiet.
+    let plan_json_out = env.run(&["plan", "Timed-Job", "--json"]);
+    assert!(plan_json_out.status.success());
+    assert!(
+        plan_json_out.stderr.is_empty(),
+        "--json stderr must stay quiet: {}",
+        String::from_utf8_lossy(&plan_json_out.stderr)
+    );
+    let plan_json: Value = serde_json::from_slice(&plan_json_out.stdout).unwrap();
+    assert!(plan_json["duration_ms"].is_number(), "missing duration_ms");
+    assert!(plan_json["timings"]["scan_ms"].is_number());
+    assert!(plan_json["timings"]["plan_ms"].is_number());
+    assert!(plan_json["timings"]["reconcile_ms"].is_null());
+    assert!(plan_json["timings"]["execute_ms"].is_null());
+    // Existing top-level keys remain intact.
+    assert_eq!(plan_json["dry_run"], true);
+    assert_eq!(plan_json["job_name"], "Timed-Job");
+    assert!(plan_json["summary"].is_object());
+    assert!(plan_json["plan"].is_object());
+
+    // 3. `sync --dry-run --json` delegates to the plan path with the same additive fields.
+    let dry_json_out = env.run(&["sync", "Timed-Job", "--dry-run", "--json"]);
+    assert!(dry_json_out.status.success());
+    assert!(
+        dry_json_out.stderr.is_empty(),
+        "--dry-run --json stderr must stay quiet: {}",
+        String::from_utf8_lossy(&dry_json_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_json_out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(dry_json["duration_ms"].is_number());
+    assert!(dry_json["timings"]["scan_ms"].is_number());
+    assert!(dry_json["timings"]["plan_ms"].is_number());
+    assert!(dry_json["timings"]["execute_ms"].is_null());
+    // The dry run must not copy anything to the Right endpoint.
+    assert!(!env.right.join("notes.txt").exists());
+}
+
+#[test]
+fn cli_sync_reports_durations_and_phase_timings() {
+    let env = CliTestEnv::new("run-timings-sync");
+    write_file(&env.left, "notes.txt", b"hello cli");
+    create_local_two_way_job(&env, "Timed-Job");
+
+    // 1. Human-readable `sync`: stdout summary carries duration + timings; stderr carries
+    //    lock/scan/plan/done progress lines including the total duration.
+    let sync = env.run(&["sync", "Timed-Job"]);
+    assert!(
+        sync.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let sync_stdout = String::from_utf8_lossy(&sync.stdout);
+    assert!(
+        sync_stdout.contains("duration="),
+        "missing duration in sync summary: {sync_stdout}"
+    );
+    assert!(
+        sync_stdout.contains("  timings: scan="),
+        "missing timings breakdown: {sync_stdout}"
+    );
+    let sync_stderr = String::from_utf8_lossy(&sync.stderr);
+    assert!(
+        sync_stderr.contains("[lock] acquired job="),
+        "missing lock progress line: {sync_stderr}"
+    );
+    assert!(
+        sync_stderr.contains("[scan] complete ("),
+        "missing scan-complete progress line: {sync_stderr}"
+    );
+    assert!(
+        sync_stderr.contains("duration=") && sync_stderr.contains("[done] run="),
+        "missing done progress line with duration: {sync_stderr}"
+    );
+
+    // 2. `sync --json`: additive fields, all pre-existing top-level keys preserved, quiet
+    //    stderr.
+    let sync_json_out = env.run(&["sync", "Timed-Job", "--json"]);
+    assert!(
+        sync_json_out.status.success(),
+        "sync --json failed: {}",
+        String::from_utf8_lossy(&sync_json_out.stderr)
+    );
+    assert!(
+        sync_json_out.stderr.is_empty(),
+        "--json stderr must stay quiet: {}",
+        String::from_utf8_lossy(&sync_json_out.stderr)
+    );
+    let sync_json: Value = serde_json::from_slice(&sync_json_out.stdout).unwrap();
+    assert!(sync_json["duration_ms"].is_number());
+    assert!(sync_json["timings"]["scan_ms"].is_number());
+    assert!(sync_json["timings"]["plan_ms"].is_number());
+    assert!(sync_json["timings"]["execute_ms"].is_number());
+    assert!(sync_json["timings"]["reconcile_ms"].is_null());
+    // Existing `SyncOutcome` top-level keys are preserved by the flattening `SyncReport` DTO.
+    for key in [
+        "run",
+        "plan",
+        "actions_executed",
+        "actions_skipped_concurrent",
+        "actions_failed",
+        "versions_pruned",
+        "history_runs_pruned",
+    ] {
+        assert!(
+            sync_json[key].is_object() || sync_json[key].is_number(),
+            "missing key {key}"
+        );
+    }
+    assert_eq!(sync_json["run"]["status"], "completed");
+}
+
+#[test]
+fn cli_safety_blocked_sync_reports_elapsed_footer_and_stays_json_clean() {
+    let env = CliTestEnv::new("run-timings-blocked");
+
+    let created = env.run(&[
+        "job",
+        "create",
+        "Blocked-Job",
+        "--mode",
+        "mirror",
+        "--left",
+        &env.left_uri(),
+        "--right",
+        &env.right_uri(),
+        "--max-delete-count",
+        "1",
+        "--max-delete-percent",
+        "100",
+        "--confirm-mirror-destructive",
+    ]);
+    assert!(
+        created.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    write_file(&env.left, "keep.txt", b"keep");
+    write_file(&env.right, "del1.txt", b"d1");
+    write_file(&env.right, "del2.txt", b"d2");
+
+    // 1. Human-readable safety-blocked sync: stderr carries the `[aborted] elapsed=` footer
+    //    with the phases that completed, but never an execute phase in either breakdown
+    //    format (`execute <dur>` spaced or `execute=<dur>` assigned; blocked at the gate).
+    let blocked = env.run(&["sync", "Blocked-Job"]);
+    assert!(!blocked.status.success());
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("[blocked]"),
+        "missing safety-block progress line: {stderr}"
+    );
+    assert!(
+        stderr.contains("[aborted] elapsed="),
+        "missing elapsed-time footer: {stderr}"
+    );
+    assert!(
+        stderr.contains("(scan "),
+        "missing completed scan phase in footer: {stderr}"
+    );
+    assert!(
+        !stderr.contains("execute ") && !stderr.contains("execute="),
+        "execute phase must be omitted when safety-blocked: {stderr}"
+    );
+    // The blocked run must not touch endpoints.
+    assert!(env.right.join("del1.txt").exists());
+    assert!(env.right.join("del2.txt").exists());
+
+    // 2. `--json` safety-blocked sync: stdout stays empty (never mixed text) and stderr
+    //    carries only the generic `error:` line — no progress lines or timing footers leak.
+    let blocked_json = env.run(&["sync", "Blocked-Job", "--json"]);
+    assert!(!blocked_json.status.success());
+    assert!(
+        blocked_json.stdout.is_empty(),
+        "--json stdout must stay empty on blocked runs: {}",
+        String::from_utf8_lossy(&blocked_json.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&blocked_json.stderr);
+    assert!(
+        !stderr.contains("[aborted]") && !stderr.contains("elapsed="),
+        "timing footer must not leak into --json stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[scan]") && !stderr.contains("[done]") && !stderr.contains("[blocked]"),
+        "progress lines must not leak into --json stderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_early_usage_errors_emit_no_timing_noise() {
+    let env = CliTestEnv::new("run-timings-usage");
+    write_file(&env.left, "notes.txt", b"hello cli");
+    create_local_two_way_job(&env, "Timed-Job");
+
+    // Usage error (forbidden flag combination) must not print any timing/aborted noise.
+    let forbidden = env.run(&[
+        "sync",
+        "Timed-Job",
+        "--non-interactive",
+        "--force-delete-override",
+    ]);
+    assert!(!forbidden.status.success());
+    let stderr = String::from_utf8_lossy(&forbidden.stderr);
+    assert!(!stderr.contains("[aborted]"), "spurious footer: {stderr}");
+    assert!(!stderr.contains("elapsed="), "spurious footer: {stderr}");
+    assert!(
+        !stderr.contains("[scan]"),
+        "spurious progress line: {stderr}"
+    );
+
+    // `JobNotFound` must not print any timing/aborted noise either.
+    let missing = env.run(&["plan", "Does-Not-Exist"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(!stderr.contains("[aborted]"), "spurious footer: {stderr}");
+    assert!(!stderr.contains("elapsed="), "spurious footer: {stderr}");
+    assert!(
+        !stderr.contains("[scan]"),
+        "spurious progress line: {stderr}"
+    );
+
+    let missing_sync = env.run(&["sync", "Does-Not-Exist"]);
+    assert!(!missing_sync.status.success());
+    let stderr = String::from_utf8_lossy(&missing_sync.stderr);
+    assert!(!stderr.contains("[aborted]"), "spurious footer: {stderr}");
+    assert!(!stderr.contains("elapsed="), "spurious footer: {stderr}");
+}

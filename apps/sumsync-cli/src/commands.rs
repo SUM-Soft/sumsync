@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
@@ -41,12 +41,13 @@ use crate::cli::{
 };
 use crate::format::{
     AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
-    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
+    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, SyncReport, endpoint_uri_display,
     format_audit_report, format_auth_login, format_auth_logout, format_auth_status,
     format_conflict_list, format_conflict_resolve, format_execution_event, format_job_delete,
     format_job_list, format_job_show, format_plan_report, format_sync_outcome, format_version_list,
     format_version_restore, summarize_plan,
 };
+use crate::timing::RunTimingObserver;
 
 /// Typed errors surfaced by CLI command handlers.
 #[derive(Debug, Error)]
@@ -826,6 +827,12 @@ async fn cmd_plan(
 ) -> Result<String, CliError> {
     let store = StateStore::open(state_db_path)?;
     let job = resolve_job(&store, &args.job)?;
+
+    // Start the monotonic phase tracker right after argument validation and job resolution,
+    // so usage/not-found errors never emit spurious timing lines. Timing collection is active
+    // for `--json` runs too, but progress lines print to stderr only when `!args.json`.
+    let observer = RunTimingObserver::new(Instant::now(), !args.json);
+
     let built = build_job_endpoints(
         state_db_path,
         &job,
@@ -839,16 +846,26 @@ async fn cmd_plan(
         unattended: args.non_interactive,
         verbose_decisions: args.verbose,
     };
-    let outcome = plan_job_with_endpoints(
+    let outcome = match plan_job_with_endpoints(
         &store,
         &job,
         built.left.as_ref(),
         built.right.as_ref(),
         plan_options,
         &cancel,
-        &EventEmitter::noop(),
+        &observer.emitter(),
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if !args.json {
+                eprintln!("{}", observer.aborted_footer());
+            }
+            return Err(CliError::Runner(err));
+        }
+    };
+    let timings = observer.finish();
 
     let summary = summarize_plan(&outcome.diff_plan);
     let report = PlanReport {
@@ -858,6 +875,8 @@ async fn cmd_plan(
         dry_run: true,
         summary,
         plan: outcome.diff_plan,
+        duration_ms: timings.duration_ms,
+        timings: timings.timings,
     };
 
     if args.json {
@@ -907,6 +926,12 @@ async fn cmd_sync(
 
     let store = StateStore::open(state_db_path)?;
     let job = resolve_job(&store, &args.job)?;
+
+    // Start the monotonic phase tracker right after argument validation and job resolution,
+    // so usage/not-found errors never emit spurious timing lines. Timing collection is active
+    // for `--json` runs too, but progress lines print to stderr only when `!args.json`.
+    let observer = RunTimingObserver::new(Instant::now(), !args.json);
+
     let built = build_job_endpoints(
         state_db_path,
         &job,
@@ -918,44 +943,47 @@ async fn cmd_sync(
     .await?;
     let shared_store = Arc::new(Mutex::new(store));
 
-    let emitter = if args.json {
-        EventEmitter::noop()
-    } else {
-        EventEmitter::from_callback(|event| {
-            if let Some(line) = format_execution_event(&event) {
-                eprintln!("{line}");
-            }
-        })
-    };
-
     let options = SyncOptions {
         non_interactive: args.non_interactive,
         force_delete_override: args.force_delete_override,
         confirm_empty_root: args.confirm_empty_root,
         verbose_decisions: args.verbose,
         cancel,
-        emitter,
+        emitter: observer.emitter(),
         session_protector: built.session_protector,
         max_concurrency: args.concurrency,
         ..SyncOptions::default()
     };
 
     let outcome =
-        sync_job_with_endpoints(shared_store, &job, built.left, built.right, options).await?;
+        match sync_job_with_endpoints(shared_store, &job, built.left, built.right, options).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if !args.json {
+                    eprintln!("{}", observer.aborted_footer());
+                }
+                return Err(CliError::Runner(err));
+            }
+        };
+    let timings = observer.finish();
+    let run_status = outcome.run.status;
+    let run_error_summary = outcome.run.error_summary.clone();
     let rendered = if args.json {
-        format!("{}\n", serde_json::to_string_pretty(&outcome)?)
+        let report = SyncReport {
+            outcome,
+            duration_ms: timings.duration_ms,
+            timings: timings.timings,
+        };
+        format!("{}\n", serde_json::to_string_pretty(&report)?)
     } else {
-        format_sync_outcome(&job.name, &outcome)
+        format_sync_outcome(&job.name, &outcome, &timings)
     };
 
-    if outcome.run.status != RunStatus::Completed {
+    if run_status != RunStatus::Completed {
         print!("{rendered}");
         return Err(CliError::RunUnsuccessful {
-            status: outcome.run.status.as_str().to_owned(),
-            reason: outcome
-                .run
-                .error_summary
-                .unwrap_or_else(|| "one or more operations failed".to_owned()),
+            status: run_status.as_str().to_owned(),
+            reason: run_error_summary.unwrap_or_else(|| "one or more operations failed".to_owned()),
         });
     }
 
