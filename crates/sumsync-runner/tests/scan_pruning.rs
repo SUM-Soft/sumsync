@@ -443,6 +443,64 @@ fn delta_merge_prunes_snapshot_but_keeps_every_item_in_the_index() {
     }
 }
 
+#[test]
+fn delta_merge_ignores_unrepresentable_names_inside_pruned_dirs_only() {
+    use EntryKind::{Directory, File};
+    // `..` can never become a `RelPath` segment. Inside a pruned directory (user-excluded
+    // or system-excluded, at any depth) a full scan would never list it, so it must not
+    // block planning on a delta endpoint either. Outside, it still must.
+    let batch = || DeltaBatch {
+        items: vec![
+            delta_item("docs", "root", "docs", Directory),
+            delta_item("bad-in-scope", "docs", "..", File),
+            delta_item("nm", "root", "node_modules", Directory),
+            delta_item("bad-direct", "nm", "..", File),
+            delta_item("pkg", "nm", "pkg", Directory),
+            delta_item("bad-nested", "pkg", "..", File),
+            delta_item("ver", "root", ".sumsync-versions", Directory),
+            delta_item("bad-system", "ver", "..", File),
+        ],
+        issues: Vec::new(),
+        new_cursor: "1".to_owned(),
+        is_full_reset: true,
+    };
+    let invalid_paths = |snapshot: &sumsync_model::EndpointSnapshot| -> Vec<String> {
+        let mut out: Vec<String> = snapshot
+            .issues
+            .iter()
+            .filter_map(|issue| match issue {
+                sumsync_model::ScanIssue::InvalidLocalPath { raw_path, .. } => {
+                    Some(raw_path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let full = prepare_delta_merge(&[], "root", batch()).finalize(Vec::new());
+    assert_eq!(
+        invalid_paths(&full.snapshot),
+        vec![
+            ".sumsync-versions/..",
+            "docs/..",
+            "node_modules/..",
+            "node_modules/pkg/.."
+        ]
+    );
+
+    let rules = compiled(&["**/node_modules/**"]);
+    let pruned = prepare_delta_merge(&[], "root", batch()).finalize_pruned(
+        Vec::new(),
+        Vec::new(),
+        Some(&rules),
+    );
+    assert_eq!(invalid_paths(&pruned.snapshot), vec!["docs/.."]);
+    // The index is unaffected: unrepresentable items stay out of scope either way.
+    assert_eq!(pruned.upserts, full.upserts);
+}
+
 #[tokio::test]
 async fn removing_an_exclude_immediately_sees_previously_excluded_remote_files() {
     // Right is a delta-capable (OneDrive-like) endpoint. Run 1 excludes `node_modules`;

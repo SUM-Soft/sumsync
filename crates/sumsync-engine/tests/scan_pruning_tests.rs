@@ -417,6 +417,81 @@ fn mismatched_pruned_dir_fails_closed_as_subtree_barrier() {
             .iter()
             .any(|a| matches!(a, Action::Delete { .. }))
     );
+
+    // The two failure modes are reported with distinct diagnostics.
+    let barrier_message = |plan: &DiffPlan, barrier: &str| {
+        plan.issues
+            .iter()
+            .find_map(|i| match &i.kind {
+                PlanIssueKind::SubtreeScanIncomplete {
+                    barrier_path,
+                    message,
+                    ..
+                } if barrier_path.as_str() == barrier => Some(message.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected barrier at '{barrier}'"))
+    };
+    assert!(barrier_message(&res, "data").contains("planning filters do not exclude it"));
+    assert!(barrier_message(&res_missing, "node_modules").contains("no directory entry"));
+
+    // A pruned path that exists in `entries` as a FILE fails closed the same way, even
+    // though `**/vendor` excludes it.
+    let exclude_vendor = JobConfig {
+        filters: FilterRules {
+            exclude_globs: vec!["**/vendor".to_owned()],
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+    let mut file_kind = snap(vec![file("vendor", 1, "R1")]);
+    file_kind.pruned_excluded_dirs.insert(rp("vendor"));
+    let res_file = run_plan(
+        &snap(vec![file("keep.txt", 1, "L9")]),
+        &file_kind,
+        &base_map(vec![base("vendor/lib.rs", EntryKind::File, 3, "L3", "R3")]),
+        &linux,
+        &linux,
+        &exclude_vendor,
+    );
+    assert!(barrier_message(&res_file, "vendor").contains("no directory entry"));
+    assert!(
+        !res_file
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Delete { .. }))
+    );
+}
+
+#[test]
+fn pruned_dir_nested_under_another_excluded_dir_is_accepted() {
+    // The guard is ancestor-aware: `vendor/inner` is not matched by `**/vendor` itself, but
+    // its whole subtree is excluded through its ancestor, so pruning it hides nothing the
+    // planner would act on and must not raise a barrier.
+    let linux = EndpointCapabilities::linux_ext4();
+    let config = JobConfig {
+        filters: FilterRules {
+            exclude_globs: vec!["**/vendor".to_owned()],
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+    let mut left = snap(vec![
+        file("keep.txt", 1, "L1"),
+        dir("vendor", "L2"),
+        dir("vendor/inner", "L3"),
+    ]);
+    left.pruned_excluded_dirs.insert(rp("vendor/inner"));
+    let right = snap(vec![file("keep.txt", 1, "R1")]);
+    let baseline = base_map(vec![base("keep.txt", EntryKind::File, 1, "L1", "R1")]);
+
+    let res = run_plan(&left, &right, &baseline, &linux, &linux, &config);
+    assert!(res.issues.is_empty(), "{:?}", res.issues);
+    assert!(res.actions.is_empty(), "{:?}", res.actions);
+    assert_eq!(
+        decision_reason(&res, "vendor/inner"),
+        DecisionReason::ExcludedByUserFilter
+    );
 }
 
 #[test]

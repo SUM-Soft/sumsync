@@ -2283,6 +2283,16 @@ async fn pruned_scan_emits_bare_excluded_dirs_without_entering_them() {
         &snapshot.issues[0],
         ScanIssue::PermissionDenied { path, is_directory: true, .. } if path == &rel("src")
     ));
+
+    // A scan of an unmounted root lists no directory at all.
+    assert!(ep.scanned_dir_count() > 0);
+    ep.simulate_unmounted_root();
+    let ScanResult::Full { snapshot, .. } = ep.scan_with_options(None, &options).await.unwrap()
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.entries.is_empty());
+    assert_eq!(ep.scanned_dir_count(), 0);
 }
 
 #[tokio::test]

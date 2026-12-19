@@ -110,21 +110,27 @@ pub(crate) fn run_prefilter(state: &mut PlannerState<'_>) -> Vec<RelPath> {
                 .entries
                 .get(path)
                 .is_some_and(|e| e.kind == EntryKind::Directory);
-            if is_dir
-                && state
-                    .compiled_filters
-                    .is_user_excluded(path, EntryKind::Directory, None)
+            let message = if !is_dir {
+                format!(
+                    "'{path}' was reported as a pruned user-excluded directory, but the scan \
+                     holds no directory entry for it"
+                )
+            } else if state
+                .compiled_filters
+                .is_user_excluded(path, EntryKind::Directory, None)
             {
                 continue;
-            }
-            all_paths.insert(path.clone());
-            dir_barriers.entry(path.clone()).or_default().push((
-                side,
+            } else {
                 format!(
                     "directory '{path}' was pruned from the scan as user-excluded, but the \
                      planning filters do not exclude it"
-                ),
-            ));
+                )
+            };
+            all_paths.insert(path.clone());
+            dir_barriers
+                .entry(path.clone())
+                .or_default()
+                .push((side, message));
         }
     }
 

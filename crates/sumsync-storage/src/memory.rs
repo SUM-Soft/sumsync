@@ -1234,6 +1234,7 @@ impl MemoryEndpoint {
             )));
         }
         if guard.faults.unmounted_root {
+            guard.last_scan_dir_count = 0;
             return Ok(EndpointSnapshot::default());
         }
         Ok(self.build_full_snapshot_locked(&mut guard, None))
@@ -1590,6 +1591,7 @@ impl StorageEndpoint for MemoryEndpoint {
                     is_full_reset: true,
                 }));
             }
+            guard.last_scan_dir_count = 0;
             return Ok(ScanResult::Full {
                 snapshot: EndpointSnapshot::default(),
                 new_cursor: None,

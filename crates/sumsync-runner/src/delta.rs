@@ -761,6 +761,7 @@ fn find_newly_in_scope_folders(
             &mut resolved,
             &mut visiting,
             &mut scratch_issues,
+            None,
         ) else {
             continue;
         };
@@ -815,7 +816,8 @@ fn find_newly_in_scope_folders(
 ///
 /// `prune_rules` restricts only the snapshot: `item.rel_path` is always resolved for every
 /// item so `remote_item_index` stays complete, while entries below a pruned directory are
-/// not materialized (mirroring `StorageEndpoint::scan_with_options`).
+/// not materialized and raise no `NormalizationCollision` / `InvalidLocalPath` issues
+/// (mirroring `StorageEndpoint::scan_with_options`).
 fn reconstruct_index_and_snapshot(
     root_item_id: &str,
     working: &mut HashMap<String, IndexedRemoteItem>,
@@ -836,6 +838,7 @@ fn reconstruct_index_and_snapshot(
             &mut resolved,
             &mut visiting,
             issues,
+            prune_rules,
         );
     }
 
@@ -931,6 +934,7 @@ fn resolve_item_path(
     resolved: &mut HashMap<String, Option<RelPath>>,
     visiting: &mut HashSet<String>,
     issues: &mut Vec<ScanIssue>,
+    prune_rules: Option<&CompiledFilterRules>,
 ) -> Option<RelPath> {
     if item_id == root_item_id {
         return None;
@@ -964,12 +968,25 @@ fn resolve_item_path(
                 resolved,
                 visiting,
                 issues,
+                prune_rules,
             )?)
         };
 
         let seg_rel = match RelPath::from_segments([item.name.as_str()]) {
             Ok(seg) => seg,
             Err(err) => {
+                // An unrepresentable name below a pruned directory is never materialized, so
+                // it must not block planning either (a full scan would not even list it).
+                // The item stays out of scope (`rel_path == None`) either way.
+                let inside_pruned_dir = parent_rel.as_ref().is_some_and(|p| {
+                    prune_rules.is_some_and(|rules| {
+                        rules.is_system_excluded(p)
+                            || rules.is_user_excluded(p, EntryKind::Directory, None)
+                    })
+                });
+                if inside_pruned_dir {
+                    return None;
+                }
                 let raw_path = match &parent_rel {
                     Some(p) => format!("{p}/{}", item.name),
                     None => item.name.clone(),
