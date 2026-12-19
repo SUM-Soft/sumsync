@@ -242,6 +242,118 @@ fn cli_exclude_slash_suffix_patterns_never_create_empty_excluded_dirs() {
 }
 
 #[test]
+fn cli_plan_and_sync_report_user_excluded_scan_counts() {
+    // Issue #103: `[scan]` progress lines and the `PlanReport` scan summary must surface
+    // the user-`FilterRules`-excluded subset of planner-visible entries per side, while
+    // zero-exclusion sides keep the clean existing format.
+    let env = CliTestEnv::new("scan-excluded-counts");
+    write_file(&env.left, "keep.txt", b"keep");
+    write_file(&env.left, "tool.exe", b"binary");
+    write_file(&env.left, "node_modules/pkg/index.js", b"dep");
+
+    let create = env.run(&[
+        "job",
+        "create",
+        "Scan-Count-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &env.left_uri(),
+        "--right",
+        &env.right_uri(),
+        "--exclude",
+        "**/*.exe",
+        "--exclude",
+        "**/node_modules/**",
+        "--json",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    // Left planner-visible: keep.txt, tool.exe, node_modules, node_modules/pkg,
+    // node_modules/pkg/index.js = 5 scanned; excluded: tool.exe (*.exe glob),
+    // node_modules (/**-derived directory exclude), node_modules/pkg +
+    // node_modules/pkg/index.js (ancestor exclude) = 4. Right is empty.
+
+    // 1. Human-readable `plan`: stderr progress lines carry the parenthetical only on
+    //    the side with exclusions; stdout carries the concise `Scanned:` summary line.
+    let plan = env.run(&["plan", "Scan-Count-Job"]);
+    assert!(
+        plan.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_stderr = String::from_utf8_lossy(&plan.stderr);
+    assert!(
+        plan_stderr.contains("[scan] Left: 5 entries (4 excluded by filters)"),
+        "missing excluded-count scan line: {plan_stderr}"
+    );
+    assert!(
+        plan_stderr.contains("[scan] Right: 0 entries"),
+        "zero-exclusion side must keep the clean format: {plan_stderr}"
+    );
+    let plan_stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        plan_stdout.contains("  Scanned: Left 5 (4 excluded by filters), Right 0"),
+        "missing Scanned summary line: {plan_stdout}"
+    );
+    // The existing `Summary: ...` line stays intact.
+    assert!(
+        plan_stdout.contains("  Summary: "),
+        "missing summary line: {plan_stdout}"
+    );
+
+    // 2. `plan --json`: additive `scan.left` / `scan.right` counts, stderr stays quiet.
+    let plan_json_out = env.run(&["plan", "Scan-Count-Job", "--json"]);
+    assert!(plan_json_out.status.success());
+    assert!(
+        plan_json_out.stderr.is_empty(),
+        "--json stderr must stay quiet: {}",
+        String::from_utf8_lossy(&plan_json_out.stderr)
+    );
+    let plan_json: Value = serde_json::from_slice(&plan_json_out.stdout).unwrap();
+    assert_eq!(plan_json["scan"]["left"]["entries_scanned"], 5);
+    assert_eq!(plan_json["scan"]["left"]["entries_excluded"], 4);
+    assert_eq!(plan_json["scan"]["right"]["entries_scanned"], 0);
+    assert_eq!(plan_json["scan"]["right"]["entries_excluded"], 0);
+
+    // 3. `sync --dry-run --json` reports the same scan counts with clean stderr.
+    let dry = env.run(&["sync", "Scan-Count-Job", "--dry-run", "--json"]);
+    assert!(dry.status.success());
+    assert!(
+        dry.stderr.is_empty(),
+        "--dry-run --json stderr must stay quiet: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["scan"]["left"]["entries_scanned"], 5);
+    assert_eq!(dry_json["scan"]["left"]["entries_excluded"], 4);
+    assert_eq!(dry_json["scan"]["right"]["entries_scanned"], 0);
+    assert_eq!(dry_json["scan"]["right"]["entries_excluded"], 0);
+
+    // 4. Human-readable `sync` shows the same parenthetical on stderr, and only the
+    //    in-scope file reaches the target (excluded entries stay scanned for I2/I10
+    //    ancestor protection but never synchronize).
+    let sync = env.run(&["sync", "Scan-Count-Job"]);
+    assert!(
+        sync.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let sync_stderr = String::from_utf8_lossy(&sync.stderr);
+    assert!(
+        sync_stderr.contains("[scan] Left: 5 entries (4 excluded by filters)"),
+        "missing excluded-count scan line: {sync_stderr}"
+    );
+    assert!(env.right.join("keep.txt").exists());
+    assert!(!env.right.join("tool.exe").exists());
+    assert!(!env.right.join("node_modules").exists());
+}
+
+#[test]
 fn cli_enforces_mirror_confirmation_and_rejects_forbidden_override_combo() {
     let env = CliTestEnv::new("guards");
     let left_uri = env.left_uri();

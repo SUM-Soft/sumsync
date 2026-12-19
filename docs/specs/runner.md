@@ -54,7 +54,7 @@ pub enum ExecutionEvent {
     LeaseLost { job_id: String, fencing_token: i64 },
     ReconciliationStarted { interrupted_run_id: String, pending_ops: usize },
     ReconciliationCompleted { reconciled: usize, resumable: usize, aborted: usize, failed: usize },
-    ScanProgress { side: Side, entries_scanned: usize },
+    ScanProgress { side: Side, entries_scanned: usize, #[serde(default)] entries_excluded: usize },
     PlanReady { actions: usize, conflicts: usize, issues: usize, safety_violations: usize },
     ActionStarted { op_index: usize, op_id: String, path: RelPath },
     TransferProgress { op_id: String, path: RelPath, bytes_transferred: u64, total_bytes: u64 },
@@ -66,5 +66,16 @@ pub enum ExecutionEvent {
 }
 ```
 
-- `ScanProgress.entries_scanned` counts only **planner-visible** entries: paths matching a hard system exclusion (`.sumsync-versions` / configured trash folder, or reserved `.sumsync.tmp.*` / `.sumsync.case.*` / `.sumsync.swap.*` prefixes — `docs/specs/engine.md` §6.1) are never counted, so SumSync's own snapshots and temp artifacts cannot inflate the scan counts shown by the CLI. User include/exclude filters do NOT affect the count (those entries are legitimately scanned).
+- `ScanProgress.entries_scanned` counts only **planner-visible** entries: paths matching a hard system exclusion (`.sumsync-versions` / configured trash folder, or reserved `.sumsync.tmp.*` / `.sumsync.case.*` / `.sumsync.swap.*` prefixes — `docs/specs/engine.md` §6.1) are never counted, so SumSync's own snapshots and temp artifacts cannot inflate the scan counts shown by the CLI. User include/exclude filters do NOT remove entries from the count (those entries are legitimately scanned and remain load-bearing for **I2/I10** ancestor-preservation barriers and `ExcludedByUserFilter` baseline protection).
+- `ScanProgress.entries_excluded` (issue #103) reports the **subset of planner-visible entries on that side excluded by the user's `FilterRules`**, evaluated per side by the single canonical ancestor-aware helper `CompiledFilterRules::is_user_excluded` (`docs/specs/model.md` §3.3) shared with `sumsync-engine` Step 0 so reporting never drifts from planning. An entry counts as user-excluded when any of the following holds:
+  1. **Ancestor-directory exclusion:** any ancestor `anc` of the entry path satisfies `evaluate_path(&anc, EntryKind::Directory) == ExcludedByUserFilter` (so bare-directory excludes like `--exclude "**/vendor"` without trailing `/**` count `vendor/child.txt` as excluded, and `/**`-suffixed excludes cover the whole subtree per issue #88).
+  2. **Self path/glob exclusion:** `evaluate_path(path, entry.kind) == ExcludedByUserFilter` (covers `exclude_globs`, directory-derived `/**` excludes, and `include_globs` on non-directory entries; directories remain included under include-only jobs so nested matching files stay reachable).
+  3. **Per-side file size bounds:** `entry.kind == EntryKind::File && !matches_size(entry.size)` — size bounds apply strictly to `EntryKind::File`, never `Directory` or `Symlink` (`docs/specs/engine.md` §6.1.3).
+- **Invariant:** `entries_excluded <= entries_scanned` (in-scope entries = `entries_scanned - entries_excluded`). Hard system exclusions are never counted in either count.
+- **Explicit boundaries:**
+  - `SymlinkPolicy::Skip` is a symlink policy, **not** a user `FilterRules` exclusion: symlinks skipped by policy are not counted in `entries_excluded` unless they also fail path/glob rules.
+  - `ScanProgress` is computed per side prior to cross-side diffing: a `File` outside `min_size`/`max_size` on side `S` counts in `entries_excluded` for side `S` even if the opposite side passes size bounds and later emits `PlanIssueKind::SizeFilterBoundaryConflict`.
+  - `#[serde(default)]` on `entries_excluded` preserves JSON deserialization compatibility for event payloads written before the field existed.
+  - **Compatibility with #104 (excluded-subtree pruning):** when traversal of user-excluded directory subtrees is later replaced by an opaque marker entry instead of descending, `entries_scanned` and `entries_excluded` continue to reflect the snapshot entries observed and `entries_excluded <= entries_scanned` keeps holding.
+- The per-side counts are computed exactly once in `run_two_pass_planning` as a serializable `ScanCounts { entries_scanned, entries_excluded }` struct and exposed on `PlanOutcome` as `left_scan_counts` / `right_scan_counts`, so `sumsync-cli` can render the `plan` / `sync --dry-run` summaries (`docs/specs/cli.md` §11.7) without recompiling filters or re-walking snapshots.
 

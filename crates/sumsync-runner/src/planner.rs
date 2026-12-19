@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use sumsync_engine::{BaselineMap, ConflictResolutionSpec, PlanInput, PlanOptions};
 use sumsync_model::{
     CompiledFilterRules, DiffPlan, EndpointCapabilities, EndpointSnapshot, ExecutionEvent,
@@ -20,6 +21,24 @@ use crate::error::RunnerError;
 use crate::events::EventEmitter;
 use crate::lock::LeaseMonitor;
 
+/// Per-side scan counts reported via `ExecutionEvent::ScanProgress` and exposed on
+/// [`PlanOutcome`] so `sumsync-cli` can render scan/exclusion summaries without
+/// recompiling filters or re-walking snapshots (issue #103, `docs/specs/runner.md` §8.6).
+///
+/// `entries_scanned` counts only planner-visible entries (hard system exclusions are
+/// never counted, #94); `entries_excluded` is the subset of those entries excluded by
+/// the user's `FilterRules` via the canonical ancestor-aware evaluator shared with
+/// `sumsync-engine` Step 0 (`docs/specs/model.md` §3.3). Invariant:
+/// `entries_excluded <= entries_scanned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScanCounts {
+    /// Planner-visible snapshot entries on the side (system-excluded paths excluded).
+    pub entries_scanned: usize,
+    /// Subset of `entries_scanned` excluded by user `FilterRules` (globs, ancestor
+    /// directory excludes, and `File`-only `min_size`/`max_size` bounds).
+    pub entries_excluded: usize,
+}
+
 /// Complete output of fresh scanning + two-pass pure planning against two endpoints.
 #[derive(Debug, Clone)]
 pub struct PlanOutcome {
@@ -32,6 +51,9 @@ pub struct PlanOutcome {
     pub right_root: RootInfo,
     pub baseline: BaselineMap,
     pub plan_now_ms: i64,
+    /// Per-side scan counts emitted as `ExecutionEvent::ScanProgress` (issue #103).
+    pub left_scan_counts: ScanCounts,
+    pub right_scan_counts: ScanCounts,
     pub(crate) left_cursor_committed: bool,
     pub(crate) right_cursor_committed: bool,
     pub(crate) left_full_scan_cursor: Option<String>,
@@ -283,14 +305,20 @@ async fn run_two_pass_planning(
 ) -> Result<PlanOutcome, RunnerError> {
     // Report only planner-visible entries: hard system-excluded paths (`.sumsync-versions`
     // snapshots, reserved temp prefixes; `docs/specs/engine.md` §6.1) are never counted so
-    // SumSync's own artifacts cannot inflate the scan counts shown by the CLI.
+    // SumSync's own artifacts cannot inflate the scan counts shown by the CLI. The excluded
+    // subset is the user-`FilterRules`-excluded share of those entries (issue #103), evaluated
+    // per side with the same canonical ancestor-aware helper as engine Step 0.
+    let left_scan_counts = scan_counts(&left_snapshot, compiled_filters);
+    let right_scan_counts = scan_counts(&right_snapshot, compiled_filters);
     emitter.emit(ExecutionEvent::ScanProgress {
         side: Side::Left,
-        entries_scanned: count_visible_entries(&left_snapshot, compiled_filters),
+        entries_scanned: left_scan_counts.entries_scanned,
+        entries_excluded: left_scan_counts.entries_excluded,
     });
     emitter.emit(ExecutionEvent::ScanProgress {
         side: Side::Right,
-        entries_scanned: count_visible_entries(&right_snapshot, compiled_filters),
+        entries_scanned: right_scan_counts.entries_scanned,
+        entries_excluded: right_scan_counts.entries_excluded,
     });
 
     if cancel.is_cancelled() {
@@ -385,6 +413,8 @@ async fn run_two_pass_planning(
         right_root,
         baseline,
         plan_now_ms,
+        left_scan_counts,
+        right_scan_counts,
         left_cursor_committed,
         right_cursor_committed,
         left_full_scan_cursor,
@@ -525,24 +555,34 @@ pub(crate) fn snapshot_from_scan(
     }
 }
 
-/// Counts snapshot entries visible to the planner: entries whose path contains no hard
-/// system exclusion (`.sumsync-versions` snapshots or reserved temp prefixes;
-/// `docs/specs/engine.md` §6.1). SumSync's own artifacts must never inflate the
-/// `ScanProgress` counts reported by the CLI.
-fn count_visible_entries(
-    snapshot: &EndpointSnapshot,
-    compiled_filters: &CompiledFilterRules,
-) -> usize {
-    snapshot
-        .entries
-        .keys()
-        .filter(|path| !compiled_filters.is_system_excluded(path))
-        .count()
+/// Computes per-side scan counts for `ScanProgress` reporting (issue #103).
+///
+/// `entries_scanned` counts only planner-visible entries: paths containing no hard system
+/// exclusion (`.sumsync-versions` snapshots or reserved temp prefixes; `docs/specs/engine.md`
+/// §6.1) are never counted, so SumSync's own artifacts never inflate the counts reported by
+/// the CLI. `entries_excluded` is the subset of those entries excluded by the user's
+/// `FilterRules`, evaluated with the canonical ancestor-aware helper shared with
+/// `sumsync-engine` Step 0 (`docs/specs/model.md` §3.3) so reporting never drifts from
+/// planning. Invariant: `entries_excluded <= entries_scanned`.
+fn scan_counts(snapshot: &EndpointSnapshot, compiled_filters: &CompiledFilterRules) -> ScanCounts {
+    let mut counts = ScanCounts::default();
+    for (path, entry) in &snapshot.entries {
+        if compiled_filters.is_system_excluded(path) {
+            continue;
+        }
+        counts.entries_scanned += 1;
+        if compiled_filters.is_user_excluded(path, entry.kind, Some(entry.size)) {
+            counts.entries_excluded += 1;
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
 mod tests {
-    use sumsync_model::{DeltaBatch, DeltaItem, EntryKind, FileEntry, RemoteItemMetadata};
+    use sumsync_model::{
+        DeltaBatch, DeltaItem, EntryKind, FileEntry, FilterRules, RemoteItemMetadata,
+    };
 
     use super::*;
 
@@ -754,31 +794,16 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn count_visible_entries_excludes_hard_system_excluded_paths() {
-        let compiled = JobConfig::default()
-            .validate()
-            .expect("default config validates");
-
-        let mut entries = std::collections::BTreeMap::new();
-        for (path, kind) in [
-            ("docs", EntryKind::Directory),
-            ("docs/guide.md", EntryKind::File),
-            (".sumsync-versions", EntryKind::Directory),
-            (
-                ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/old.txt",
-                EntryKind::File,
-            ),
-            (".sumsync.tmp.12345678.op-1", EntryKind::File),
-            (".sumsync.swap.job-op", EntryKind::File),
-        ] {
+    fn snapshot_of(entries: &[(&str, EntryKind, u64)]) -> EndpointSnapshot {
+        let mut map = std::collections::BTreeMap::new();
+        for (path, kind, size) in entries {
             let rel = RelPath::new(path).expect("valid test RelPath");
-            entries.insert(
+            map.insert(
                 rel.clone(),
                 FileEntry {
                     path: rel,
-                    kind,
-                    size: 0,
+                    kind: *kind,
+                    size: *size,
                     mtime_ms: 1_700_000_000_000,
                     file_id: None,
                     etag: None,
@@ -789,13 +814,118 @@ mod tests {
                 },
             );
         }
-        let snapshot = EndpointSnapshot {
-            entries,
+        EndpointSnapshot {
+            entries: map,
             issues: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn scan_counts_never_count_hard_system_excluded_paths() {
+        let compiled = JobConfig::default()
+            .validate()
+            .expect("default config validates");
+
+        let snapshot = snapshot_of(&[
+            ("docs", EntryKind::Directory, 0),
+            ("docs/guide.md", EntryKind::File, 10),
+            (".sumsync-versions", EntryKind::Directory, 0),
+            (
+                ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/old.txt",
+                EntryKind::File,
+                10,
+            ),
+            (".sumsync.tmp.12345678.op-1", EntryKind::File, 10),
+            (".sumsync.swap.job-op", EntryKind::File, 10),
+        ]);
 
         // Only `docs` and `docs/guide.md` are planner-visible; the version trash tree and
-        // reserved temp prefixes must never inflate the ScanProgress counts.
-        assert_eq!(count_visible_entries(&snapshot, &compiled), 2);
+        // reserved temp prefixes must never inflate either ScanProgress count (issue #94).
+        let counts = scan_counts(&snapshot, &compiled);
+        assert_eq!(counts.entries_scanned, 2);
+        assert_eq!(counts.entries_excluded, 0);
+        assert!(counts.entries_excluded <= counts.entries_scanned);
+    }
+
+    #[test]
+    fn scan_counts_report_user_excluded_subset_across_all_filter_shapes() {
+        let compiled = JobConfig {
+            filters: FilterRules {
+                exclude_globs: vec![
+                    "**/*.exe".to_owned(),
+                    "**/node_modules/**".to_owned(),
+                    "**/vendor".to_owned(),
+                ],
+                min_size: Some(10),
+                max_size: Some(1_000),
+                ..FilterRules::default()
+            },
+            ..JobConfig::default()
+        }
+        .validate()
+        .expect("filter config validates");
+
+        let snapshot = snapshot_of(&[
+            ("keep.txt", EntryKind::File, 100),
+            ("tool.exe", EntryKind::File, 100),
+            ("node_modules", EntryKind::Directory, 0),
+            ("node_modules/pkg/index.js", EntryKind::File, 100),
+            ("vendor", EntryKind::Directory, 0),
+            ("vendor/lib.rb", EntryKind::File, 100),
+            ("tiny.txt", EntryKind::File, 5),
+            ("huge.txt", EntryKind::File, 5_000),
+            ("dir_small", EntryKind::Directory, 5),
+            ("dir_huge", EntryKind::Directory, 5_000),
+            ("link", EntryKind::Symlink, 5),
+            ("link_huge", EntryKind::Symlink, 5_000),
+            ("link.exe", EntryKind::Symlink, 100),
+            (
+                ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/old.txt",
+                EntryKind::File,
+                100,
+            ),
+        ]);
+
+        // Planner-visible: keep.txt, tool.exe, node_modules, node_modules/pkg/index.js,
+        // vendor, vendor/lib.rb, tiny.txt, huge.txt, dir_small, dir_huge, link,
+        // link_huge, link.exe = 13 (the version-tree entry is a hard system exclusion
+        // and is never counted, #94).
+        // Excluded: tool.exe (`*.exe` glob), node_modules (`/**`-derived directory
+        // exclude), node_modules/pkg/index.js (ancestor exclude), vendor (bare directory
+        // exclude), vendor/lib.rb (ancestor exclude), tiny.txt (min_size on a File),
+        // huge.txt (max_size on a File), link.exe (glob matched on the symlink path
+        // itself) = 8. dir_small/dir_huge (Directory) and link/link_huge (Symlink) are
+        // never size-filtered; SymlinkPolicy::Skip is not a user-filter exclusion.
+        let counts = scan_counts(&snapshot, &compiled);
+        assert_eq!(counts.entries_scanned, 13);
+        assert_eq!(counts.entries_excluded, 8);
+        assert!(counts.entries_excluded <= counts.entries_scanned);
+    }
+
+    #[test]
+    fn scan_counts_include_only_jobs_keep_directories_in_scope() {
+        let compiled = JobConfig {
+            filters: FilterRules {
+                include_globs: vec!["**/*.rs".to_owned()],
+                ..FilterRules::default()
+            },
+            ..JobConfig::default()
+        }
+        .validate()
+        .expect("include-only config validates");
+
+        let snapshot = snapshot_of(&[
+            ("src", EntryKind::Directory, 0),
+            ("src/main.rs", EntryKind::File, 100),
+            ("src/util.rs", EntryKind::File, 100),
+            ("notes.txt", EntryKind::File, 100),
+        ]);
+
+        // Directories remain included under include-only jobs so nested matching files
+        // stay reachable; only the non-matching file is user-excluded.
+        let counts = scan_counts(&snapshot, &compiled);
+        assert_eq!(counts.entries_scanned, 4);
+        assert_eq!(counts.entries_excluded, 1);
+        assert!(counts.entries_excluded <= counts.entries_scanned);
     }
 }

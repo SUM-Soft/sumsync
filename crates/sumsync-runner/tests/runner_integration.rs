@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex};
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
     AuditOutcome, CompareMethod, ConflictPolicy, DecisionReason, EndpointCapabilities, EntryKind,
-    ExecutionEvent, JobConfig, RelPath, SafetyPolicy, SafetyViolation, Side, SyncMode,
-    VerifyPolicy, VersioningPolicy,
+    ExecutionEvent, FilterRules, JobConfig, PlanIssueKind, RelPath, SafetyPolicy, SafetyViolation,
+    Side, SyncMode, VerifyPolicy, VersioningPolicy,
 };
 use sumsync_runner::{
-    EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, plan_job, sync_endpoints,
-    sync_job,
+    EndpointConfig, EventEmitter, OsJobLock, RunnerError, ScanCounts, SyncOptions, plan_job,
+    sync_endpoints, sync_job,
 };
 use sumsync_state::{JobRecord, NewJob, RunStatus, StateStore};
 use sumsync_storage::{MemoryEndpoint, StorageEndpoint};
@@ -351,19 +351,20 @@ async fn scan_progress_counts_exclude_system_excluded_versions_entries() {
             ExecutionEvent::ScanProgress {
                 side: s,
                 entries_scanned,
-            } if *s == side => Some(*entries_scanned),
+                entries_excluded,
+            } if *s == side => Some((*entries_scanned, *entries_excluded)),
             _ => None,
         })
     };
     assert_eq!(
         scan_count(Side::Left),
-        Some(3),
-        "Left scan count must exclude the .sumsync-versions tree (alpha.txt + nested + nested/doc.txt only)"
+        Some((3, 0)),
+        "Left scan counts must exclude the .sumsync-versions tree (alpha.txt + nested + nested/doc.txt only) and report zero user exclusions"
     );
     assert_eq!(
         scan_count(Side::Right),
-        Some(1),
-        "Right scan count must exclude the .sumsync-versions tree (beta.txt only)"
+        Some((1, 0)),
+        "Right scan counts must exclude the .sumsync-versions tree (beta.txt only) and report zero user exclusions"
     );
 
     // The seeded snapshot trees must remain untouched by the run.
@@ -377,6 +378,272 @@ async fn scan_progress_counts_exclude_system_excluded_versions_entries() {
             .join(".sumsync-versions/2025-01-02_00-00-00_run-old/op-2/beta.txt")
             .exists()
     );
+}
+
+#[tokio::test]
+async fn scan_progress_reports_user_excluded_counts_per_side() {
+    // Issue #103: `entries_excluded` must report the user-`FilterRules`-excluded subset of
+    // planner-visible entries per side, while hard system exclusions (#94) stay uncounted
+    // in BOTH counts and excluded entries remain scanned for I2/I10 ancestor protection.
+    let ws = TempWorkspace::new("scan-excluded");
+    // Left: 1 in-scope file, 1 glob-excluded file, a `/**`-excluded directory subtree, a
+    // bare-directory-excluded subtree, plus a hard system-excluded version tree.
+    write_file(&ws.left, "keep.txt", b"keep");
+    write_file(&ws.left, "tool.exe", b"binary");
+    write_file(&ws.left, "node_modules/pkg/index.js", b"dep");
+    write_file(&ws.left, "vendor/lib.rb", b"lib");
+    write_file(
+        &ws.left,
+        ".sumsync-versions/2025-01-01_00-00-00_run-old/op-1/old.txt",
+        b"old",
+    );
+    write_file(&ws.right, "beta.txt", b"beta");
+
+    let store = ws.open_store();
+    let job = ws.create_local_job(
+        &store,
+        "scan-excluded",
+        JobConfig {
+            filters: FilterRules {
+                exclude_globs: vec![
+                    "**/*.exe".to_owned(),
+                    "**/node_modules/**".to_owned(),
+                    "**/vendor".to_owned(),
+                ],
+                ..FilterRules::default()
+            },
+            ..JobConfig::default()
+        },
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let read_store = StateStore::open(&ws.db_path).unwrap();
+    let (_, outcome) = plan_job(
+        &read_store,
+        &job.name,
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::from_channel(tx),
+    )
+    .await
+    .unwrap();
+
+    // `PlanOutcome` exposes the exact per-side counts without re-walking snapshots.
+    // Left planner-visible: keep.txt, tool.exe, node_modules, node_modules/pkg,
+    // node_modules/pkg/index.js, vendor, vendor/lib.rb = 7 (the `.sumsync-versions`
+    // tree is a hard system exclusion and is never counted).
+    // Left excluded: tool.exe (*.exe glob), node_modules (/**-derived directory exclude),
+    // node_modules/pkg + node_modules/pkg/index.js (ancestor exclude), vendor (bare
+    // directory exclude), vendor/lib.rb (ancestor exclude) = 6.
+    assert_eq!(
+        outcome.left_scan_counts,
+        ScanCounts {
+            entries_scanned: 7,
+            entries_excluded: 6,
+        },
+        "Left scan counts must include the .sumsync-versions tree in NEITHER count"
+    );
+    assert_eq!(
+        outcome.right_scan_counts,
+        ScanCounts {
+            entries_scanned: 1,
+            entries_excluded: 0,
+        }
+    );
+    assert!(outcome.left_scan_counts.entries_excluded <= outcome.left_scan_counts.entries_scanned);
+    assert!(
+        outcome.right_scan_counts.entries_excluded <= outcome.right_scan_counts.entries_scanned
+    );
+
+    // The emitted `ScanProgress` events carry the identical counts.
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let scan_counts = |side: Side| {
+        events.iter().find_map(|e| match e {
+            ExecutionEvent::ScanProgress {
+                side: s,
+                entries_scanned,
+                entries_excluded,
+            } if *s == side => Some((*entries_scanned, *entries_excluded)),
+            _ => None,
+        })
+    };
+    assert_eq!(scan_counts(Side::Left), Some((7, 6)));
+    assert_eq!(scan_counts(Side::Right), Some((1, 0)));
+}
+
+#[tokio::test]
+async fn scan_progress_counts_include_only_jobs_per_side() {
+    // Issue #103: include-only jobs (`--include "*.rs"`) keep directories in scope on
+    // both sides so nested matching files stay reachable; only non-matching entries are
+    // user-excluded, per side.
+    let ws = TempWorkspace::new("scan-include-only");
+    write_file(&ws.left, "main.rs", b"fn main() {}");
+    write_file(&ws.left, "notes.txt", b"notes");
+    write_file(&ws.left, "src/lib.rs", b"pub fn lib() {}");
+    write_file(&ws.right, "beta.txt", b"beta");
+
+    let store = ws.open_store();
+    let job = ws.create_local_job(
+        &store,
+        "scan-include-only",
+        JobConfig {
+            filters: FilterRules {
+                include_globs: vec!["**/*.rs".to_owned()],
+                ..FilterRules::default()
+            },
+            ..JobConfig::default()
+        },
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let read_store = StateStore::open(&ws.db_path).unwrap();
+    let (_, outcome) = plan_job(
+        &read_store,
+        &job.name,
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::from_channel(tx),
+    )
+    .await
+    .unwrap();
+
+    // Left planner-visible: main.rs, notes.txt, src, src/lib.rs = 4 scanned; the
+    // directories stay in scope and only notes.txt is user-excluded.
+    assert_eq!(
+        outcome.left_scan_counts,
+        ScanCounts {
+            entries_scanned: 4,
+            entries_excluded: 1,
+        }
+    );
+    // Include rules apply per side: Right's beta.txt does not match `**/*.rs`.
+    assert_eq!(
+        outcome.right_scan_counts,
+        ScanCounts {
+            entries_scanned: 1,
+            entries_excluded: 1,
+        }
+    );
+    assert!(outcome.left_scan_counts.entries_excluded <= outcome.left_scan_counts.entries_scanned);
+    assert!(
+        outcome.right_scan_counts.entries_excluded <= outcome.right_scan_counts.entries_scanned
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let scan_counts = |side: Side| {
+        events.iter().find_map(|e| match e {
+            ExecutionEvent::ScanProgress {
+                side: s,
+                entries_scanned,
+                entries_excluded,
+            } if *s == side => Some((*entries_scanned, *entries_excluded)),
+            _ => None,
+        })
+    };
+    assert_eq!(scan_counts(Side::Left), Some((4, 1)));
+    assert_eq!(scan_counts(Side::Right), Some((1, 1)));
+}
+
+#[tokio::test]
+async fn scan_progress_counts_size_bounds_per_side_across_boundary_conflict() {
+    // Issue #103: `min_size`/`max_size` count per side BEFORE cross-side diffing — a
+    // `File` failing the bounds on one side counts in that side's `entries_excluded` even
+    // when the opposite side passes and the plan emits `SizeFilterBoundaryConflict`
+    // (`docs/specs/runner.md` §8.6). Directories are never size-filtered.
+    let ws = TempWorkspace::new("scan-size-bounds");
+    write_file(&ws.left, "big.bin", &vec![0u8; 5_000]); // exceeds max_size on Left
+    write_file(&ws.left, "small.txt", b"tiny"); // below min_size
+    write_file(&ws.left, "ok.txt", b"ok file content"); // in range on both sides
+    fs::create_dir_all(ws.left.join("folder")).unwrap(); // Directory: no size bounds
+    write_file(&ws.right, "big.bin", &vec![0u8; 500]); // in range on Right
+
+    let store = ws.open_store();
+    let job = ws.create_local_job(
+        &store,
+        "scan-size-bounds",
+        JobConfig {
+            filters: FilterRules {
+                min_size: Some(10),
+                max_size: Some(1_000),
+                ..FilterRules::default()
+            },
+            ..JobConfig::default()
+        },
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let read_store = StateStore::open(&ws.db_path).unwrap();
+    let (_, outcome) = plan_job(
+        &read_store,
+        &job.name,
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::from_channel(tx),
+    )
+    .await
+    .unwrap();
+
+    // Left planner-visible: big.bin, small.txt, ok.txt, folder = 4 scanned; excluded:
+    // big.bin (fails max_size) and small.txt (fails min_size). ok.txt is in range and
+    // folder (Directory) is never size-filtered.
+    assert_eq!(
+        outcome.left_scan_counts,
+        ScanCounts {
+            entries_scanned: 4,
+            entries_excluded: 2,
+        }
+    );
+    // Right: big.bin (500 bytes) passes max_size — the per-side count happens before
+    // cross-side diffing, so big.bin counts ONLY in Left's entries_excluded even though
+    // the cross-side plan emits SizeFilterBoundaryConflict for it.
+    assert_eq!(
+        outcome.right_scan_counts,
+        ScanCounts {
+            entries_scanned: 1,
+            entries_excluded: 0,
+        }
+    );
+
+    // The cross-side size boundary protection still fires for big.bin (never deleted).
+    assert!(
+        outcome.diff_plan.issues.iter().any(|issue| matches!(
+            &issue.kind,
+            PlanIssueKind::SizeFilterBoundaryConflict {
+                left_size: Some(5_000),
+                right_size: Some(500),
+                ..
+            }
+        )),
+        "expected SizeFilterBoundaryConflict for big.bin, got {:?}",
+        outcome.diff_plan.issues
+    );
+    assert!(outcome.left_scan_counts.entries_excluded <= outcome.left_scan_counts.entries_scanned);
+    assert!(
+        outcome.right_scan_counts.entries_excluded <= outcome.right_scan_counts.entries_scanned
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let scan_counts = |side: Side| {
+        events.iter().find_map(|e| match e {
+            ExecutionEvent::ScanProgress {
+                side: s,
+                entries_scanned,
+                entries_excluded,
+            } if *s == side => Some((*entries_scanned, *entries_excluded)),
+            _ => None,
+        })
+    };
+    assert_eq!(scan_counts(Side::Left), Some((4, 2)));
+    assert_eq!(scan_counts(Side::Right), Some((1, 0)));
 }
 
 #[tokio::test]

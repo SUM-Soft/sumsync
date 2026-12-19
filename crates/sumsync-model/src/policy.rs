@@ -330,14 +330,15 @@ impl CompiledFilterRules {
     /// Size bounds and `include_globs` apply to non-directory entries only; directories are kept
     /// unless explicitly matched by `exclude_globs` (including the directory-only derived set for
     /// `/**`-suffixed patterns, see [`Self::evaluate_path`]) or system rules so nested included
-    /// files stay reachable.
+    /// files stay reachable. Size bounds apply strictly to `EntryKind::File` — `Directory` and
+    /// `Symlink` entries are never size-filtered (`docs/specs/engine.md` §6.1.3).
     pub fn evaluate(&self, path: &RelPath, kind: EntryKind, size: Option<u64>) -> FilterDecision {
         let path_decision = self.evaluate_path(path, kind);
         if path_decision != FilterDecision::Included {
             return path_decision;
         }
 
-        if kind != EntryKind::Directory {
+        if kind == EntryKind::File {
             if let Some(sz) = size {
                 if !self.matches_size(sz) {
                     return FilterDecision::ExcludedByUserFilter;
@@ -346,6 +347,56 @@ impl CompiledFilterRules {
         }
 
         FilterDecision::Included
+    }
+
+    /// Canonical ancestor-aware per-side user-filter exclusion evaluator (issue #103).
+    ///
+    /// This single helper is shared by `sumsync-engine` Step 0 (`docs/specs/engine.md` §6.1)
+    /// and `sumsync-runner` per-side scan counting (`docs/specs/runner.md` §8.6) so scan
+    /// reporting never drifts from planning. It returns `true` when a planner-visible entry
+    /// at `path` is excluded by the user's `FilterRules` — hard system exclusions
+    /// ([`Self::is_system_excluded`]) are a separate, non-overridable gate: callers drop
+    /// them before counting, and this helper rejects them outright (see below):
+    ///
+    /// 1. **Ancestor-directory exclusion:** any ancestor `anc` of `path` evaluates as
+    ///    [`EntryKind::Directory`] to [`FilterDecision::ExcludedByUserFilter`], so bare
+    ///    directory excludes (`**/vendor` without trailing `/**`) exclude descendants and
+    ///    `/**`-suffixed excludes cover the whole subtree (issue #88).
+    /// 2. **Self path/glob exclusion:** [`Self::evaluate_path`] on `(path, kind)` returns
+    ///    [`FilterDecision::ExcludedByUserFilter`] (covers `exclude_globs`, directory-derived
+    ///    `/**` excludes, and `include_globs` on non-directory entries; directories remain
+    ///    included under include-only jobs so nested matching files stay reachable).
+    /// 3. **Per-side file size bounds:** `kind == EntryKind::File` and the entry's `size`
+    ///    fails [`Self::matches_size`]. Size bounds apply strictly to `File` — never to
+    ///    `Directory` or `Symlink`. `SymlinkPolicy::Skip` is a symlink policy, NOT a user
+    ///    `FilterRules` exclusion, so skipped symlinks are excluded here only when they
+    ///    also fail path/glob rules.
+    ///
+    /// Pass `size: None` to evaluate path/glob rules only — `sumsync-engine` does so
+    /// because cross-side size boundary protection (`docs/specs/engine.md` §6.1.3) is
+    /// evaluated jointly across Left, Right, and Baseline instead of per side.
+    ///
+    /// Hard system exclusions are a separate non-overridable gate (#94): a system-excluded
+    /// path is NEVER a user-filter exclusion — callers drop such paths via
+    /// [`Self::is_system_excluded`] before counting — so this helper returns `false` for
+    /// them immediately, even with an out-of-bounds `File` size or a user-excluded
+    /// ancestor (e.g. `vendor/.sumsync.tmp.*`).
+    pub fn is_user_excluded(&self, path: &RelPath, kind: EntryKind, size: Option<u64>) -> bool {
+        if self.is_system_excluded(path) {
+            return false;
+        }
+
+        if path.ancestors().iter().any(|anc| {
+            self.evaluate_path(anc, EntryKind::Directory) == FilterDecision::ExcludedByUserFilter
+        }) {
+            return true;
+        }
+
+        if self.evaluate_path(path, kind) == FilterDecision::ExcludedByUserFilter {
+            return true;
+        }
+
+        kind == EntryKind::File && size.is_some_and(|sz| !self.matches_size(sz))
     }
 }
 

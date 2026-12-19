@@ -56,7 +56,7 @@ pub use executor::{
     plan_job_with_endpoints, resolve_job, sync_endpoints, sync_job, sync_job_with_endpoints,
 };
 pub use lock::OsJobLock;
-pub use planner::{PlanOutcome, plan_endpoints};
+pub use planner::{PlanOutcome, ScanCounts, plan_endpoints};
 pub use reconcile::ReconciliationOutcome;
 pub use sumsync_state::RetentionPolicy;
 pub use vault::{

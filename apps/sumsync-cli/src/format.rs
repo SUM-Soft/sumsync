@@ -10,7 +10,7 @@ use sumsync_model::{
 };
 use sumsync_runner::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, EndpointConfig,
-    SyncOutcome, VersionListOutcome, VersionRestoreOutcome,
+    ScanCounts, SyncOutcome, VersionListOutcome, VersionRestoreOutcome,
 };
 use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
 
@@ -195,8 +195,41 @@ pub struct PlanReport {
     pub dry_run: bool,
     pub summary: PlanSummary,
     pub plan: DiffPlan,
+    /// Additive per-side scan summary (issue #103): planner-visible entries scanned and
+    /// the subset excluded by user `FilterRules`, straight from the runner's
+    /// `PlanOutcome::left_scan_counts` / `right_scan_counts`.
+    pub scan: PlanScanReport,
     pub duration_ms: u64,
     pub timings: PhaseTimings,
+}
+
+/// Per-side scan counts rendered under the additive `scan` key of `PlanReport`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanScanReport {
+    pub left: ScanCounts,
+    pub right: ScanCounts,
+}
+
+impl PlanScanReport {
+    /// Renders `Left 421141 (420814 excluded by filters), Right 325` for the concise
+    /// `Scanned:` summary line, omitting the parenthetical on sides with zero exclusions.
+    fn human_summary(&self) -> String {
+        format!(
+            "Left {}{}, Right {}{}",
+            self.left.entries_scanned,
+            excluded_suffix(self.left.entries_excluded),
+            self.right.entries_scanned,
+            excluded_suffix(self.right.entries_excluded)
+        )
+    }
+}
+
+fn excluded_suffix(entries_excluded: usize) -> String {
+    if entries_excluded == 0 {
+        String::new()
+    } else {
+        format!(" ({entries_excluded} excluded by filters)")
+    }
 }
 
 /// Secret-hygiene-safe transfer journal DTO for `sumsync audit --json` (omits encrypted
@@ -376,6 +409,9 @@ pub fn format_plan_report(report: &PlanReport) -> String {
         mode_label(report.mode),
         format_duration(Duration::from_millis(report.duration_ms))
     );
+    // Line order follows docs/specs/cli.md §11.7: the concise scan summary line comes
+    // first, then the intact `Summary: ...` line, then `Timings: ...`.
+    let _ = writeln!(out, "  Scanned: {}", report.scan.human_summary());
     let s = &report.summary;
     let _ = writeln!(
         out,
@@ -841,7 +877,16 @@ pub fn format_execution_event(event: &ExecutionEvent) -> Option<String> {
         ExecutionEvent::ScanProgress {
             side,
             entries_scanned,
-        } => Some(format!("[scan] {side:?}: {entries_scanned} entries")),
+            entries_excluded,
+        } => {
+            // Zero exclusions keep the existing clean format; excluded entries are
+            // surfaced as a trailing parenthetical so users can see how much of the
+            // scanned count is user-filtered content (issue #103).
+            Some(format!(
+                "[scan] {side:?}: {entries_scanned} entries{}",
+                excluded_suffix(*entries_excluded)
+            ))
+        }
         ExecutionEvent::PlanReady {
             actions,
             conflicts,
@@ -1054,12 +1099,19 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
 mod tests {
     use std::time::Duration;
 
-    use sumsync_model::{Action, DiffPlan, RelPath, SyncMode};
+    use sumsync_model::{Action, DiffPlan, ExecutionEvent, RelPath, Side, SyncMode};
 
     use super::{
-        PhaseTimings, PlanReport, duration_to_ms, format_duration, format_plan_report,
-        summarize_plan,
+        PhaseTimings, PlanReport, PlanScanReport, duration_to_ms, format_duration,
+        format_execution_event, format_plan_report, summarize_plan,
     };
+
+    fn scan_counts(scanned: usize, excluded: usize) -> sumsync_runner::ScanCounts {
+        sumsync_runner::ScanCounts {
+            entries_scanned: scanned,
+            entries_excluded: excluded,
+        }
+    }
 
     // Exact millisecond boundaries are asserted deliberately, so suboptimal-unit
     // construction (`Duration::from_millis` for whole seconds) is expected here.
@@ -1196,6 +1248,10 @@ mod tests {
             dry_run: true,
             summary,
             plan,
+            scan: PlanScanReport {
+                left: scan_counts(421_141, 420_814),
+                right: scan_counts(325, 0),
+            },
             duration_ms: 112_400,
             timings: PhaseTimings {
                 reconcile_ms: None,
@@ -1213,6 +1269,122 @@ mod tests {
                 "Dry-Run Plan for 'sumsync-test' (job-1, mode=two-way) [duration=1m 52s]:"
             )
         );
+        // Issue #103: concise per-side scan summary; sides with zero exclusions omit the
+        // parenthetical while the existing `Summary: ...` line stays intact.
+        assert!(
+            rendered.contains("  Scanned: Left 421141 (420814 excluded by filters), Right 325")
+        );
         assert!(rendered.contains("  Timings: scan=1m 52s plan=400ms"));
+        // Line order is pinned to docs/specs/cli.md §11.7: `Scanned:` precedes the intact
+        // `Summary:` line, which precedes `Timings:`.
+        let scanned_pos = rendered
+            .find("  Scanned: Left 421141")
+            .expect("missing Scanned line");
+        let summary_pos = rendered
+            .find("  Summary: 3 action(s)")
+            .expect("missing Summary line");
+        let timings_pos = rendered
+            .find("  Timings: scan=")
+            .expect("missing Timings line");
+        assert!(
+            scanned_pos < summary_pos && summary_pos < timings_pos,
+            "expected Scanned < Summary < Timings line order, got offsets {scanned_pos}/{summary_pos}/{timings_pos}"
+        );
+
+        // Both sides with zero exclusions render without any parentheticals.
+        let report_zero = PlanReport {
+            scan: PlanScanReport {
+                left: scan_counts(325, 0),
+                right: scan_counts(7, 0),
+            },
+            ..report
+        };
+        let rendered_zero = format_plan_report(&report_zero);
+        assert!(rendered_zero.contains("  Scanned: Left 325, Right 7"));
+        assert!(!rendered_zero.contains("excluded by filters"));
+    }
+
+    #[test]
+    fn scan_progress_lines_omit_parenthetical_when_nothing_is_excluded() {
+        // Zero exclusions: unchanged clean format.
+        let ev = ExecutionEvent::ScanProgress {
+            side: Side::Right,
+            entries_scanned: 325,
+            entries_excluded: 0,
+        };
+        assert_eq!(
+            format_execution_event(&ev).as_deref(),
+            Some("[scan] Right: 325 entries")
+        );
+
+        // Excluded entries: trailing parenthetical with the exact user-excluded count.
+        let ev = ExecutionEvent::ScanProgress {
+            side: Side::Left,
+            entries_scanned: 421_141,
+            entries_excluded: 420_814,
+        };
+        assert_eq!(
+            format_execution_event(&ev).as_deref(),
+            Some("[scan] Left: 421141 entries (420814 excluded by filters)")
+        );
+
+        // All planner-visible entries excluded (e.g. include-only job): still reported.
+        let ev = ExecutionEvent::ScanProgress {
+            side: Side::Left,
+            entries_scanned: 4,
+            entries_excluded: 4,
+        };
+        assert_eq!(
+            format_execution_event(&ev).as_deref(),
+            Some("[scan] Left: 4 entries (4 excluded by filters)")
+        );
+    }
+
+    #[test]
+    fn plan_report_scan_json_fields_are_additive() {
+        let plan = DiffPlan {
+            actions: Vec::new(),
+            decisions: Vec::new(),
+            conflicts: Vec::new(),
+            issues: Vec::new(),
+            safety_violations: Vec::new(),
+            hash_requests: Vec::new(),
+            unchanged_count: 0,
+        };
+        let report = PlanReport {
+            job_id: "job-1".to_owned(),
+            job_name: "sumsync-test".to_owned(),
+            mode: SyncMode::TwoWay,
+            dry_run: true,
+            summary: summarize_plan(&plan),
+            plan,
+            scan: PlanScanReport {
+                left: scan_counts(421_141, 420_814),
+                right: scan_counts(325, 0),
+            },
+            duration_ms: 0,
+            timings: PhaseTimings::default(),
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["scan"],
+            serde_json::json!({
+                "left": { "entries_scanned": 421_141, "entries_excluded": 420_814 },
+                "right": { "entries_scanned": 325, "entries_excluded": 0 },
+            })
+        );
+        // Existing top-level keys remain unchanged and additive.
+        for key in [
+            "job_id",
+            "job_name",
+            "mode",
+            "dry_run",
+            "summary",
+            "plan",
+            "duration_ms",
+            "timings",
+        ] {
+            assert!(json.get(key).is_some(), "missing top-level key {key}");
+        }
     }
 }

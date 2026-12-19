@@ -41,11 +41,11 @@ use crate::cli::{
 };
 use crate::format::{
     AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
-    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, SyncReport, endpoint_uri_display,
-    format_audit_report, format_auth_login, format_auth_logout, format_auth_status,
-    format_conflict_list, format_conflict_resolve, format_execution_event, format_job_delete,
-    format_job_list, format_job_show, format_plan_report, format_sync_outcome, format_version_list,
-    format_version_restore, summarize_plan,
+    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, PlanScanReport, SyncReport,
+    endpoint_uri_display, format_audit_report, format_auth_login, format_auth_logout,
+    format_auth_status, format_conflict_list, format_conflict_resolve, format_execution_event,
+    format_job_delete, format_job_list, format_job_show, format_plan_report, format_sync_outcome,
+    format_version_list, format_version_restore, summarize_plan,
 };
 use crate::timing::RunTimingObserver;
 
@@ -875,6 +875,10 @@ async fn cmd_plan(
         dry_run: true,
         summary,
         plan: outcome.diff_plan,
+        scan: PlanScanReport {
+            left: outcome.left_scan_counts,
+            right: outcome.right_scan_counts,
+        },
         duration_ms: timings.duration_ms,
         timings: timings.timings,
     };

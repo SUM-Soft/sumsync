@@ -755,6 +755,190 @@ fn filter_rules_slash_suffix_excludes_bare_directory_itself_but_not_files() {
 }
 
 #[test]
+fn is_user_excluded_is_the_canonical_ancestor_aware_side_evaluator() {
+    // Issue #103: the single canonical ancestor-aware per-side user-exclusion evaluator
+    // shared by `sumsync-engine` Step 0 and `sumsync-runner` scan counting.
+    let compiled = FilterRules {
+        exclude_globs: vec![
+            "**/*.exe".to_owned(),
+            "**/node_modules/**".to_owned(),
+            "**/vendor".to_owned(),
+        ],
+        min_size: Some(10),
+        ..FilterRules::default()
+    }
+    .compile(None)
+    .unwrap();
+    let rp = |p: &str| RelPath::new(p).unwrap();
+
+    // 1. File exclude globs (`*.exe`).
+    assert!(compiled.is_user_excluded(&rp("tool.exe"), EntryKind::File, Some(100)));
+    assert!(compiled.is_user_excluded(&rp("bin/tool.exe"), EntryKind::File, Some(100)));
+    assert!(!compiled.is_user_excluded(&rp("keep.txt"), EntryKind::File, Some(100)));
+
+    // 2. `/**` directory excludes (issue #88): the bare directory itself AND its descendants.
+    assert!(compiled.is_user_excluded(&rp("node_modules"), EntryKind::Directory, Some(0)));
+    assert!(compiled.is_user_excluded(
+        &rp("node_modules/pkg/index.js"),
+        EntryKind::File,
+        Some(100)
+    ));
+    // A plain FILE named `node_modules` is never excluded by `**/node_modules/**`.
+    assert!(!compiled.is_user_excluded(&rp("node_modules"), EntryKind::File, Some(100)));
+
+    // 3. Bare directory excludes (`**/vendor` without trailing `/**`) exclude descendants.
+    assert!(compiled.is_user_excluded(&rp("vendor"), EntryKind::Directory, Some(0)));
+    assert!(compiled.is_user_excluded(&rp("vendor/child.txt"), EntryKind::File, Some(100)));
+    assert!(!compiled.is_user_excluded(&rp("vendorx/child.txt"), EntryKind::File, Some(100)));
+
+    // 4. Size bounds apply strictly to `File` (min_size = 10 here).
+    assert!(compiled.is_user_excluded(&rp("tiny.txt"), EntryKind::File, Some(5)));
+    assert!(!compiled.is_user_excluded(&rp("mid.txt"), EntryKind::File, Some(11)));
+    // `Directory` and `Symlink` entries are never size-filtered.
+    assert!(!compiled.is_user_excluded(&rp("dir_small"), EntryKind::Directory, Some(5)));
+    assert!(!compiled.is_user_excluded(&rp("link"), EntryKind::Symlink, Some(5)));
+
+    // 5. `SymlinkPolicy::Skip` boundary: a symlink is only user-excluded when it also
+    //    fails path/glob rules — the symlink policy itself is NOT a user-filter exclusion.
+    assert!(compiled.is_user_excluded(&rp("tool.exe"), EntryKind::Symlink, Some(100)));
+    assert!(!compiled.is_user_excluded(&rp("link"), EntryKind::Symlink, Some(5)));
+
+    // 6. `size: None` evaluates path/glob rules only (engine Step 0 cross-side usage).
+    assert!(!compiled.is_user_excluded(&rp("tiny.txt"), EntryKind::File, None));
+
+    // 7. Hard system exclusions are a separate non-overridable gate: they are never
+    //    reported as "user-excluded" (callers drop them via `is_system_excluded` first,
+    //    so they count in NEITHER `entries_scanned` nor `entries_excluded`, #94).
+    for sys in [
+        ".sumsync-versions/2026-12-02_op1/lib.rs",
+        "dir/.sumsync.tmp.1a2b3c4d.op-uuid",
+        ".sumsync.case.1a2b3c4d.op-uuid",
+        "a/b/.sumsync.swap.1a2b3c4d.op-uuid",
+    ] {
+        assert!(compiled.is_system_excluded(&rp(sys)));
+        assert!(!compiled.is_user_excluded(&rp(sys), EntryKind::File, Some(100)));
+    }
+}
+
+#[test]
+fn is_user_excluded_include_only_jobs_keep_directories_in_scope() {
+    // `--include "*.rs"`-style jobs keep directories included so nested matching files
+    // stay reachable; only non-matching non-directory entries are user-excluded.
+    let compiled = FilterRules {
+        include_globs: vec!["**/*.rs".to_owned()],
+        ..FilterRules::default()
+    }
+    .compile(None)
+    .unwrap();
+    let rp = |p: &str| RelPath::new(p).unwrap();
+
+    assert!(!compiled.is_user_excluded(&rp("src"), EntryKind::Directory, None));
+    assert!(!compiled.is_user_excluded(&rp("src/nested"), EntryKind::Directory, None));
+    assert!(!compiled.is_user_excluded(&rp("src/main.rs"), EntryKind::File, Some(100)));
+    assert!(compiled.is_user_excluded(&rp("notes.txt"), EntryKind::File, Some(100)));
+}
+
+#[test]
+fn is_user_excluded_never_reports_hard_system_excluded_paths() {
+    // Issue #103 + #94: hard system exclusions are a separate non-overridable gate —
+    // a system-excluded path is NEVER a user-filter exclusion, even with an out-of-bounds
+    // `File` size or nested under a user-excluded ancestor.
+    let compiled = FilterRules {
+        exclude_globs: vec!["**/vendor".to_owned()],
+        min_size: Some(10),
+        ..FilterRules::default()
+    }
+    .compile(None)
+    .unwrap();
+    let rp = |p: &str| RelPath::new(p).unwrap();
+
+    // System path with a size violating min_size: still never user-excluded.
+    assert!(compiled.is_system_excluded(&rp(".sumsync-versions/tiny.txt")));
+    assert!(!compiled.is_user_excluded(
+        &rp(".sumsync-versions/tiny.txt"),
+        EntryKind::File,
+        Some(5),
+    ));
+
+    // System path nested under a user-excluded ancestor: still never user-excluded.
+    let nested = "vendor/.sumsync.tmp.1a2b3c4d.op-uuid";
+    assert!(compiled.is_system_excluded(&rp(nested)));
+    assert!(!compiled.is_user_excluded(&rp(nested), EntryKind::File, Some(5),));
+
+    // Sanity: a non-system descendant of the same excluded ancestor IS user-excluded.
+    assert!(compiled.is_user_excluded(&rp("vendor/child.txt"), EntryKind::File, Some(100)));
+}
+
+#[test]
+fn size_bounds_apply_to_files_only_including_evaluate_and_helper() {
+    // `max_size` excludes oversized `File` entries only — `Directory` and `Symlink` are
+    // never size-filtered (`docs/specs/engine.md` §6.1.3) — in BOTH the canonical
+    // `is_user_excluded` helper and `CompiledFilterRules::evaluate`.
+    let compiled = FilterRules {
+        max_size: Some(1_000),
+        ..FilterRules::default()
+    }
+    .compile(None)
+    .unwrap();
+    let rp = |p: &str| RelPath::new(p).unwrap();
+
+    // Canonical helper: max_size applies to File only.
+    assert!(compiled.is_user_excluded(&rp("huge.bin"), EntryKind::File, Some(5_000)));
+    assert!(!compiled.is_user_excluded(&rp("ok.bin"), EntryKind::File, Some(1_000)));
+    assert!(!compiled.is_user_excluded(&rp("huge_dir"), EntryKind::Directory, Some(5_000)));
+    assert!(!compiled.is_user_excluded(&rp("huge_link"), EntryKind::Symlink, Some(5_000)));
+
+    // `evaluate` mirrors the same File-only boundary: Symlink entries are never
+    // size-filtered, and directories carry no size bound either.
+    assert_eq!(
+        compiled.evaluate(&rp("huge.bin"), EntryKind::File, Some(5_000)),
+        FilterDecision::ExcludedByUserFilter
+    );
+    assert_eq!(
+        compiled.evaluate(&rp("ok.bin"), EntryKind::File, Some(1_000)),
+        FilterDecision::Included
+    );
+    assert_eq!(
+        compiled.evaluate(&rp("huge_dir"), EntryKind::Directory, Some(5_000)),
+        FilterDecision::Included
+    );
+    assert_eq!(
+        compiled.evaluate(&rp("huge_link"), EntryKind::Symlink, Some(5_000)),
+        FilterDecision::Included
+    );
+}
+
+#[test]
+fn scan_progress_serde_defaults_entries_excluded_for_legacy_payloads() {
+    // Issue #103: `#[serde(default)]` keeps `ScanProgress` deserialization compatible
+    // with event payloads written before `entries_excluded` existed.
+    let legacy = r#"{"scan_progress": {"side": "left", "entries_scanned": 421141}}"#;
+    let ev: ExecutionEvent = serde_json::from_str(legacy).unwrap();
+    match ev {
+        ExecutionEvent::ScanProgress {
+            side,
+            entries_scanned,
+            entries_excluded,
+        } => {
+            assert_eq!(side, Side::Left);
+            assert_eq!(entries_scanned, 421_141);
+            assert_eq!(entries_excluded, 0);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let current = ExecutionEvent::ScanProgress {
+        side: Side::Right,
+        entries_scanned: 325,
+        entries_excluded: 7,
+    };
+    let json = serde_json::to_string(&current).unwrap();
+    assert!(json.contains("\"entries_excluded\":7"), "got {json}");
+    let decoded: ExecutionEvent = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, current);
+}
+
+#[test]
 fn job_config_defaults_and_validation_match_spec_v0_3_2() {
     let default_cfg = JobConfig::default();
     assert!(default_cfg.validate().is_ok());

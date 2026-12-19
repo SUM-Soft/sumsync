@@ -277,6 +277,12 @@ pub enum ExecutionEvent {
     ScanProgress {
         side: Side,
         entries_scanned: usize,
+        /// Subset of planner-visible entries excluded by the user's `FilterRules`
+        /// (issue #103; `docs/specs/runner.md` §8.6). Always `<= entries_scanned`.
+        /// `#[serde(default)]` keeps deserialization compatible with older event
+        /// payloads that omit the field.
+        #[serde(default)]
+        entries_excluded: usize,
     },
     PlanReady {
         actions: usize,

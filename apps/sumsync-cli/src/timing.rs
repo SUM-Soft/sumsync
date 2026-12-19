@@ -320,6 +320,7 @@ mod tests {
         ExecutionEvent::ScanProgress {
             side,
             entries_scanned: entries,
+            entries_excluded: 0,
         }
     }
 
