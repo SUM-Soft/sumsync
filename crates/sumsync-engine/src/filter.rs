@@ -5,8 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use sumsync_model::{
-    DecisionReason, EntryKind, FilterDecision, PlanIssue, PlanIssueKind, RelPath, ScanIssue, Side,
-    SymlinkPolicy,
+    DecisionReason, EntryKind, PlanIssue, PlanIssueKind, RelPath, ScanIssue, Side, SymlinkPolicy,
 };
 
 use crate::state::{PathRecord, PlannerState};
@@ -254,31 +253,27 @@ fn is_excluded_by_path_globs(
     base_entry: Option<&sumsync_model::BaselineEntry>,
     state: &PlannerState<'_>,
 ) -> bool {
-    // If any ancestor directory is matched by `exclude_globs`, exclude the entire subtree.
-    for anc in path.ancestors() {
-        if state
-            .compiled_filters
-            .evaluate_path(&anc, EntryKind::Directory)
-            == FilterDecision::ExcludedByUserFilter
-        {
-            return true;
-        }
-    }
-
     let kinds = [
         left_entry.map(|e| e.kind),
         right_entry.map(|e| e.kind),
         base_entry.map(|b| b.kind),
     ];
 
+    // Canonical ancestor-aware user-exclusion evaluator shared with `sumsync-runner`
+    // scan counting (`docs/specs/model.md` §3.3, issue #103): ancestor-directory excludes
+    // plus self path/glob rules. `size: None` keeps this glob-only because cross-side size
+    // boundary protection is evaluated jointly per `docs/specs/engine.md` §6.1.3 below.
+    // Distinct kinds only, so the ancestor chain is never re-walked for duplicate kinds.
+    let mut distinct_kinds: Vec<EntryKind> = Vec::with_capacity(kinds.len());
     for kind in kinds.into_iter().flatten() {
-        if state.compiled_filters.evaluate_path(path, kind) == FilterDecision::ExcludedByUserFilter
-        {
-            return true;
+        if !distinct_kinds.contains(&kind) {
+            distinct_kinds.push(kind);
         }
     }
 
-    false
+    distinct_kinds
+        .into_iter()
+        .any(|kind| state.compiled_filters.is_user_excluded(path, kind, None))
 }
 
 enum SizeCheckOutcome {
