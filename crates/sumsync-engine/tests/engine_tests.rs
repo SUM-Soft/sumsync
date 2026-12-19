@@ -168,6 +168,7 @@ fn snap(entries: Vec<FileEntry>) -> EndpointSnapshot {
     EndpointSnapshot {
         entries: entries.into_iter().map(|e| (e.path.clone(), e)).collect(),
         issues: Vec::new(),
+        ..EndpointSnapshot::default()
     }
 }
 
@@ -3208,6 +3209,7 @@ impl SimFs {
         EndpointSnapshot {
             entries,
             issues: Vec::new(),
+            ..EndpointSnapshot::default()
         }
     }
 

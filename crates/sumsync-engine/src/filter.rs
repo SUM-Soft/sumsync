@@ -95,6 +95,37 @@ pub(crate) fn run_prefilter(state: &mut PlannerState<'_>) -> Vec<RelPath> {
                 }
             }
         }
+
+        // Fail-closed guard for scan pruning (`docs/specs/engine.md` §6.1.5, issue #104): a
+        // pruned directory hides its descendants, which is only safe while the planner also
+        // excludes that whole subtree. Anything else (mismatched scan/plan filters, or a
+        // pruned path missing from `entries` as a directory) becomes a subtree barrier so
+        // hidden descendants are never mistaken for deletions.
+        let snapshot = state.snapshot(side);
+        for path in &snapshot.pruned_excluded_dirs {
+            if state.compiled_filters.is_system_excluded(path) {
+                continue;
+            }
+            let is_dir = snapshot
+                .entries
+                .get(path)
+                .is_some_and(|e| e.kind == EntryKind::Directory);
+            if is_dir
+                && state
+                    .compiled_filters
+                    .is_user_excluded(path, EntryKind::Directory, None)
+            {
+                continue;
+            }
+            all_paths.insert(path.clone());
+            dir_barriers.entry(path.clone()).or_default().push((
+                side,
+                format!(
+                    "directory '{path}' was pruned from the scan as user-excluded, but the \
+                     planning filters do not exclude it"
+                ),
+            ));
+        }
     }
 
     let has_any_scan_blocks =
