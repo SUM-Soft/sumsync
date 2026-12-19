@@ -3334,13 +3334,13 @@ async fn pruned_scan_under_follow_prunes_by_rel_path_not_symlink_target() {
         fs::write(full, bytes).unwrap();
     }
     // A symlink outside any excluded directory pointing INTO one ...
-    if !try_create_dir_symlink(&root.join("src/dep"), Path::new("../node_modules")) {
+    if !try_create_dir_symlink(&root.join("src/dep"), &root.join("node_modules")) {
         return;
     }
     // ... and a symlink whose own path is excluded pointing OUT to an in-scope directory.
     assert!(try_create_dir_symlink(
         &root.join("app/node_modules"),
-        Path::new("../real_dir")
+        &root.join("real_dir")
     ));
 
     let ep = LocalEndpoint::new("prune_follow", root)

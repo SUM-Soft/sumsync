@@ -13,15 +13,15 @@
 //!   locks held during HTTP I/O, and commits the updated `remote_item_index` +
 //!   `endpoint_cursors.delta_cursor` in **one short SQLite transaction**.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sumsync_model::{
-    DeltaBatch, DeltaItem, EndpointCapabilities, EndpointSnapshot, EntryKind, FileEntry, RelPath,
-    RemoteItemMetadata, RootInfo, ScanIssue, Side,
+    CompiledFilterRules, DeltaBatch, DeltaItem, DirectoryPruneDecision, EndpointCapabilities,
+    EndpointSnapshot, EntryKind, FileEntry, RelPath, RemoteItemMetadata, RootInfo, ScanIssue, Side,
 };
 use sumsync_state::{EndpointCursor, RemoteItemRecord, StateStore, UpsertRemoteItem};
-use sumsync_storage::{ScanResult, StorageEndpoint, StorageError};
+use sumsync_storage::{ScanOptions, ScanResult, StorageEndpoint, StorageError};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::RunnerError;
@@ -117,11 +117,28 @@ impl PreparedDeltaMerge {
     /// Completes Phase 2 of the delta merge while appending any non-fatal [`ScanIssue`]s observed
     /// during `enumerate_subtree_by_id` (such as [`ScanIssue::PermissionDenied`] unreadable
     /// directory barriers for Invariant I10).
-    #[allow(clippy::too_many_lines)]
     pub fn finalize_with_issues(
+        self,
+        enumerated_subtrees: Vec<(String, Vec<DeltaItem>)>,
+        extra_issues: Vec<ScanIssue>,
+    ) -> DeltaMergeResult {
+        self.finalize_pruned(enumerated_subtrees, extra_issues, None)
+    }
+
+    /// Like [`Self::finalize_with_issues`], additionally pruning the resulting
+    /// [`EndpointSnapshot`] with `prune_rules` (`docs/specs/runner.md` §8.7, issue #104).
+    ///
+    /// Pruning affects ONLY the snapshot: descendants of directories classified as pruned
+    /// are not materialized, and user-excluded ones are recorded in
+    /// `pruned_excluded_dirs`. The `remote_item_index` diff (`upserts` /
+    /// `deleted_item_ids`) always covers every item so the index stays faithful to the
+    /// delta cursor and a later filter change sees previously excluded items immediately.
+    #[allow(clippy::too_many_lines)]
+    pub fn finalize_pruned(
         mut self,
         enumerated_subtrees: Vec<(String, Vec<DeltaItem>)>,
         extra_issues: Vec<ScanIssue>,
+        prune_rules: Option<&CompiledFilterRules>,
     ) -> DeltaMergeResult {
         let mut enumerated_folder_ids = Vec::with_capacity(enumerated_subtrees.len());
 
@@ -193,8 +210,12 @@ impl PreparedDeltaMerge {
 
         let mut issues = self.initial_issues;
         issues.extend(extra_issues);
-        let snapshot =
-            reconstruct_index_and_snapshot(&self.root_item_id, &mut self.working, &mut issues);
+        let snapshot = reconstruct_index_and_snapshot(
+            &self.root_item_id,
+            &mut self.working,
+            &mut issues,
+            prune_rules,
+        );
 
         let (upserts, deleted_item_ids) =
             compute_index_diff(self.is_full_reset, &self.prev_by_id, &self.working);
@@ -309,22 +330,29 @@ pub fn prepare_delta_merge(
 pub(crate) fn reconstruct_full_reset_snapshot(
     root_item_id: &str,
     batch: DeltaBatch,
+    prune_rules: Option<&CompiledFilterRules>,
 ) -> EndpointSnapshot {
     debug_assert!(batch.is_full_reset);
     let prepared = prepare_delta_merge(&[], root_item_id, batch);
-    prepared.finalize(Vec::new()).snapshot
+    prepared
+        .finalize_pruned(Vec::new(), Vec::new(), prune_rules)
+        .snapshot
 }
 
 /// Scans `endpoint` using persisted `endpoint_cursors` and `remote_item_index` under an active
 /// [`LeaseMonitor`], performing ZERO SQLite write transactions during HTTP I/O:
 ///
 /// 1. Briefly reads persisted `EndpointCursor` (dropping the SQLite lock before HTTP I/O).
-/// 2. Calls `endpoint.scan(cursor)` — on [`StorageError::CursorExpired`] (`HTTP 410 Gone`),
-///    briefly clears `delta_cursor` in SQLite and re-runs `endpoint.scan(None)`.
+/// 2. Calls `endpoint.scan_with_options(cursor, scan_options)` — on
+///    [`StorageError::CursorExpired`] (`HTTP 410 Gone`), briefly clears `delta_cursor` in
+///    SQLite and re-runs the scan with `cursor = None`.
 /// 3. For [`ScanResult::Delta`]: loads `remote_item_index` (when `!is_full_reset`), runs
 ///    in-memory merge, invokes `endpoint.enumerate_subtree_by_id` for any newly moved-in folders
 ///    (with zero SQLite locks held), and commits updated `remote_item_index` +
 ///    `endpoint_cursors.delta_cursor` in **one short fenced SQLite transaction**.
+///
+/// `scan_options.prune_rules` prunes only the returned [`EndpointSnapshot`]; the committed
+/// `remote_item_index` always stays complete (`docs/specs/runner.md` §8.7).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn scan_endpoint_with_state_fenced(
     store: &Arc<Mutex<StateStore>>,
@@ -333,6 +361,7 @@ pub(crate) async fn scan_endpoint_with_state_fenced(
     endpoint: &dyn StorageEndpoint,
     root: &RootInfo,
     caps: &EndpointCapabilities,
+    scan_options: &ScanOptions,
     now_ms: i64,
     cancel: &CancellationToken,
     emitter: &EventEmitter,
@@ -350,7 +379,10 @@ pub(crate) async fn scan_endpoint_with_state_fenced(
     let active_cursor = usable_delta_cursor(saved_cursor.as_ref(), root, caps);
 
     // Phase A: Network / endpoint scan (NO SQLite lock held).
-    let scan_result = match endpoint.scan(active_cursor.as_deref()).await {
+    let scan_result = match endpoint
+        .scan_with_options(active_cursor.as_deref(), scan_options)
+        .await
+    {
         Ok(res) => res,
         Err(StorageError::CursorExpired) if active_cursor.is_some() => {
             if cancel.is_cancelled() {
@@ -366,7 +398,7 @@ pub(crate) async fn scan_endpoint_with_state_fenced(
             if cancel.is_cancelled() {
                 return Err(RunnerError::Cancelled);
             }
-            endpoint.scan(None).await?
+            endpoint.scan_with_options(None, scan_options).await?
         }
         Err(err) => return Err(RunnerError::Storage(err)),
     };
@@ -394,8 +426,8 @@ pub(crate) async fn scan_endpoint_with_state_fenced(
                 if batch.items.is_empty() {
                     return Ok(ScannedEndpoint {
                         snapshot: EndpointSnapshot {
-                            entries: BTreeMap::new(),
                             issues: batch.issues,
+                            ..EndpointSnapshot::default()
                         },
                         cursor_committed: true,
                         full_scan_cursor: None,
@@ -425,7 +457,11 @@ pub(crate) async fn scan_endpoint_with_state_fenced(
             let (enumerated, extra_issues) =
                 enumerate_moved_in_folders(endpoint, &prepared, cancel).await?;
 
-            let merged = prepared.finalize_with_issues(enumerated, extra_issues);
+            let merged = prepared.finalize_pruned(
+                enumerated,
+                extra_issues,
+                scan_options.prune_rules.as_deref(),
+            );
 
             if cancel.is_cancelled() {
                 return Err(RunnerError::Cancelled);
@@ -490,6 +526,7 @@ pub(crate) async fn scan_endpoint_with_state_fenced(
 
 /// Read-only dry-run variant of [`scan_endpoint_with_state_fenced`] for `sumsync plan`:
 /// loads persisted cursor and `remote_item_index` without acquiring write locks or mutating SQLite.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_endpoint_with_state_readonly(
     store: &StateStore,
     job_id: &str,
@@ -497,6 +534,7 @@ pub(crate) async fn scan_endpoint_with_state_readonly(
     endpoint: &dyn StorageEndpoint,
     root: &RootInfo,
     caps: &EndpointCapabilities,
+    scan_options: &ScanOptions,
     cancel: &CancellationToken,
 ) -> Result<EndpointSnapshot, RunnerError> {
     if cancel.is_cancelled() {
@@ -506,13 +544,16 @@ pub(crate) async fn scan_endpoint_with_state_readonly(
     let saved_cursor = store.get_endpoint_cursor(job_id, side)?;
     let active_cursor = usable_delta_cursor(saved_cursor.as_ref(), root, caps);
 
-    let scan_result = match endpoint.scan(active_cursor.as_deref()).await {
+    let scan_result = match endpoint
+        .scan_with_options(active_cursor.as_deref(), scan_options)
+        .await
+    {
         Ok(res) => res,
         Err(StorageError::CursorExpired) if active_cursor.is_some() => {
             if cancel.is_cancelled() {
                 return Err(RunnerError::Cancelled);
             }
-            endpoint.scan(None).await?
+            endpoint.scan_with_options(None, scan_options).await?
         }
         Err(err) => return Err(RunnerError::Storage(err)),
     };
@@ -528,8 +569,8 @@ pub(crate) async fn scan_endpoint_with_state_readonly(
             else {
                 if batch.items.is_empty() {
                     return Ok(EndpointSnapshot {
-                        entries: BTreeMap::new(),
                         issues: batch.issues,
+                        ..EndpointSnapshot::default()
                     });
                 }
                 return Err(RunnerError::Storage(StorageError::RootUnavailable(
@@ -550,7 +591,11 @@ pub(crate) async fn scan_endpoint_with_state_readonly(
                 enumerate_moved_in_folders(endpoint, &prepared, cancel).await?;
 
             Ok(prepared
-                .finalize_with_issues(enumerated, extra_issues)
+                .finalize_pruned(
+                    enumerated,
+                    extra_issues,
+                    scan_options.prune_rules.as_deref(),
+                )
                 .snapshot)
         }
     }
@@ -767,10 +812,15 @@ fn find_newly_in_scope_folders(
 /// Reconstructs `rel_path` top-down from `root_item_id` for every item in `working`, updates
 /// `item.rel_path` in place, detects NFC normalization collisions shallowest-first, and returns
 /// the resulting [`EndpointSnapshot`].
+///
+/// `prune_rules` restricts only the snapshot: `item.rel_path` is always resolved for every
+/// item so `remote_item_index` stays complete, while entries below a pruned directory are
+/// not materialized (mirroring `StorageEndpoint::scan_with_options`).
 fn reconstruct_index_and_snapshot(
     root_item_id: &str,
     working: &mut HashMap<String, IndexedRemoteItem>,
     issues: &mut Vec<ScanIssue>,
+    prune_rules: Option<&CompiledFilterRules>,
 ) -> EndpointSnapshot {
     let mut item_ids: Vec<String> = working.keys().cloned().collect();
     item_ids.sort();
@@ -809,8 +859,20 @@ fn reconstruct_index_and_snapshot(
     ordered_paths.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
 
     let mut collided_paths: Vec<RelPath> = Vec::new();
+    let mut pruned_roots: HashSet<RelPath> = HashSet::new();
+    let mut pruned_excluded_dirs = BTreeSet::new();
     let mut entries = BTreeMap::new();
     for (rel_path, group) in ordered_paths {
+        // Shallowest-first order guarantees a pruned directory is classified before any of
+        // its descendants are visited.
+        if !pruned_roots.is_empty()
+            && rel_path
+                .ancestors()
+                .iter()
+                .any(|anc| pruned_roots.contains(anc))
+        {
+            continue;
+        }
         if collided_paths.iter().any(|c| rel_path.is_descendant_of(c)) {
             continue;
         }
@@ -826,6 +888,18 @@ fn reconstruct_index_and_snapshot(
         }
         let item = group[0];
         let meta = &item.metadata;
+        if meta.kind == EntryKind::Directory {
+            match prune_rules.map(|rules| rules.classify_directory_prune(&rel_path)) {
+                None | Some(DirectoryPruneDecision::Traverse) => {}
+                Some(DirectoryPruneDecision::PruneSystemExcluded) => {
+                    pruned_roots.insert(rel_path.clone());
+                }
+                Some(DirectoryPruneDecision::PruneUserExcluded) => {
+                    pruned_roots.insert(rel_path.clone());
+                    pruned_excluded_dirs.insert(rel_path.clone());
+                }
+            }
+        }
         entries.insert(
             rel_path.clone(),
             FileEntry {
@@ -846,6 +920,7 @@ fn reconstruct_index_and_snapshot(
     EndpointSnapshot {
         entries,
         issues: std::mem::take(issues),
+        pruned_excluded_dirs,
     }
 }
 

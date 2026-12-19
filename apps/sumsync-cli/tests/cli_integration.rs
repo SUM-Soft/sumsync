@@ -273,10 +273,10 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
         String::from_utf8_lossy(&create.stderr)
     );
 
-    // Left planner-visible: keep.txt, tool.exe, node_modules, node_modules/pkg,
-    // node_modules/pkg/index.js = 5 scanned; excluded: tool.exe (*.exe glob),
-    // node_modules (/**-derived directory exclude), node_modules/pkg +
-    // node_modules/pkg/index.js (ancestor exclude) = 4. Right is empty.
+    // The scan prunes the excluded `node_modules` subtree (issue #104): it reports the
+    // bare directory entry and never descends. Left planner-visible: keep.txt, tool.exe,
+    // node_modules = 3 scanned; excluded: tool.exe (*.exe glob) and node_modules
+    // (/**-derived directory exclude) = 2. Right is empty.
 
     // 1. Human-readable `plan`: stderr progress lines carry the parenthetical only on
     //    the side with exclusions; stdout carries the concise `Scanned:` summary line.
@@ -288,7 +288,7 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
     );
     let plan_stderr = String::from_utf8_lossy(&plan.stderr);
     assert!(
-        plan_stderr.contains("[scan] Left: 5 entries (4 excluded by filters)"),
+        plan_stderr.contains("[scan] Left: 3 entries (2 excluded by filters)"),
         "missing excluded-count scan line: {plan_stderr}"
     );
     assert!(
@@ -297,7 +297,7 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
     );
     let plan_stdout = String::from_utf8_lossy(&plan.stdout);
     assert!(
-        plan_stdout.contains("  Scanned: Left 5 (4 excluded by filters), Right 0"),
+        plan_stdout.contains("  Scanned: Left 3 (2 excluded by filters), Right 0"),
         "missing Scanned summary line: {plan_stdout}"
     );
     // The existing `Summary: ...` line stays intact.
@@ -315,8 +315,8 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
         String::from_utf8_lossy(&plan_json_out.stderr)
     );
     let plan_json: Value = serde_json::from_slice(&plan_json_out.stdout).unwrap();
-    assert_eq!(plan_json["scan"]["left"]["entries_scanned"], 5);
-    assert_eq!(plan_json["scan"]["left"]["entries_excluded"], 4);
+    assert_eq!(plan_json["scan"]["left"]["entries_scanned"], 3);
+    assert_eq!(plan_json["scan"]["left"]["entries_excluded"], 2);
     assert_eq!(plan_json["scan"]["right"]["entries_scanned"], 0);
     assert_eq!(plan_json["scan"]["right"]["entries_excluded"], 0);
 
@@ -329,14 +329,14 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
         String::from_utf8_lossy(&dry.stderr)
     );
     let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(dry_json["scan"]["left"]["entries_scanned"], 5);
-    assert_eq!(dry_json["scan"]["left"]["entries_excluded"], 4);
+    assert_eq!(dry_json["scan"]["left"]["entries_scanned"], 3);
+    assert_eq!(dry_json["scan"]["left"]["entries_excluded"], 2);
     assert_eq!(dry_json["scan"]["right"]["entries_scanned"], 0);
     assert_eq!(dry_json["scan"]["right"]["entries_excluded"], 0);
 
     // 4. Human-readable `sync` shows the same parenthetical on stderr, and only the
-    //    in-scope file reaches the target (excluded entries stay scanned for I2/I10
-    //    ancestor protection but never synchronize).
+    //    in-scope file reaches the target (the bare excluded directory entry stays in the
+    //    snapshot for I2/I10 ancestor protection but never synchronizes).
     let sync = env.run(&["sync", "Scan-Count-Job"]);
     assert!(
         sync.status.success(),
@@ -345,7 +345,7 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
     );
     let sync_stderr = String::from_utf8_lossy(&sync.stderr);
     assert!(
-        sync_stderr.contains("[scan] Left: 5 entries (4 excluded by filters)"),
+        sync_stderr.contains("[scan] Left: 3 entries (2 excluded by filters)"),
         "missing excluded-count scan line: {sync_stderr}"
     );
     assert!(env.right.join("keep.txt").exists());
