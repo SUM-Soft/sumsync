@@ -455,23 +455,20 @@ impl StorageEndpoint for PreHashedMemoryEndpoint {
                 let snap = self.inner.snapshot()?;
                 let mut hash_by_id: HashMap<String, ContentHash> = HashMap::new();
                 for (path, entry) in &snap.entries {
-                    if entry.kind == EntryKind::File {
-                        if let Some(ref fid) = entry.file_id {
-                            let bytes = read_all_bytes(self.inner.as_ref(), path).await;
-                            hash_by_id.insert(
-                                fid.clone(),
-                                compute_bytes_hash(&bytes, self.scan_hash_alg),
-                            );
-                        }
+                    if entry.kind == EntryKind::File
+                        && let Some(ref fid) = entry.file_id
+                    {
+                        let bytes = read_all_bytes(self.inner.as_ref(), path).await;
+                        hash_by_id
+                            .insert(fid.clone(), compute_bytes_hash(&bytes, self.scan_hash_alg));
                     }
                 }
                 for item in &mut batch.items {
-                    if let Some(ref mut meta) = item.metadata {
-                        if meta.kind == EntryKind::File {
-                            if let Some(h) = hash_by_id.get(&item.item_id) {
-                                meta.hash = Some(h.clone());
-                            }
-                        }
+                    if let Some(ref mut meta) = item.metadata
+                        && meta.kind == EntryKind::File
+                        && let Some(h) = hash_by_id.get(&item.item_id)
+                    {
+                        meta.hash = Some(h.clone());
                     }
                 }
                 Ok(ScanResult::Delta(batch))
@@ -487,20 +484,19 @@ impl StorageEndpoint for PreHashedMemoryEndpoint {
         let snap = self.inner.snapshot()?;
         let mut hash_by_id: HashMap<String, ContentHash> = HashMap::new();
         for (path, entry) in &snap.entries {
-            if entry.kind == EntryKind::File {
-                if let Some(ref fid) = entry.file_id {
-                    let bytes = read_all_bytes(self.inner.as_ref(), path).await;
-                    hash_by_id.insert(fid.clone(), compute_bytes_hash(&bytes, self.scan_hash_alg));
-                }
+            if entry.kind == EntryKind::File
+                && let Some(ref fid) = entry.file_id
+            {
+                let bytes = read_all_bytes(self.inner.as_ref(), path).await;
+                hash_by_id.insert(fid.clone(), compute_bytes_hash(&bytes, self.scan_hash_alg));
             }
         }
         for item in &mut items {
-            if let Some(ref mut meta) = item.metadata {
-                if meta.kind == EntryKind::File {
-                    if let Some(h) = hash_by_id.get(&item.item_id) {
-                        meta.hash = Some(h.clone());
-                    }
-                }
+            if let Some(ref mut meta) = item.metadata
+                && meta.kind == EntryKind::File
+                && let Some(h) = hash_by_id.get(&item.item_id)
+            {
+                meta.hash = Some(h.clone());
             }
         }
         Ok(items)
@@ -508,11 +504,11 @@ impl StorageEndpoint for PreHashedMemoryEndpoint {
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         let mut entry = self.inner.stat(path).await?;
-        if let Some(ref mut e) = entry {
-            if e.kind == EntryKind::File {
-                let bytes = read_all_bytes(self.inner.as_ref(), path).await;
-                e.hash = Some(compute_bytes_hash(&bytes, self.scan_hash_alg));
-            }
+        if let Some(ref mut e) = entry
+            && e.kind == EntryKind::File
+        {
+            let bytes = read_all_bytes(self.inner.as_ref(), path).await;
+            e.hash = Some(compute_bytes_hash(&bytes, self.scan_hash_alg));
         }
         Ok(entry)
     }

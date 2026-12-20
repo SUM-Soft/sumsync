@@ -145,7 +145,7 @@ impl OsJobLock {
 
 impl Drop for OsJobLock {
     fn drop(&mut self) {
-        // Release the OS lock via fs4 (MSRV 1.85 compatible) without unlinking the file.
+        // Release the OS lock via fs4 without unlinking the file.
         let _ = FileExt::unlock(&self.file);
     }
 }

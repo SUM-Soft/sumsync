@@ -73,14 +73,13 @@ fn classify_out_of_scope_for_resolution(state: &mut PlannerState<'_>, path: &Rel
         state.remove_op(op_id);
     }
 
-    if let Some(rec) = state.records.get_mut(path) {
-        if had_ops
+    if let Some(rec) = state.records.get_mut(path)
+        && (had_ops
             || (rec.reason != DecisionReason::UnchangedBothSides
                 && rec.conflict.is_none()
-                && rec.issue_indices.is_empty())
-        {
-            rec.suppressed_out_of_scope = true;
-        }
+                && rec.issue_indices.is_empty()))
+    {
+        rec.suppressed_out_of_scope = true;
     }
 }
 
@@ -181,15 +180,13 @@ fn classify_no_baseline_single_side(
     entry: &FileEntry,
 ) {
     let absent_side = present_side.other();
-    if state.is_standalone_selected_root(path)
-        || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
+    if (state.is_standalone_selected_root(path)
+        || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime)
+        && let Some(detected) = state.detected_conflict(path).cloned()
+        && matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. })
     {
-        if let Some(detected) = state.detected_conflict(path).cloned() {
-            if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
-                resolve_conflict(state, rec, detected);
-                return;
-            }
-        }
+        resolve_conflict(state, rec, detected);
+        return;
     }
     if entry.kind == EntryKind::Directory
         && state.detected_conflict(path).is_none()
@@ -1123,27 +1120,26 @@ fn resolve_keep_both_rename(
         }
         return;
     }
-    if let ConflictKind::DeleteModifySubtree { deleted_side } = conflict.kind {
-        if conflict.left.is_none() || conflict.right.is_none() {
-            let surviving_side = deleted_side.other();
-            let surviving_entry = match surviving_side {
-                Side::Left => conflict.left.as_ref(),
-                Side::Right => conflict.right.as_ref(),
-            };
-            if let Some(entry) = surviving_entry {
-                let op_id = emit_propagate_create(
-                    state,
-                    surviving_side,
-                    deleted_side,
-                    &conflict.path,
-                    entry,
-                    None,
-                );
-                rec.reason =
-                    DecisionReason::ConflictResolvedByPolicy(ConflictPolicy::KeepBothRename);
-                rec.add_op_id_local(op_id);
-                return;
-            }
+    if let ConflictKind::DeleteModifySubtree { deleted_side } = conflict.kind
+        && (conflict.left.is_none() || conflict.right.is_none())
+    {
+        let surviving_side = deleted_side.other();
+        let surviving_entry = match surviving_side {
+            Side::Left => conflict.left.as_ref(),
+            Side::Right => conflict.right.as_ref(),
+        };
+        if let Some(entry) = surviving_entry {
+            let op_id = emit_propagate_create(
+                state,
+                surviving_side,
+                deleted_side,
+                &conflict.path,
+                entry,
+                None,
+            );
+            rec.reason = DecisionReason::ConflictResolvedByPolicy(ConflictPolicy::KeepBothRename);
+            rec.add_op_id_local(op_id);
+            return;
         }
     }
 
@@ -1421,10 +1417,10 @@ fn validate_conflict_dir_descendants(
             return Some((loser_side, remapped, reason));
         }
         // Only validate against `winner_caps` if the descendant will actually be copied to `winner_side`.
-        if *copied_to_winner {
-            if let Some(reason) = validate_remote_path(&remapped, *desc_kind, winner_caps) {
-                return Some((winner_side, remapped, reason));
-            }
+        if *copied_to_winner
+            && let Some(reason) = validate_remote_path(&remapped, *desc_kind, winner_caps)
+        {
+            return Some((winner_side, remapped, reason));
         }
     }
 

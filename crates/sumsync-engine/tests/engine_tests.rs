@@ -3312,10 +3312,10 @@ fn execute_simulated_plan(
                     );
                 }
                 dst_fs.verify_expected(path, expected_target);
-                if let Some(old) = dst_fs.nodes.get(path) {
-                    if old.kind == EntryKind::File {
-                        dst_fs.versions.push((path.clone(), old.content.clone()));
-                    }
+                if let Some(old) = dst_fs.nodes.get(path)
+                    && old.kind == EntryKind::File
+                {
+                    dst_fs.versions.push((path.clone(), old.content.clone()));
                 }
                 let id = dst_fs.alloc_id(pfx);
                 dst_fs.nodes.insert(
@@ -3442,10 +3442,10 @@ fn execute_simulated_plan(
             entry.extend(touched_paths);
             let seen = group_seen.entry(gid.to_owned()).or_insert(0);
             *seen += 1;
-            if *seen == group_counts[gid] {
-                if let Some(paths) = deferred_group_paths.remove(gid) {
-                    sync_baseline_for_paths(left, right, baseline, &paths);
-                }
+            if *seen == group_counts[gid]
+                && let Some(paths) = deferred_group_paths.remove(gid)
+            {
+                sync_baseline_for_paths(left, right, baseline, &paths);
             }
         } else {
             sync_baseline_for_paths(left, right, baseline, &touched_paths);
@@ -3626,12 +3626,12 @@ fn apply_sim_mutation(fs: &mut SimFs, prefix: &str, m: &SimMutation) -> Vec<Vec<
         }
         SimMutation::Modify(slot, bytes, mtime) => {
             let p = &slot_paths[*slot];
-            if let Some(node) = fs.nodes.get_mut(p) {
-                if node.kind == EntryKind::File {
-                    node.content.clone_from(bytes);
-                    node.mtime_ms = *mtime;
-                    written_bytes.push(bytes.clone());
-                }
+            if let Some(node) = fs.nodes.get_mut(p)
+                && node.kind == EntryKind::File
+            {
+                node.content.clone_from(bytes);
+                node.mtime_ms = *mtime;
+                written_bytes.push(bytes.clone());
             }
         }
         SimMutation::Delete(slot) => {

@@ -246,10 +246,11 @@ impl KnownHostsVerifier {
     /// directory (`0600` on Unix; owner-only DACL inherited on Windows), fsync'd, then renamed over
     /// the target (replacing any prior content). Cleans up the temp file on any failure.
     fn write_atomic_owner_only(&self, content: &str) -> Result<(), StorageError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|err| map_io_error(&err, parent))?;
-            }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent).map_err(|err| map_io_error(&err, parent))?;
         }
 
         let temp = self.temp_pin_path();

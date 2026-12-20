@@ -4020,13 +4020,12 @@ async fn version_retention_cleanup_is_skipped_on_failed_run() {
     let obstructed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let obstructed_cb = Arc::clone(&obstructed);
     let emitter = EventEmitter::from_callback(move |ev: ExecutionEvent| {
-        if let ExecutionEvent::ActionStarted { path, .. } = ev {
-            if path.as_str() == "sub/payload.bin"
-                && !obstructed_cb.swap(true, std::sync::atomic::Ordering::AcqRel)
-            {
-                let _ = fs::remove_dir(&right_sub);
-                let _ = fs::write(&right_sub, b"obstruction");
-            }
+        if let ExecutionEvent::ActionStarted { path, .. } = ev
+            && path.as_str() == "sub/payload.bin"
+            && !obstructed_cb.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = fs::remove_dir(&right_sub);
+            let _ = fs::write(&right_sub, b"obstruction");
         }
     });
 

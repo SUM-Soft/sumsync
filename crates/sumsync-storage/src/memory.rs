@@ -325,10 +325,10 @@ impl InnerState {
                 temp_locations: Vec::new(),
             });
         entry.data = data;
-        if let Some(loc) = temp_location {
-            if !entry.temp_locations.contains(&loc) {
-                entry.temp_locations.push(loc);
-            }
+        if let Some(loc) = temp_location
+            && !entry.temp_locations.contains(&loc)
+        {
+            entry.temp_locations.push(loc);
         }
     }
 
@@ -338,10 +338,8 @@ impl InnerState {
         };
         for (parent_raw, temp_name) in session.temp_locations {
             let removed = remove_child_returning_delta(&mut self.root, &parent_raw, &temp_name);
-            if record_delta {
-                if let Some(delta_item) = removed {
-                    self.record_delta(delta_item);
-                }
+            if record_delta && let Some(delta_item) = removed {
+                self.record_delta(delta_item);
             }
         }
     }
@@ -826,16 +824,16 @@ impl MemoryEndpoint {
         }
 
         if self.capabilities.supports_delta_scan {
-            if let Some(old_fid) = existing_fid {
-                if old_fid != fid {
-                    guard.record_delta(DeltaItem {
-                        item_id: old_fid,
-                        parent_id: parent_id.clone(),
-                        name: target_raw.clone(),
-                        deleted: true,
-                        metadata: None,
-                    });
-                }
+            if let Some(old_fid) = existing_fid
+                && old_fid != fid
+            {
+                guard.record_delta(DeltaItem {
+                    item_id: old_fid,
+                    parent_id: parent_id.clone(),
+                    name: target_raw.clone(),
+                    deleted: true,
+                    metadata: None,
+                });
             }
             guard.record_delta(DeltaItem {
                 item_id: fid,
@@ -992,16 +990,16 @@ impl MemoryEndpoint {
         dir.children.insert(leaf.to_owned(), node);
 
         if self.capabilities.supports_delta_scan {
-            if let Some(old_fid) = existing_fid {
-                if old_fid != fid {
-                    guard.record_delta(DeltaItem {
-                        item_id: old_fid,
-                        parent_id: parent_id.clone(),
-                        name: leaf.to_owned(),
-                        deleted: true,
-                        metadata: None,
-                    });
-                }
+            if let Some(old_fid) = existing_fid
+                && old_fid != fid
+            {
+                guard.record_delta(DeltaItem {
+                    item_id: old_fid,
+                    parent_id: parent_id.clone(),
+                    name: leaf.to_owned(),
+                    deleted: true,
+                    metadata: None,
+                });
             }
             guard.record_delta(DeltaItem {
                 item_id: fid,
@@ -1089,18 +1087,17 @@ impl MemoryEndpoint {
             (replaced, parent_id)
         };
         if self.capabilities.supports_delta_scan {
-            if let Some(old_node) = replaced {
-                if let Some(old_id) = old_node.file_id() {
-                    if old_id != fid {
-                        guard.record_delta(DeltaItem {
-                            item_id: old_id.to_owned(),
-                            parent_id: parent_id.clone(),
-                            name: leaf.to_owned(),
-                            deleted: true,
-                            metadata: None,
-                        });
-                    }
-                }
+            if let Some(old_node) = replaced
+                && let Some(old_id) = old_node.file_id()
+                && old_id != fid
+            {
+                guard.record_delta(DeltaItem {
+                    item_id: old_id.to_owned(),
+                    parent_id: parent_id.clone(),
+                    name: leaf.to_owned(),
+                    deleted: true,
+                    metadata: None,
+                });
             }
             guard.record_delta(DeltaItem {
                 item_id: fid,
@@ -1385,16 +1382,16 @@ impl MemoryEndpoint {
         dir.children.insert(leaf_raw.clone(), node);
 
         if self.capabilities.supports_delta_scan {
-            if let Some(old_fid) = existing_fid {
-                if old_fid != fid {
-                    guard.record_delta(DeltaItem {
-                        item_id: old_fid,
-                        parent_id: parent_id.clone(),
-                        name: leaf_raw.clone(),
-                        deleted: true,
-                        metadata: None,
-                    });
-                }
+            if let Some(old_fid) = existing_fid
+                && old_fid != fid
+            {
+                guard.record_delta(DeltaItem {
+                    item_id: old_fid,
+                    parent_id: parent_id.clone(),
+                    name: leaf_raw.clone(),
+                    deleted: true,
+                    metadata: None,
+                });
             }
             guard.record_delta(DeltaItem {
                 item_id: fid,
@@ -1441,67 +1438,67 @@ impl MemoryEndpoint {
             });
         };
 
-        if let Some(expected_kind) = expected.kind {
-            if actual.kind != expected_kind {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("expected kind {expected_kind:?}, found {:?}", actual.kind),
-                });
-            }
+        if let Some(expected_kind) = expected.kind
+            && actual.kind != expected_kind
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("expected kind {expected_kind:?}, found {:?}", actual.kind),
+            });
         }
 
         // Spec (§4): for EntryKind::Directory, size and mtime_ms MUST NOT be compared
         // because creating/deleting children mutates parent directory timestamps.
         if actual.kind != EntryKind::Directory {
-            if let Some(expected_size) = expected.size {
-                if actual.size != expected_size {
-                    return Err(StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: format!("expected size {expected_size}, found {}", actual.size),
-                    });
-                }
+            if let Some(expected_size) = expected.size
+                && actual.size != expected_size
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!("expected size {expected_size}, found {}", actual.size),
+                });
             }
-            if let Some(expected_mtime) = expected.mtime_ms {
-                if actual.mtime_ms != expected_mtime {
-                    return Err(StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: format!(
-                            "expected mtime_ms {expected_mtime}, found {}",
-                            actual.mtime_ms
-                        ),
-                    });
-                }
-            }
-        }
-
-        if let Some(ref expected_fid) = expected.file_id {
-            if actual.file_id.as_deref() != Some(expected_fid.as_str()) {
+            if let Some(expected_mtime) = expected.mtime_ms
+                && actual.mtime_ms != expected_mtime
+            {
                 return Err(StorageError::PreconditionFailed {
                     path: path.clone(),
                     reason: format!(
-                        "expected file_id '{expected_fid}', found {:?}",
-                        actual.file_id
+                        "expected mtime_ms {expected_mtime}, found {}",
+                        actual.mtime_ms
                     ),
                 });
             }
         }
 
-        if let Some(ref expected_etag) = expected.etag {
-            if actual.etag.as_deref() != Some(expected_etag.as_str()) {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("expected etag '{expected_etag}', found {:?}", actual.etag),
-                });
-            }
+        if let Some(ref expected_fid) = expected.file_id
+            && actual.file_id.as_deref() != Some(expected_fid.as_str())
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "expected file_id '{expected_fid}', found {:?}",
+                    actual.file_id
+                ),
+            });
         }
 
-        if let Some(ref expected_ctag) = expected.ctag {
-            if actual.ctag.as_deref() != Some(expected_ctag.as_str()) {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
-                });
-            }
+        if let Some(ref expected_etag) = expected.etag
+            && actual.etag.as_deref() != Some(expected_etag.as_str())
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("expected etag '{expected_etag}', found {:?}", actual.etag),
+            });
+        }
+
+        if let Some(ref expected_ctag) = expected.ctag
+            && actual.ctag.as_deref() != Some(expected_ctag.as_str())
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
+            });
         }
 
         Ok(())
@@ -1692,12 +1689,12 @@ impl StorageEndpoint for MemoryEndpoint {
             )));
         };
 
-        if let Some(ref rel_path) = rel_prefix {
-            if guard.is_denied_dir_or_descendant(rel_path) {
-                return Err(StorageError::PermissionDenied(format!(
-                    "directory '{rel_path}' is unreadable"
-                )));
-            }
+        if let Some(ref rel_path) = rel_prefix
+            && guard.is_denied_dir_or_descendant(rel_path)
+        {
+            return Err(StorageError::PermissionDenied(format!(
+                "directory '{rel_path}' is unreadable"
+            )));
         }
 
         let mut items = Vec::new();
@@ -1848,13 +1845,13 @@ impl StorageEndpoint for MemoryEndpoint {
                 (existing_raw, existing_entry, case_collision)
             };
 
-            if let Some(ref entry) = existing_entry {
-                if entry.kind == EntryKind::Directory {
-                    return Err(StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: "cannot overwrite a directory with a file".to_owned(),
-                    });
-                }
+            if let Some(ref entry) = existing_entry
+                && entry.kind == EntryKind::Directory
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "cannot overwrite a directory with a file".to_owned(),
+                });
             }
 
             if let Some(exp) = expected_target {
@@ -1946,10 +1943,10 @@ impl StorageEndpoint for MemoryEndpoint {
         } else {
             self.capabilities.preferred_hash.map(ContentHasher::new)
         };
-        if let Some(ref mut hasher) = streaming_hasher {
-            if !buf.is_empty() {
-                hasher.update(&buf);
-            }
+        if let Some(ref mut hasher) = streaming_hasher
+            && !buf.is_empty()
+        {
+            hasher.update(&buf);
         }
 
         let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
@@ -1978,15 +1975,15 @@ impl StorageEndpoint for MemoryEndpoint {
                         Bytes::from(buf.clone()),
                         self.capabilities.supports_delta_scan,
                     )?;
-                    if let Some(ref key) = session_key_opt {
-                        if !buf.is_empty() {
-                            let temp_loc = if atomic {
-                                Some((parent_raw.clone(), temp_name.clone()))
-                            } else {
-                                None
-                            };
-                            guard.record_session_progress(key, buf, temp_loc);
-                        }
+                    if let Some(ref key) = session_key_opt
+                        && !buf.is_empty()
+                    {
+                        let temp_loc = if atomic {
+                            Some((parent_raw.clone(), temp_name.clone()))
+                        } else {
+                            None
+                        };
+                        guard.record_session_progress(key, buf, temp_loc);
                     }
                 }
                 return Err(StorageError::Transient(
@@ -2001,50 +1998,50 @@ impl StorageEndpoint for MemoryEndpoint {
                 break;
             }
 
-            if let Some(limit) = fail_limit {
-                if stream_bytes_read.saturating_add(n as u64) >= limit {
-                    let allowed = usize::try_from(limit.saturating_sub(stream_bytes_read))
-                        .unwrap_or(0)
-                        .min(n);
-                    buf.extend_from_slice(&chunk[..allowed]);
+            if let Some(limit) = fail_limit
+                && stream_bytes_read.saturating_add(n as u64) >= limit
+            {
+                let allowed = usize::try_from(limit.saturating_sub(stream_bytes_read))
+                    .unwrap_or(0)
+                    .min(n);
+                buf.extend_from_slice(&chunk[..allowed]);
 
-                    // Persist partial bytes BEFORE invoking `on_checkpoint` so recovery/adoption
-                    // always observes durable bytes matching the checkpointed offset.
-                    {
-                        let mut guard = self.lock_state()?;
-                        guard.faults.fail_after_bytes = None;
-                        let partial_name = if atomic {
-                            temp_name.clone()
+                // Persist partial bytes BEFORE invoking `on_checkpoint` so recovery/adoption
+                // always observes durable bytes matching the checkpointed offset.
+                {
+                    let mut guard = self.lock_state()?;
+                    guard.faults.fail_after_bytes = None;
+                    let partial_name = if atomic {
+                        temp_name.clone()
+                    } else {
+                        initial_target_raw.clone()
+                    };
+                    self.write_partial_node_locked(
+                        &mut guard,
+                        &parent_raw,
+                        &partial_name,
+                        Bytes::from(buf.clone()),
+                        self.capabilities.supports_delta_scan,
+                    )?;
+                    if let Some(ref key) = session_key_opt {
+                        let temp_loc = if atomic {
+                            Some((parent_raw.clone(), temp_name.clone()))
                         } else {
-                            initial_target_raw.clone()
+                            None
                         };
-                        self.write_partial_node_locked(
-                            &mut guard,
-                            &parent_raw,
-                            &partial_name,
-                            Bytes::from(buf.clone()),
-                            self.capabilities.supports_delta_scan,
-                        )?;
-                        if let Some(ref key) = session_key_opt {
-                            let temp_loc = if atomic {
-                                Some((parent_raw.clone(), temp_name.clone()))
-                            } else {
-                                None
-                            };
-                            guard.record_session_progress(key, buf.clone(), temp_loc);
-                        }
+                        guard.record_session_progress(key, buf.clone(), temp_loc);
                     }
-
-                    if let Some(ref mut ctx) = resume_ctx {
-                        ctx.bytes_transferred = buf.len() as u64;
-                        ctx.session_expires_ms = ctx.session_expires_ms.saturating_add(60_000);
-                        on_checkpoint.call(ctx.clone()).await?;
-                    }
-
-                    return Err(StorageError::Transient(format!(
-                        "injected failure after {limit} bytes"
-                    )));
                 }
+
+                if let Some(ref mut ctx) = resume_ctx {
+                    ctx.bytes_transferred = buf.len() as u64;
+                    ctx.session_expires_ms = ctx.session_expires_ms.saturating_add(60_000);
+                    on_checkpoint.call(ctx.clone()).await?;
+                }
+
+                return Err(StorageError::Transient(format!(
+                    "injected failure after {limit} bytes"
+                )));
             }
 
             let slice = &chunk[..n];
@@ -2173,24 +2170,21 @@ impl StorageEndpoint for MemoryEndpoint {
                     .or(self.capabilities.preferred_hash)
                     .unwrap_or(HashAlgorithm::Blake3);
                 let computed = compute_bytes_hash(&readback_bytes, alg);
-                if let Some(expected_hash) = source_hash {
-                    if computed != expected_hash {
-                        let mut guard = self.lock_state()?;
-                        if let Some(ref key) = session_key_opt {
-                            guard.remove_session_and_temps(
-                                key,
-                                self.capabilities.supports_delta_scan,
-                            );
-                        }
-                        if atomic {
-                            remove_child_if_present(&mut guard.root, &parent_raw, &temp_name);
-                        }
-                        return Err(StorageError::VerificationMismatch {
-                            path: path.clone(),
-                            expected: expected_hash.value,
-                            actual: computed.value,
-                        });
+                if let Some(expected_hash) = source_hash
+                    && computed != expected_hash
+                {
+                    let mut guard = self.lock_state()?;
+                    if let Some(ref key) = session_key_opt {
+                        guard.remove_session_and_temps(key, self.capabilities.supports_delta_scan);
                     }
+                    if atomic {
+                        remove_child_if_present(&mut guard.root, &parent_raw, &temp_name);
+                    }
+                    return Err(StorageError::VerificationMismatch {
+                        path: path.clone(),
+                        expected: expected_hash.value,
+                        actual: computed.value,
+                    });
                 }
                 Some(computed)
             }
@@ -2207,10 +2201,10 @@ impl StorageEndpoint for MemoryEndpoint {
                 }
                 if atomic {
                     remove_child_if_present(&mut g.root, &parent_raw, &temp_name);
-                    if let Some(fp) = final_parent {
-                        if fp != parent_raw.as_slice() {
-                            remove_child_if_present(&mut g.root, fp, &temp_name);
-                        }
+                    if let Some(fp) = final_parent
+                        && fp != parent_raw.as_slice()
+                    {
+                        remove_child_if_present(&mut g.root, fp, &temp_name);
                     }
                 }
             };
@@ -2251,14 +2245,14 @@ impl StorageEndpoint for MemoryEndpoint {
                 )
             };
 
-            if let Some(ref existing) = existing_entry {
-                if existing.kind == EntryKind::Directory {
-                    cleanup_staged(&mut guard, Some(&final_parent_raw));
-                    return Err(StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: "target became a directory before commit".to_owned(),
-                    });
-                }
+            if let Some(ref existing) = existing_entry
+                && existing.kind == EntryKind::Directory
+            {
+                cleanup_staged(&mut guard, Some(&final_parent_raw));
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "target became a directory before commit".to_owned(),
+                });
             }
 
             if let Some(exp) = expected_target {
@@ -2335,16 +2329,16 @@ impl StorageEndpoint for MemoryEndpoint {
             }
 
             if self.capabilities.supports_delta_scan {
-                if let Some(old_fid) = existing_raw_fid {
-                    if old_fid != new_fid {
-                        guard.record_delta(DeltaItem {
-                            item_id: old_fid,
-                            parent_id: parent_id.clone(),
-                            name: target_raw_name.clone(),
-                            deleted: true,
-                            metadata: None,
-                        });
-                    }
+                if let Some(old_fid) = existing_raw_fid
+                    && old_fid != new_fid
+                {
+                    guard.record_delta(DeltaItem {
+                        item_id: old_fid,
+                        parent_id: parent_id.clone(),
+                        name: target_raw_name.clone(),
+                        deleted: true,
+                        metadata: None,
+                    });
                 }
                 guard.record_delta(DeltaItem {
                     item_id: new_fid,
@@ -2553,13 +2547,13 @@ impl StorageEndpoint for MemoryEndpoint {
             )
         };
 
-        if let Some(ref existing) = existing_entry {
-            if existing.kind == EntryKind::Directory {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: "cannot replace a directory with a symlink".to_owned(),
-                });
-            }
+        if let Some(ref existing) = existing_entry
+            && existing.kind == EntryKind::Directory
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: "cannot replace a directory with a symlink".to_owned(),
+            });
         }
 
         self.verify_expected_state(
@@ -2596,18 +2590,17 @@ impl StorageEndpoint for MemoryEndpoint {
         }
 
         if self.capabilities.supports_delta_scan {
-            if let Some(old_node) = replaced_node {
-                if let Some(old_id) = old_node.file_id() {
-                    if old_id != fid {
-                        guard.record_delta(DeltaItem {
-                            item_id: old_id.to_owned(),
-                            parent_id: parent_id.clone(),
-                            name: target_raw.clone(),
-                            deleted: true,
-                            metadata: None,
-                        });
-                    }
-                }
+            if let Some(old_node) = replaced_node
+                && let Some(old_id) = old_node.file_id()
+                && old_id != fid
+            {
+                guard.record_delta(DeltaItem {
+                    item_id: old_id.to_owned(),
+                    parent_id: parent_id.clone(),
+                    name: target_raw.clone(),
+                    deleted: true,
+                    metadata: None,
+                });
             }
             guard.record_delta(DeltaItem {
                 item_id: fid,
@@ -2755,21 +2748,21 @@ impl StorageEndpoint for MemoryEndpoint {
             dst_case_collision,
         )?;
 
-        if let Some(ref dst_existing) = dst_existing_entry {
-            if from != to {
-                if dst_existing.kind == EntryKind::Directory {
-                    return Err(StorageError::PreconditionFailed {
-                        path: to.clone(),
-                        reason: "cannot overwrite an existing directory via move".to_owned(),
-                    });
-                }
-                if src_entry.kind == EntryKind::Directory {
-                    return Err(StorageError::PreconditionFailed {
-                        path: to.clone(),
-                        reason: "cannot replace a non-directory entry with a directory via move"
-                            .to_owned(),
-                    });
-                }
+        if let Some(ref dst_existing) = dst_existing_entry
+            && from != to
+        {
+            if dst_existing.kind == EntryKind::Directory {
+                return Err(StorageError::PreconditionFailed {
+                    path: to.clone(),
+                    reason: "cannot overwrite an existing directory via move".to_owned(),
+                });
+            }
+            if src_entry.kind == EntryKind::Directory {
+                return Err(StorageError::PreconditionFailed {
+                    path: to.clone(),
+                    reason: "cannot replace a non-directory entry with a directory via move"
+                        .to_owned(),
+                });
             }
         }
 
@@ -2823,18 +2816,17 @@ impl StorageEndpoint for MemoryEndpoint {
         }
 
         if self.capabilities.supports_delta_scan {
-            if let Some(old_dst) = replaced_dst {
-                if let Some(old_id) = old_dst.file_id() {
-                    if moved_fid.as_deref() != Some(old_id) {
-                        guard.record_delta(DeltaItem {
-                            item_id: old_id.to_owned(),
-                            parent_id: dst_parent_id.clone(),
-                            name: dst_raw_leaf.clone(),
-                            deleted: true,
-                            metadata: None,
-                        });
-                    }
-                }
+            if let Some(old_dst) = replaced_dst
+                && let Some(old_id) = old_dst.file_id()
+                && moved_fid.as_deref() != Some(old_id)
+            {
+                guard.record_delta(DeltaItem {
+                    item_id: old_id.to_owned(),
+                    parent_id: dst_parent_id.clone(),
+                    name: dst_raw_leaf.clone(),
+                    deleted: true,
+                    metadata: None,
+                });
             }
             if let Some(item_id) = moved_fid {
                 guard.record_delta(DeltaItem {
@@ -2902,13 +2894,13 @@ impl StorageEndpoint for MemoryEndpoint {
         };
 
         // Refuse to delete a non-empty directory (protects I10 ancestor/descendant safety).
-        if let Node::Directory(dir) = get_node_by_raw_path(&guard.root, &raw_segs)? {
-            if !dir.children.is_empty() {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: "cannot delete non-empty directory".to_owned(),
-                });
-            }
+        if let Node::Directory(dir) = get_node_by_raw_path(&guard.root, &raw_segs)?
+            && !dir.children.is_empty()
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: "cannot delete non-empty directory".to_owned(),
+            });
         }
 
         let parent_raw = &raw_segs[..raw_segs.len() - 1];
@@ -2922,18 +2914,17 @@ impl StorageEndpoint for MemoryEndpoint {
 
         guard.evict_exceptions_under(path);
 
-        if self.capabilities.supports_delta_scan {
-            if let Some(removed_node) = removed {
-                if let Some(item_id) = removed_node.file_id() {
-                    guard.record_delta(DeltaItem {
-                        item_id: item_id.to_owned(),
-                        parent_id,
-                        name: leaf.clone(),
-                        deleted: true,
-                        metadata: None,
-                    });
-                }
-            }
+        if self.capabilities.supports_delta_scan
+            && let Some(removed_node) = removed
+            && let Some(item_id) = removed_node.file_id()
+        {
+            guard.record_delta(DeltaItem {
+                item_id: item_id.to_owned(),
+                parent_id,
+                name: leaf.clone(),
+                deleted: true,
+                metadata: None,
+            });
         }
 
         if crash_after {
@@ -3163,12 +3154,11 @@ impl AsyncRead for MemoryReadStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         // If trap triggers at 0 bytes, fire immediately on first read.
-        if let Some(ref trap) = self.trap {
-            if trap.after_bytes == 0 {
-                if let Some(t) = self.trap.take() {
-                    self.fire_trap(t);
-                }
-            }
+        if let Some(ref trap) = self.trap
+            && trap.after_bytes == 0
+            && let Some(t) = self.trap.take()
+        {
+            self.fire_trap(t);
         }
 
         let remaining = self.data.len().saturating_sub(self.pos);
@@ -3193,12 +3183,11 @@ impl AsyncRead for MemoryReadStream {
         self.pos = end;
         self.bytes_delivered = self.bytes_delivered.saturating_add(to_copy as u64);
 
-        if let Some(ref trap) = self.trap {
-            if self.bytes_delivered >= trap.after_bytes || self.pos >= self.data.len() {
-                if let Some(t) = self.trap.take() {
-                    self.fire_trap(t);
-                }
-            }
+        if let Some(ref trap) = self.trap
+            && (self.bytes_delivered >= trap.after_bytes || self.pos >= self.data.len())
+            && let Some(t) = self.trap.take()
+        {
+            self.fire_trap(t);
         }
 
         Poll::Ready(Ok(()))

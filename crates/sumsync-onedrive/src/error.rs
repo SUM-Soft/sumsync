@@ -61,10 +61,10 @@ impl GraphErrorBody {
     pub fn request_id(&self) -> Option<&str> {
         let mut cursor = self.inner_error.as_deref();
         while let Some(inner) = cursor {
-            if let Some(id) = inner.request_id.as_deref() {
-                if !id.is_empty() {
-                    return Some(id);
-                }
+            if let Some(id) = inner.request_id.as_deref()
+                && !id.is_empty()
+            {
+                return Some(id);
             }
             cursor = inner.inner_error.as_deref();
         }

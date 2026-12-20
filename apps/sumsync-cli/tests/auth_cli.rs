@@ -177,10 +177,9 @@ async fn cli_auth_login_onedrive_pkce_status_and_logout_end_to_end() {
             let trimmed = line.trim();
             if trimmed.starts_with("http://127.0.0.1:")
                 && trimmed.contains("/oauth2/v2.0/authorize?")
+                && let Some(sender) = tx.take()
             {
-                if let Some(sender) = tx.take() {
-                    let _ = sender.send(trimmed.to_owned());
-                }
+                let _ = sender.send(trimmed.to_owned());
             }
             captured.push_str(&line);
             line.clear();

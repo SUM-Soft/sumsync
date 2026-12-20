@@ -860,26 +860,17 @@ impl<'a> ReconcileCtx<'a> {
         // Case A: Source is absent AND destination exists matching `expected_source`.
         let src_now = ep.stat(from).await?;
         let dst_now = ep.stat(to).await?;
-        if src_now.is_none() {
-            if let Some(ref dst_entry) = dst_now {
-                if entry_matches_moved_source(dst_entry, expected_source) {
-                    let empty_swaps = HashSet::new();
-                    let mutations = self
-                        .build_move_baseline_mutations(
-                            side,
-                            from,
-                            to,
-                            kind,
-                            dst_entry,
-                            false,
-                            &empty_swaps,
-                        )
-                        .await?;
-                    self.complete_reconciled_with_baseline(&op.op_id, &mutations)?;
-                    self.outcome.reconciled += 1;
-                    return Ok(());
-                }
-            }
+        if src_now.is_none()
+            && let Some(ref dst_entry) = dst_now
+            && entry_matches_moved_source(dst_entry, expected_source)
+        {
+            let empty_swaps = HashSet::new();
+            let mutations = self
+                .build_move_baseline_mutations(side, from, to, kind, dst_entry, false, &empty_swaps)
+                .await?;
+            self.complete_reconciled_with_baseline(&op.op_id, &mutations)?;
+            self.outcome.reconciled += 1;
+            return Ok(());
         }
 
         // Case B: Uncommitted or external edit — restore versioned victim no-clobber if vacant,
@@ -933,16 +924,16 @@ impl<'a> ReconcileCtx<'a> {
     ) -> Result<(), RunnerError> {
         let ep = self.endpoint(side);
         let target_now = ep.stat(path).await?;
-        if let Some(ref dir_entry) = target_now {
-            if dir_entry.kind == EntryKind::Directory {
-                // Case A: Directory exists on target!
-                let mutations = self
-                    .build_dir_baseline_mutation(op, side, path, dir_entry)
-                    .await?;
-                self.complete_reconciled_with_baseline(&op.op_id, &mutations)?;
-                self.outcome.reconciled += 1;
-                return Ok(());
-            }
+        if let Some(ref dir_entry) = target_now
+            && dir_entry.kind == EntryKind::Directory
+        {
+            // Case A: Directory exists on target!
+            let mutations = self
+                .build_dir_baseline_mutation(op, side, path, dir_entry)
+                .await?;
+            self.complete_reconciled_with_baseline(&op.op_id, &mutations)?;
+            self.outcome.reconciled += 1;
+            return Ok(());
         }
         // Case B: Absent or externally replaced by non-directory.
         self.transition_op(
@@ -964,18 +955,17 @@ impl<'a> ReconcileCtx<'a> {
     ) -> Result<(), RunnerError> {
         let ep = self.endpoint(side);
         let target_now = ep.stat(path).await?;
-        if let Some(ref sym_entry) = target_now {
-            if sym_entry.kind == EntryKind::Symlink
-                && sym_entry.symlink_target.as_deref() == Some(target)
-            {
-                // Case A: Symlink with exact expected target exists on endpoint!
-                let mutations = self
-                    .build_symlink_baseline_mutation(op, side, path, target, sym_entry)
-                    .await?;
-                self.complete_reconciled_with_baseline(&op.op_id, &mutations)?;
-                self.outcome.reconciled += 1;
-                return Ok(());
-            }
+        if let Some(ref sym_entry) = target_now
+            && sym_entry.kind == EntryKind::Symlink
+            && sym_entry.symlink_target.as_deref() == Some(target)
+        {
+            // Case A: Symlink with exact expected target exists on endpoint!
+            let mutations = self
+                .build_symlink_baseline_mutation(op, side, path, target, sym_entry)
+                .await?;
+            self.complete_reconciled_with_baseline(&op.op_id, &mutations)?;
+            self.outcome.reconciled += 1;
+            return Ok(());
         }
 
         // Case B: Uncommitted or externally edited — restore versioned victim no-clobber if vacant.
@@ -1095,29 +1085,28 @@ impl<'a> ReconcileCtx<'a> {
             // Check Case A: `swap_path` is absent AND `final_dest` exists matching `expected_source`.
             let swap_now = ep.stat(swap_path).await?;
             let dst_now = ep.stat(final_dest).await?;
-            if swap_now.is_none() {
-                if let Some(ref dst_entry) = dst_now {
-                    if entry_matches_moved_source(dst_entry, leg2_expected_source) {
-                        if leg1.status == JournalStatus::ReconcileRequired {
-                            self.complete_reconciled_with_baseline(&leg1.op_id, &[])?;
-                            self.outcome.reconciled += 1;
-                        }
-                        let mutations = self
-                            .build_move_baseline_mutations(
-                                *side,
-                                orig_from,
-                                final_dest,
-                                *kind,
-                                dst_entry,
-                                true,
-                                remaining_swap_origins,
-                            )
-                            .await?;
-                        self.complete_reconciled_with_baseline(&leg2.op_id, &mutations)?;
-                        self.outcome.reconciled += 1;
-                        return Ok(());
-                    }
+            if swap_now.is_none()
+                && let Some(ref dst_entry) = dst_now
+                && entry_matches_moved_source(dst_entry, leg2_expected_source)
+            {
+                if leg1.status == JournalStatus::ReconcileRequired {
+                    self.complete_reconciled_with_baseline(&leg1.op_id, &[])?;
+                    self.outcome.reconciled += 1;
                 }
+                let mutations = self
+                    .build_move_baseline_mutations(
+                        *side,
+                        orig_from,
+                        final_dest,
+                        *kind,
+                        dst_entry,
+                        true,
+                        remaining_swap_origins,
+                    )
+                    .await?;
+                self.complete_reconciled_with_baseline(&leg2.op_id, &mutations)?;
+                self.outcome.reconciled += 1;
+                return Ok(());
             }
 
             // Otherwise Case B: roll back stranded `swap_path -> orig_from` no-clobber if present.
@@ -1282,39 +1271,36 @@ impl<'a> ReconcileCtx<'a> {
                 )
             });
 
-        if can_complete_case_a {
-            if let Some(group_mutations) = self.try_verify_compound_group_case_a(members).await? {
-                // Clean any op-scoped temp files for all ops in the group.
-                for m in members {
-                    if let Action::Copy { to, .. } = &m.action {
-                        self.cleanup_op_temp(*to, &m.op_id).await?;
-                    }
+        if can_complete_case_a
+            && let Some(group_mutations) = self.try_verify_compound_group_case_a(members).await?
+        {
+            // Clean any op-scoped temp files for all ops in the group.
+            for m in members {
+                if let Action::Copy { to, .. } = &m.action {
+                    self.cleanup_op_temp(*to, &m.op_id).await?;
                 }
+            }
 
-                // Commit all `ReconcileRequired` ops; attach `group_mutations` ONLY on the final
-                // `ReconcileRequired` op so SQLite commits all baseline mutations atomically in
-                // ONE transaction once every sibling is `Done` or `Reconciled`.
-                let reconcile_indices: Vec<usize> = members
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, m)| {
-                        (m.status == JournalStatus::ReconcileRequired).then_some(idx)
-                    })
-                    .collect();
+            // Commit all `ReconcileRequired` ops; attach `group_mutations` ONLY on the final
+            // `ReconcileRequired` op so SQLite commits all baseline mutations atomically in
+            // ONE transaction once every sibling is `Done` or `Reconciled`.
+            let reconcile_indices: Vec<usize> = members
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, m)| {
+                    (m.status == JournalStatus::ReconcileRequired).then_some(idx)
+                })
+                .collect();
 
-                if let Some((&last_idx, earlier)) = reconcile_indices.split_last() {
-                    for &idx in earlier {
-                        self.complete_reconciled_with_baseline(&members[idx].op_id, &[])?;
-                        self.outcome.reconciled += 1;
-                    }
-                    self.complete_reconciled_with_baseline(
-                        &members[last_idx].op_id,
-                        &group_mutations,
-                    )?;
+            if let Some((&last_idx, earlier)) = reconcile_indices.split_last() {
+                for &idx in earlier {
+                    self.complete_reconciled_with_baseline(&members[idx].op_id, &[])?;
                     self.outcome.reconciled += 1;
                 }
-                return Ok(());
+                self.complete_reconciled_with_baseline(&members[last_idx].op_id, &group_mutations)?;
+                self.outcome.reconciled += 1;
             }
+            return Ok(());
         }
 
         // Group is INCOMPLETE or did NOT pass Case A:
@@ -2324,38 +2310,38 @@ impl<'a> ReconcileCtx<'a> {
         if !target_matches_pre_state_ignoring_etag(target_now, target_pre) {
             return Ok(false);
         }
-        if target_pre.ctag.is_none() && target_pre.etag.is_some() {
-            if let Some(tgt) = target_now {
-                if tgt.kind == EntryKind::File {
-                    let base_hash = {
-                        let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard
-                            .get_baseline_entry(&self.job.job_id, path)
-                            .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?
-                            .filter(|b| {
-                                b.kind == EntryKind::File
-                                    && b.etag_on(side) == target_pre.etag.as_deref()
-                                    && Some(b.size) == target_pre.size
-                                    && Some(b.mtime_ms_on(side)) == target_pre.mtime_ms
-                            })
-                            .and_then(|b| b.hash)
-                    };
-                    if let Some(expected_hash) = base_hash {
-                        let actual_hash = match &tgt.hash {
-                            Some(h) if h.alg == expected_hash.alg => h.clone(),
-                            _ => {
-                                compute_entry_hash(
-                                    self.endpoint(side),
-                                    path,
-                                    expected_hash.alg,
-                                    self.cancel,
-                                )
-                                .await?
-                            }
-                        };
-                        return Ok(actual_hash == expected_hash);
+        if target_pre.ctag.is_none()
+            && target_pre.etag.is_some()
+            && let Some(tgt) = target_now
+            && tgt.kind == EntryKind::File
+        {
+            let base_hash = {
+                let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .get_baseline_entry(&self.job.job_id, path)
+                    .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?
+                    .filter(|b| {
+                        b.kind == EntryKind::File
+                            && b.etag_on(side) == target_pre.etag.as_deref()
+                            && Some(b.size) == target_pre.size
+                            && Some(b.mtime_ms_on(side)) == target_pre.mtime_ms
+                    })
+                    .and_then(|b| b.hash)
+            };
+            if let Some(expected_hash) = base_hash {
+                let actual_hash = match &tgt.hash {
+                    Some(h) if h.alg == expected_hash.alg => h.clone(),
+                    _ => {
+                        compute_entry_hash(
+                            self.endpoint(side),
+                            path,
+                            expected_hash.alg,
+                            self.cancel,
+                        )
+                        .await?
                     }
-                }
+                };
+                return Ok(actual_hash == expected_hash);
             }
         }
         Ok(true)
@@ -2385,15 +2371,14 @@ impl<'a> ReconcileCtx<'a> {
         {
             return false;
         }
-        if let Some(other) = other_child {
-            if filters.evaluate(
+        if let Some(other) = other_child
+            && filters.evaluate(
                 path,
                 other.kind,
                 (other.kind == EntryKind::File).then_some(other.size),
             ) != FilterDecision::Included
-            {
-                return false;
-            }
+        {
+            return false;
         }
         if moved_child.kind == EntryKind::Symlink {
             return self.job.config.symlink_policy == SymlinkPolicy::PreserveIfSupported
@@ -2416,10 +2401,10 @@ impl<'a> ReconcileCtx<'a> {
         if tgt.kind != EntryKind::File {
             return Ok(None);
         }
-        if let Some(exp_size) = op.expected_size {
-            if tgt.size != exp_size {
-                return Ok(None);
-            }
+        if let Some(exp_size) = op.expected_size
+            && tgt.size != exp_size
+        {
+            return Ok(None);
         }
 
         if let Some(ref exp_hash) = op.expected_hash {
@@ -2447,18 +2432,19 @@ impl<'a> ReconcileCtx<'a> {
         if op.expected_size != Some(tgt.size) {
             return Ok(None);
         }
-        if let Some(ref pre) = op.target_pre_state {
-            if pre.exists && entry_matches_pre_state(tgt, pre) {
-                return Ok(None);
-            }
+        if let Some(ref pre) = op.target_pre_state
+            && pre.exists
+            && entry_matches_pre_state(tgt, pre)
+        {
+            return Ok(None);
         }
         let target_caps = self.caps(to);
-        if target_caps.preserves_mtime {
-            if let Some(src_mt) = op.source_pre_state.as_ref().and_then(|s| s.mtime_ms) {
-                let gran = target_caps.mtime_granularity_ms.max(1);
-                if quantize_mtime(tgt.mtime_ms, gran) != quantize_mtime(src_mt, gran) {
-                    return Ok(None);
-                }
+        if target_caps.preserves_mtime
+            && let Some(src_mt) = op.source_pre_state.as_ref().and_then(|s| s.mtime_ms)
+        {
+            let gran = target_caps.mtime_granularity_ms.max(1);
+            if quantize_mtime(tgt.mtime_ms, gran) != quantize_mtime(src_mt, gran) {
+                return Ok(None);
             }
         }
 
@@ -2689,13 +2675,12 @@ impl<'a> ReconcileCtx<'a> {
                 )
                 .await?;
             mutations.push(BaselineMutation::Upsert(remapped));
-        } else if let Some(ref other_e) = other_at_to {
-            if let Some(verified_entry) = self
+        } else if let Some(ref other_e) = other_at_to
+            && let Some(verified_entry) = self
                 .build_verified_pair_baseline_entry(to, side, moved_entry, other_e)
                 .await?
-            {
-                mutations.push(BaselineMutation::Upsert(verified_entry));
-            }
+        {
+            mutations.push(BaselineMutation::Upsert(verified_entry));
         }
 
         if kind == EntryKind::Directory {
@@ -2794,13 +2779,12 @@ impl<'a> ReconcileCtx<'a> {
                             )
                             .await?;
                         mutations.push(BaselineMutation::Upsert(remapped_child));
-                    } else if let Some(ref other_c) = other_child {
-                        if let Some(verified_child) = self
+                    } else if let Some(ref other_c) = other_child
+                        && let Some(verified_child) = self
                             .build_verified_pair_baseline_entry(&new_p, side, &moved_child, other_c)
                             .await?
-                        {
-                            mutations.push(BaselineMutation::Upsert(verified_child));
-                        }
+                    {
+                        mutations.push(BaselineMutation::Upsert(verified_child));
                     }
                 }
                 // Remap/upsert `baseline` descendants of `orig_from` that were deleted post-crash
@@ -2907,18 +2891,17 @@ impl<'a> ReconcileCtx<'a> {
         entry.path = new_path.clone();
         entry.synced_at_ms = self.now_ms;
 
-        if let Some(moved_e) = moved_entry {
-            if self
+        if let Some(moved_e) = moved_entry
+            && self
                 .side_unchanged_since_baseline_verified(
                     new_path, moved_side, moved_e, old_base, moved_caps,
                 )
                 .await?
-            {
-                apply_side_meta(&mut entry, moved_side, moved_e);
-            }
+        {
+            apply_side_meta(&mut entry, moved_side, moved_e);
         }
-        if let Some(other_e) = other_at_new {
-            if self
+        if let Some(other_e) = other_at_new
+            && self
                 .side_unchanged_since_baseline_verified(
                     new_path,
                     moved_side.other(),
@@ -2927,9 +2910,8 @@ impl<'a> ReconcileCtx<'a> {
                     other_caps,
                 )
                 .await?
-            {
-                apply_side_meta(&mut entry, moved_side.other(), other_e);
-            }
+        {
+            apply_side_meta(&mut entry, moved_side.other(), other_e);
         }
 
         Ok(entry)
@@ -2946,26 +2928,21 @@ impl<'a> ReconcileCtx<'a> {
         if !side_metadata_unchanged_since_baseline(live_e, old_base, side, caps) {
             return Ok(false);
         }
-        if live_e.kind == EntryKind::File {
-            if let Some(ref base_hash) = old_base.hash {
-                // If `ctag` was not present on both `old_base` and `live_e`, verify live content
-                // hash so a same-size/same-mtime post-crash edit is never masked!
-                let ctag_confirmed = old_base.ctag_on(side).is_some() && live_e.ctag.is_some();
-                if !ctag_confirmed {
-                    let actual_hash = match live_e.hash.as_ref() {
-                        Some(h) if h.alg == base_hash.alg => h.clone(),
-                        _ => {
-                            compute_entry_hash(
-                                self.endpoint(side),
-                                path,
-                                base_hash.alg,
-                                self.cancel,
-                            )
+        if live_e.kind == EntryKind::File
+            && let Some(ref base_hash) = old_base.hash
+        {
+            // If `ctag` was not present on both `old_base` and `live_e`, verify live content
+            // hash so a same-size/same-mtime post-crash edit is never masked!
+            let ctag_confirmed = old_base.ctag_on(side).is_some() && live_e.ctag.is_some();
+            if !ctag_confirmed {
+                let actual_hash = match live_e.hash.as_ref() {
+                    Some(h) if h.alg == base_hash.alg => h.clone(),
+                    _ => {
+                        compute_entry_hash(self.endpoint(side), path, base_hash.alg, self.cancel)
                             .await?
-                        }
-                    };
-                    return Ok(actual_hash == *base_hash);
-                }
+                    }
+                };
+                return Ok(actual_hash == *base_hash);
             }
         }
         Ok(true)
@@ -3297,21 +3274,22 @@ async fn fallback_source_meta(
     verified_hash: Option<&ContentHash>,
     cancel: &CancellationToken,
 ) -> Result<SideBaselineMeta, RunnerError> {
-    if let Some(src_now) = source_ep.stat(path).await? {
-        if src_now.kind == EntryKind::File && src_now.size == target_entry.size {
-            let hash_ok = match verified_hash {
-                Some(vh) => {
-                    let actual = match src_now.hash.as_ref() {
-                        Some(sh) if sh.alg == vh.alg => sh.clone(),
-                        _ => compute_entry_hash(source_ep, path, vh.alg, cancel).await?,
-                    };
-                    actual == *vh
-                }
-                None => true,
-            };
-            if hash_ok {
-                return Ok(SideBaselineMeta::from_entry(&src_now));
+    if let Some(src_now) = source_ep.stat(path).await?
+        && src_now.kind == EntryKind::File
+        && src_now.size == target_entry.size
+    {
+        let hash_ok = match verified_hash {
+            Some(vh) => {
+                let actual = match src_now.hash.as_ref() {
+                    Some(sh) if sh.alg == vh.alg => sh.clone(),
+                    _ => compute_entry_hash(source_ep, path, vh.alg, cancel).await?,
+                };
+                actual == *vh
             }
+            None => true,
+        };
+        if hash_ok {
+            return Ok(SideBaselineMeta::from_entry(&src_now));
         }
     }
     Ok(SideBaselineMeta {
@@ -3361,15 +3339,16 @@ fn side_metadata_unchanged_since_baseline(
     if quantize_mtime(live_e.mtime_ms, gran) != quantize_mtime(old_base.mtime_ms_on(side), gran) {
         return false;
     }
-    if let (Some(base_ctag), Some(cur_ctag)) = (old_base.ctag_on(side), live_e.ctag.as_deref()) {
-        if base_ctag != cur_ctag {
-            return false;
-        }
+    if let (Some(base_ctag), Some(cur_ctag)) = (old_base.ctag_on(side), live_e.ctag.as_deref())
+        && base_ctag != cur_ctag
+    {
+        return false;
     }
-    if let (Some(base_hash), Some(cur_hash)) = (old_base.hash.as_ref(), live_e.hash.as_ref()) {
-        if base_hash.alg == cur_hash.alg && base_hash.value != cur_hash.value {
-            return false;
-        }
+    if let (Some(base_hash), Some(cur_hash)) = (old_base.hash.as_ref(), live_e.hash.as_ref())
+        && base_hash.alg == cur_hash.alg
+        && base_hash.value != cur_hash.value
+    {
+        return false;
     }
     true
 }
@@ -3433,10 +3412,9 @@ fn old_base_matches_moved_entry(
         }
         if let (Some(base_ctag), Some(cur_ctag)) =
             (old_base.ctag_on(moved_side), moved_entry.ctag.as_deref())
+            && base_ctag != cur_ctag
         {
-            if base_ctag != cur_ctag {
-                return false;
-            }
+            return false;
         }
     }
     moved_entry.kind != EntryKind::Symlink || old_base.symlink_target == moved_entry.symlink_target
@@ -3491,37 +3469,37 @@ fn entry_matches_pre_state(actual: &FileEntry, pre: &ExpectedEntryState) -> bool
     if !pre.exists {
         return false;
     }
-    if let Some(k) = pre.kind {
-        if actual.kind != k {
-            return false;
-        }
+    if let Some(k) = pre.kind
+        && actual.kind != k
+    {
+        return false;
     }
     if actual.kind != EntryKind::Directory {
-        if let Some(sz) = pre.size {
-            if actual.size != sz {
-                return false;
-            }
+        if let Some(sz) = pre.size
+            && actual.size != sz
+        {
+            return false;
         }
-        if let Some(mt) = pre.mtime_ms {
-            if actual.mtime_ms != mt {
-                return false;
-            }
-        }
-    }
-    if let Some(ref fid) = pre.file_id {
-        if actual.file_id.as_deref() != Some(fid.as_str()) {
+        if let Some(mt) = pre.mtime_ms
+            && actual.mtime_ms != mt
+        {
             return false;
         }
     }
-    if let Some(ref etag) = pre.etag {
-        if actual.etag.as_deref() != Some(etag.as_str()) {
-            return false;
-        }
+    if let Some(ref fid) = pre.file_id
+        && actual.file_id.as_deref() != Some(fid.as_str())
+    {
+        return false;
     }
-    if let Some(ref ctag) = pre.ctag {
-        if actual.ctag.as_deref() != Some(ctag.as_str()) {
-            return false;
-        }
+    if let Some(ref etag) = pre.etag
+        && actual.etag.as_deref() != Some(etag.as_str())
+    {
+        return false;
+    }
+    if let Some(ref ctag) = pre.ctag
+        && actual.ctag.as_deref() != Some(ctag.as_str())
+    {
+        return false;
     }
     true
 }
@@ -3533,32 +3511,32 @@ fn entry_matches_moved_source(actual: &FileEntry, expected_source: &ExpectedEntr
     if !expected_source.exists {
         return false;
     }
-    if let Some(k) = expected_source.kind {
-        if actual.kind != k {
-            return false;
-        }
+    if let Some(k) = expected_source.kind
+        && actual.kind != k
+    {
+        return false;
     }
     if actual.kind != EntryKind::Directory {
-        if let Some(sz) = expected_source.size {
-            if actual.size != sz {
-                return false;
-            }
+        if let Some(sz) = expected_source.size
+            && actual.size != sz
+        {
+            return false;
         }
-        if let Some(mt) = expected_source.mtime_ms {
-            if actual.mtime_ms != mt {
-                return false;
-            }
-        }
-    }
-    if let Some(ref fid) = expected_source.file_id {
-        if actual.file_id.as_deref() != Some(fid.as_str()) {
+        if let Some(mt) = expected_source.mtime_ms
+            && actual.mtime_ms != mt
+        {
             return false;
         }
     }
-    if let Some(ref ctag) = expected_source.ctag {
-        if actual.ctag.as_deref() != Some(ctag.as_str()) {
-            return false;
-        }
+    if let Some(ref fid) = expected_source.file_id
+        && actual.file_id.as_deref() != Some(fid.as_str())
+    {
+        return false;
+    }
+    if let Some(ref ctag) = expected_source.ctag
+        && actual.ctag.as_deref() != Some(ctag.as_str())
+    {
+        return false;
     }
     true
 }

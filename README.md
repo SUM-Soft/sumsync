@@ -98,7 +98,7 @@ Expand-Archive ".\sumsync-$Version-windows-x86_64.zip" -DestinationPath .
 
 ### Build from Source
 
-Requires Rust **1.85+** (`edition = "2024"`):
+Requires Rust **1.89+** (`edition = "2024"`):
 
 ```bash
 cargo install --path apps/sumsync-cli --locked
@@ -190,7 +190,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Building & Testing
 
-Requires Rust **1.85+** (`edition = "2024"`):
+Requires Rust **1.89+** (`edition = "2024"`):
 
 ```bash
 # Full CI-parity verification (Linux / macOS / Git Bash)

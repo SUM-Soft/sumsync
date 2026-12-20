@@ -482,54 +482,56 @@ impl ChaosHarness {
         let r_tol = i64::try_from(r_caps.mtime_granularity_ms).unwrap_or(1);
 
         for (path, b) in &baseline {
-            if let Some(le) = l_snap.entries.get(path) {
-                if le.kind == b.kind && le.etag.as_deref() == b.left_etag.as_deref() {
-                    if b.kind == EntryKind::File {
-                        assert_eq!(le.size, b.size, "baseline size mismatch on Left at {path}");
-                        assert!(
-                            (le.mtime_ms - b.left_mtime_ms).abs() <= l_tol,
-                            "baseline Left mtime mismatch at {path}: live={} base={}",
-                            le.mtime_ms,
-                            b.left_mtime_ms
+            if let Some(le) = l_snap.entries.get(path)
+                && le.kind == b.kind
+                && le.etag.as_deref() == b.left_etag.as_deref()
+            {
+                if b.kind == EntryKind::File {
+                    assert_eq!(le.size, b.size, "baseline size mismatch on Left at {path}");
+                    assert!(
+                        (le.mtime_ms - b.left_mtime_ms).abs() <= l_tol,
+                        "baseline Left mtime mismatch at {path}: live={} base={}",
+                        le.mtime_ms,
+                        b.left_mtime_ms
+                    );
+                    if let Some(ref bh) = b.hash {
+                        let actual = compute_bytes_hash(
+                            &read_all_bytes(self.left.as_ref(), path).await,
+                            bh.alg,
                         );
-                        if let Some(ref bh) = b.hash {
-                            let actual = compute_bytes_hash(
-                                &read_all_bytes(self.left.as_ref(), path).await,
-                                bh.alg,
-                            );
-                            assert_eq!(actual, *bh, "baseline hash mismatch on Left at {path}");
-                        }
-                    } else if b.kind == EntryKind::Symlink {
-                        assert_eq!(
-                            le.symlink_target, b.symlink_target,
-                            "baseline symlink_target mismatch on Left at {path}"
-                        );
+                        assert_eq!(actual, *bh, "baseline hash mismatch on Left at {path}");
                     }
+                } else if b.kind == EntryKind::Symlink {
+                    assert_eq!(
+                        le.symlink_target, b.symlink_target,
+                        "baseline symlink_target mismatch on Left at {path}"
+                    );
                 }
             }
-            if let Some(re) = r_snap.entries.get(path) {
-                if re.kind == b.kind && re.etag.as_deref() == b.right_etag.as_deref() {
-                    if b.kind == EntryKind::File {
-                        assert_eq!(re.size, b.size, "baseline size mismatch on Right at {path}");
-                        assert!(
-                            (re.mtime_ms - b.right_mtime_ms).abs() <= r_tol,
-                            "baseline Right mtime mismatch at {path}: live={} base={}",
-                            re.mtime_ms,
-                            b.right_mtime_ms
+            if let Some(re) = r_snap.entries.get(path)
+                && re.kind == b.kind
+                && re.etag.as_deref() == b.right_etag.as_deref()
+            {
+                if b.kind == EntryKind::File {
+                    assert_eq!(re.size, b.size, "baseline size mismatch on Right at {path}");
+                    assert!(
+                        (re.mtime_ms - b.right_mtime_ms).abs() <= r_tol,
+                        "baseline Right mtime mismatch at {path}: live={} base={}",
+                        re.mtime_ms,
+                        b.right_mtime_ms
+                    );
+                    if let Some(ref bh) = b.hash {
+                        let actual = compute_bytes_hash(
+                            &read_all_bytes(self.right.as_ref(), path).await,
+                            bh.alg,
                         );
-                        if let Some(ref bh) = b.hash {
-                            let actual = compute_bytes_hash(
-                                &read_all_bytes(self.right.as_ref(), path).await,
-                                bh.alg,
-                            );
-                            assert_eq!(actual, *bh, "baseline hash mismatch on Right at {path}");
-                        }
-                    } else if b.kind == EntryKind::Symlink {
-                        assert_eq!(
-                            re.symlink_target, b.symlink_target,
-                            "baseline symlink_target mismatch on Right at {path}"
-                        );
+                        assert_eq!(actual, *bh, "baseline hash mismatch on Right at {path}");
                     }
+                } else if b.kind == EntryKind::Symlink {
+                    assert_eq!(
+                        re.symlink_target, b.symlink_target,
+                        "baseline symlink_target mismatch on Right at {path}"
+                    );
                 }
             }
         }
@@ -768,28 +770,28 @@ impl StorageEndpoint for ResumableMemoryEndpoint {
             if n == 0 {
                 break;
             }
-            if let Some(limit) = fail_limit {
-                if streamed_this_call.saturating_add(n as u64) >= limit {
-                    let take = usize::try_from(limit.saturating_sub(streamed_this_call))
-                        .unwrap_or(0)
-                        .min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                    self.sessions
-                        .lock()
-                        .expect("lock sessions")
-                        .insert(url_key.clone(), buf.clone());
-                    self.checkpoint_calls.fetch_add(1, Ordering::AcqRel);
-                    on_checkpoint
-                        .call(ResumeContext {
-                            upload_session_url: session_url.clone(),
-                            bytes_transferred: buf.len() as u64,
-                            session_expires_ms: expires_ms,
-                        })
-                        .await?;
-                    return Err(StorageError::Transient(format!(
-                        "injected resumable mid-stream drop after {limit} bytes"
-                    )));
-                }
+            if let Some(limit) = fail_limit
+                && streamed_this_call.saturating_add(n as u64) >= limit
+            {
+                let take = usize::try_from(limit.saturating_sub(streamed_this_call))
+                    .unwrap_or(0)
+                    .min(n);
+                buf.extend_from_slice(&chunk[..take]);
+                self.sessions
+                    .lock()
+                    .expect("lock sessions")
+                    .insert(url_key.clone(), buf.clone());
+                self.checkpoint_calls.fetch_add(1, Ordering::AcqRel);
+                on_checkpoint
+                    .call(ResumeContext {
+                        upload_session_url: session_url.clone(),
+                        bytes_transferred: buf.len() as u64,
+                        session_expires_ms: expires_ms,
+                    })
+                    .await?;
+                return Err(StorageError::Transient(format!(
+                    "injected resumable mid-stream drop after {limit} bytes"
+                )));
             }
             buf.extend_from_slice(&chunk[..n]);
             streamed_this_call = streamed_this_call.saturating_add(n as u64);
@@ -1092,10 +1094,10 @@ pub async fn delete_subtree_on(ep: &MemoryEndpoint, path: &RelPath) {
 async fn ancestors_are_dir_or_absent(ep: &MemoryEndpoint, path: &RelPath) -> bool {
     let mut cur = path.parent();
     while let Some(anc) = cur {
-        if let Ok(Some(entry)) = ep.stat(&anc).await {
-            if entry.kind != EntryKind::Directory {
-                return false;
-            }
+        if let Ok(Some(entry)) = ep.stat(&anc).await
+            && entry.kind != EntryKind::Directory
+        {
+            return false;
         }
         cur = anc.parent();
     }
@@ -1117,10 +1119,10 @@ pub async fn apply_initial_tree(
                 if !ancestors_are_dir_or_absent(ep, &p).await {
                     continue;
                 }
-                if let Ok(Some(existing)) = ep.stat(&p).await {
-                    if existing.kind == EntryKind::Directory {
-                        continue;
-                    }
+                if let Ok(Some(existing)) = ep.stat(&p).await
+                    && existing.kind == EntryKind::Directory
+                {
+                    continue;
                 }
                 let _ = ep.seed_file(&p, payload.clone(), ts);
             }
@@ -1191,10 +1193,10 @@ pub async fn apply_chaos_mutations(
                 if !ancestors_are_dir_or_absent(ep, &p).await {
                     continue;
                 }
-                if let Ok(Some(existing)) = ep.stat(&p).await {
-                    if existing.kind == EntryKind::Directory {
-                        continue;
-                    }
+                if let Ok(Some(existing)) = ep.stat(&p).await
+                    && existing.kind == EntryKind::Directory
+                {
+                    continue;
                 }
                 let ts = cur_ts.saturating_add(i64::from(*mtime_step) * 2_000);
                 let _ = ep.seed_file(&p, payload.clone(), ts);
@@ -1310,11 +1312,11 @@ pub async fn apply_chaos_mutations(
                     Side::Right => right,
                 };
                 let p = rp(CHAOS_SLOTS[*dir_slot % CHAOS_SLOTS.len()]);
-                if let Ok(Some(existing)) = ep.stat(&p).await {
-                    if existing.kind == EntryKind::Directory {
-                        delete_subtree_on(ep, &p).await;
-                        let _ = ep.seed_file(&p, payload.clone(), cur_ts);
-                    }
+                if let Ok(Some(existing)) = ep.stat(&p).await
+                    && existing.kind == EntryKind::Directory
+                {
+                    delete_subtree_on(ep, &p).await;
+                    let _ = ep.seed_file(&p, payload.clone(), cur_ts);
                 }
             }
             ChaosMutation::ReplaceFileWithDir {
@@ -1327,20 +1329,17 @@ pub async fn apply_chaos_mutations(
                     Side::Right => right,
                 };
                 let p = rp(CHAOS_SLOTS[*slot % CHAOS_SLOTS.len()]);
-                if let Ok(Some(existing)) = ep.stat(&p).await {
-                    if existing.kind != EntryKind::Directory {
-                        let _ = ep
-                            .delete_entry_if_unchanged(
-                                &p,
-                                &ExpectedEntryState::from_entry(&existing),
-                            )
-                            .await;
-                        let _ = ep.create_dir_all(&p).await;
-                        if let Some(bytes) = child_payload {
-                            if let Ok(child) = p.join("nested.txt") {
-                                let _ = ep.seed_file(&child, bytes.clone(), cur_ts);
-                            }
-                        }
+                if let Ok(Some(existing)) = ep.stat(&p).await
+                    && existing.kind != EntryKind::Directory
+                {
+                    let _ = ep
+                        .delete_entry_if_unchanged(&p, &ExpectedEntryState::from_entry(&existing))
+                        .await;
+                    let _ = ep.create_dir_all(&p).await;
+                    if let Some(bytes) = child_payload
+                        && let Ok(child) = p.join("nested.txt")
+                    {
+                        let _ = ep.seed_file(&child, bytes.clone(), cur_ts);
                     }
                 }
             }
@@ -1375,15 +1374,15 @@ pub async fn apply_chaos_mutations(
                     Side::Right => right,
                 };
                 let p = rp(CHAOS_SLOTS[*slot % CHAOS_SLOTS.len()]);
-                if let Ok(Some(existing)) = ep.stat(&p).await {
-                    if existing.kind == EntryKind::File {
-                        let bytes = read_all_bytes(ep, &p).await;
-                        let ts = existing
-                            .mtime_ms
-                            .saturating_add(i64::from(*mtime_step) * 2_000)
-                            .max(cur_ts);
-                        let _ = ep.seed_file(&p, bytes, ts);
-                    }
+                if let Ok(Some(existing)) = ep.stat(&p).await
+                    && existing.kind == EntryKind::File
+                {
+                    let bytes = read_all_bytes(ep, &p).await;
+                    let ts = existing
+                        .mtime_ms
+                        .saturating_add(i64::from(*mtime_step) * 2_000)
+                        .max(cur_ts);
+                    let _ = ep.seed_file(&p, bytes, ts);
                 }
             }
             ChaosMutation::SwapEntries {

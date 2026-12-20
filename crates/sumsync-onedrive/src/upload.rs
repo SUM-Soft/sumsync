@@ -67,7 +67,7 @@ const STREAM_READ_STEP: usize = 64 * 1024;
 /// Validates that `chunk_size` is a positive multiple of [`UPLOAD_CHUNK_ALIGNMENT`] (320 KiB)
 /// within Microsoft Graph's 60 MiB per-fragment ceiling, returning the unit count (`chunk_size / 320 KiB`).
 pub fn validate_upload_chunk_size(chunk_size: usize) -> Result<usize, StorageError> {
-    if chunk_size == 0 || chunk_size % UPLOAD_CHUNK_ALIGNMENT != 0 {
+    if chunk_size == 0 || !chunk_size.is_multiple_of(UPLOAD_CHUNK_ALIGNMENT) {
         return Err(StorageError::Permanent(format!(
             "OneDrive upload chunk size ({chunk_size} bytes) must be a positive multiple of 320 KiB ({UPLOAD_CHUNK_ALIGNMENT} bytes)"
         )));
@@ -422,8 +422,8 @@ pub(crate) async fn write_chunked_file(
 
             let mut hasher = (stream_start == 0).then(QuickXorHash::new);
             let skip_bytes = server_offset - stream_start;
-            if skip_bytes > 0 {
-                if let Err(err) = skip_stream_bytes(
+            if skip_bytes > 0
+                && let Err(err) = skip_stream_bytes(
                     &mut stream,
                     skip_bytes,
                     hasher.as_mut(),
@@ -432,18 +432,12 @@ pub(crate) async fn write_chunked_file(
                     stream_start,
                 )
                 .await
-                {
-                    if matches!(err, StorageError::VerificationMismatch { .. }) || stream_start == 0
-                    {
-                        best_effort_cancel_upload_session(
-                            client,
-                            &rctx.upload_session_url,
-                            Some(path),
-                        )
+            {
+                if matches!(err, StorageError::VerificationMismatch { .. }) || stream_start == 0 {
+                    best_effort_cancel_upload_session(client, &rctx.upload_session_url, Some(path))
                         .await;
-                    }
-                    return Err(err);
                 }
+                return Err(err);
             }
 
             let refreshed_expires = active.session_expires_ms;
@@ -607,46 +601,39 @@ pub(crate) async fn write_chunked_file(
 
         // Final-chunk source mutation guard (I12): invoke `PreCommitHook` strictly AFTER buffering
         // the final chunk + verifying EOF and strictly BEFORE transmitting the final chunk.
-        if is_final_chunk {
-            if let Some(hook) = pre_commit_hook.take() {
-                match hook.run().await {
-                    Ok(src_hash_opt) => {
-                        if let (Some(computed), Some(src_hash)) =
-                            (&computed_quickxor, &src_hash_opt)
-                        {
-                            if src_hash.alg == HashAlgorithm::QuickXor
-                                && src_hash.value != computed.value
-                            {
-                                best_effort_cancel_upload_session(client, &upload_url, Some(path))
-                                    .await;
-                                return Err(StorageError::VerificationMismatch {
-                                    path: path.clone(),
-                                    expected: src_hash.value.clone(),
-                                    actual: computed.value.clone(),
-                                });
-                            }
-                        }
-                        pre_commit_source_hash = src_hash_opt;
+        if is_final_chunk && let Some(hook) = pre_commit_hook.take() {
+            match hook.run().await {
+                Ok(src_hash_opt) => {
+                    if let (Some(computed), Some(src_hash)) = (&computed_quickxor, &src_hash_opt)
+                        && src_hash.alg == HashAlgorithm::QuickXor
+                        && src_hash.value != computed.value
+                    {
+                        best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
+                        return Err(StorageError::VerificationMismatch {
+                            path: path.clone(),
+                            expected: src_hash.value.clone(),
+                            actual: computed.value.clone(),
+                        });
                     }
-                    Err(err) => {
-                        // NEVER transmit the final chunk when `before_commit` fails.
-                        // Cancel the upload session with `DELETE uploadUrl` on source mutation /
-                        // non-transient aborts, or when no checkpoint has been persisted yet.
-                        // When a checkpoint IS persisted and `before_commit` returns a transient /
-                        // throttled error (e.g. `LeaseLost` split-brain fencing I12, cooperative
-                        // cancel I4/§13, or transient `source.stat()` error), preserve the remote
-                        // session so we never destroy a session another lease holder or a resumed
-                        // run may adopt.
-                        if !matches!(
-                            err,
-                            StorageError::Transient(_) | StorageError::Throttled { .. }
-                        ) || !checkpoint_persisted
-                        {
-                            best_effort_cancel_upload_session(client, &upload_url, Some(path))
-                                .await;
-                        }
-                        return Err(err);
+                    pre_commit_source_hash = src_hash_opt;
+                }
+                Err(err) => {
+                    // NEVER transmit the final chunk when `before_commit` fails.
+                    // Cancel the upload session with `DELETE uploadUrl` on source mutation /
+                    // non-transient aborts, or when no checkpoint has been persisted yet.
+                    // When a checkpoint IS persisted and `before_commit` returns a transient /
+                    // throttled error (e.g. `LeaseLost` split-brain fencing I12, cooperative
+                    // cancel I4/§13, or transient `source.stat()` error), preserve the remote
+                    // session so we never destroy a session another lease holder or a resumed
+                    // run may adopt.
+                    if !matches!(
+                        err,
+                        StorageError::Transient(_) | StorageError::Throttled { .. }
+                    ) || !checkpoint_persisted
+                    {
+                        best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
                     }
+                    return Err(err);
                 }
             }
         }
@@ -926,8 +913,8 @@ pub(crate) async fn write_chunked_file(
                 )));
             }
 
-            if server_offset > window_start {
-                if let Err(err) = advance_upload_window(
+            if server_offset > window_start
+                && let Err(err) = advance_upload_window(
                     &mut window_start,
                     &mut pending_bytes,
                     &mut stream,
@@ -937,14 +924,12 @@ pub(crate) async fn write_chunked_file(
                     total_size,
                 )
                 .await
+            {
+                if matches!(err, StorageError::VerificationMismatch { .. }) || !checkpoint_persisted
                 {
-                    if matches!(err, StorageError::VerificationMismatch { .. })
-                        || !checkpoint_persisted
-                    {
-                        best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
-                    }
-                    return Err(err);
+                    best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
                 }
+                return Err(err);
             }
 
             if window_start > last_checkpointed_bytes {

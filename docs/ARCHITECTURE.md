@@ -27,7 +27,7 @@ SumSync strictly separates locking/reconciliation, scanning, pure diff planning,
 
 ```text
 sumsync/
-├── Cargo.toml                 # Workspace root (edition = "2024", MSRV >= 1.85)
+├── Cargo.toml                 # Workspace root (edition = "2024", MSRV >= 1.89)
 ├── crates/
 │   ├── sumsync-model/         # Pure domain types, RelPath, policies, capabilities, DiffPlan, audit (ZERO I/O)
 │   ├── sumsync-engine/        # Pure 3-way diff planner, rename/ancestor/subtree passes, guards (ZERO I/O)

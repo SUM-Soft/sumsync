@@ -140,10 +140,10 @@ async fn collect_all_mem_file_bytes(ep: &MemoryEndpoint) -> Vec<(RelPath, Vec<u8
     let mut out = Vec::new();
     if let Ok(sumsync_storage::ScanResult::Full { snapshot, .. }) = ep.scan(None).await {
         for (p, e) in snapshot.entries {
-            if e.kind == EntryKind::File {
-                if let Some(bytes) = read_mem_file(ep, &p).await {
-                    out.push((p, bytes));
-                }
+            if e.kind == EntryKind::File
+                && let Some(bytes) = read_mem_file(ep, &p).await
+            {
+                out.push((p, bytes));
             }
         }
     }

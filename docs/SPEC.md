@@ -49,7 +49,7 @@ To keep specifications maintainable as SumSync grows across `v0.1`–`v0.5`, nor
 
 ```text
 sumsync/                             # Public repository (MIT OR Apache-2.0)
-├── Cargo.toml                        # Workspace root (edition = "2024", MSRV >= 1.85)
+├── Cargo.toml                        # Workspace root (edition = "2024", MSRV >= 1.89)
 ├── LICENSE-MIT
 ├── LICENSE-APACHE
 ├── README.md
@@ -71,7 +71,7 @@ sumsync/                             # Public repository (MIT OR Apache-2.0)
 ```
 
 ### 2.2 Strict Dependency DAG (Enforced by Code Review & CI)
-- `sumsync-model` depends ONLY on: `serde`, `thiserror`, `unicode-normalization`, `icu_casemap` (official Unicode Consortium ICU4X full case folding, `no_std`, zero I/O, MSRV 1.85 compatible via Cargo resolver 3), `globset` (**NO** async runtime, **NO** I/O, **NO** `std::fs`).
+- `sumsync-model` depends ONLY on: `serde`, `thiserror`, `unicode-normalization`, `icu_casemap` (official Unicode Consortium ICU4X full case folding, `no_std`, zero I/O, MSRV 1.89 compatible via Cargo resolver 3), `globset` (**NO** async runtime, **NO** I/O, **NO** `std::fs`).
 - `sumsync-engine` depends ONLY on: `sumsync-model` (**NO** `tokio`, **NO** `std::fs`, **NO** network, **NO** SQLite).
 - `sumsync-storage` depends on: `sumsync-model`, `tokio`, `blake3`, `bytes`, `async-trait`, `filetime`, `secrecy` (for `ResumeContext`, plus a shared `SecretStore` trait implemented once for keyring + headless Argon2id/keyfile vault access).
 - `sumsync-state` depends on: `sumsync-model`, `rusqlite` (`bundled`), `serde_json`.

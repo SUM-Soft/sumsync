@@ -173,14 +173,11 @@ impl Sha256Hasher {
             }
         }
 
-        let mut chunks = input.chunks_exact(64);
-        for chunk in &mut chunks {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            Self::compress(&mut self.state, &block);
+        let (chunks, rem) = input.as_chunks::<64>();
+        for block in chunks {
+            Self::compress(&mut self.state, block);
         }
 
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buffer[..rem.len()].copy_from_slice(rem);
             self.buffer_len = rem.len();

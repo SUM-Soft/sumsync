@@ -146,13 +146,12 @@ fn order_actions(state: &PlannerState<'_>) -> Vec<OpId> {
     let mut stage1_followups: HashMap<OpId, Vec<OpId>> = HashMap::new();
     let mut consumed_stage1_followups: BTreeSet<OpId> = BTreeSet::new();
     for (&op_id, action) in &state.ops {
-        if matches!(action, Action::Copy { .. } | Action::CreateSymlink { .. }) {
-            if let Some(gid) = action.action_group_id() {
-                if let Some(&root_op_id) = stage1_roots_by_group.get(gid) {
-                    stage1_followups.entry(root_op_id).or_default().push(op_id);
-                    consumed_stage1_followups.insert(op_id);
-                }
-            }
+        if matches!(action, Action::Copy { .. } | Action::CreateSymlink { .. })
+            && let Some(gid) = action.action_group_id()
+            && let Some(&root_op_id) = stage1_roots_by_group.get(gid)
+        {
+            stage1_followups.entry(root_op_id).or_default().push(op_id);
+            consumed_stage1_followups.insert(op_id);
         }
     }
 
@@ -544,11 +543,11 @@ fn topo_sort_stage2(state: &PlannerState<'_>, side: Side, op_ids: &[OpId]) -> Ve
                             add_edge(u, idx);
                         }
                     }
-                    if case_insensitive {
-                        if let Some(movers) = move_from_by_fold.get(&caps.case_fold(&anc)) {
-                            for &u in movers {
-                                add_edge(u, idx);
-                            }
+                    if case_insensitive
+                        && let Some(movers) = move_from_by_fold.get(&caps.case_fold(&anc))
+                    {
+                        for &u in movers {
+                            add_edge(u, idx);
                         }
                     }
                 }
@@ -558,11 +557,11 @@ fn topo_sort_stage2(state: &PlannerState<'_>, side: Side, op_ids: &[OpId]) -> Ve
                         add_edge(u, idx);
                     }
                 }
-                if case_insensitive {
-                    if let Some(movers) = move_from_by_fold.get(&caps.case_fold(path)) {
-                        for &u in movers {
-                            add_edge(u, idx);
-                        }
+                if case_insensitive
+                    && let Some(movers) = move_from_by_fold.get(&caps.case_fold(path))
+                {
+                    for &u in movers {
+                        add_edge(u, idx);
                     }
                 }
             }
@@ -579,11 +578,11 @@ fn topo_sort_stage2(state: &PlannerState<'_>, side: Side, op_ids: &[OpId]) -> Ve
                             add_edge(u, idx);
                         }
                     }
-                    if case_insensitive {
-                        if let Some(movers) = move_from_by_fold.get(&caps.case_fold(&anc)) {
-                            for &u in movers {
-                                add_edge(u, idx);
-                            }
+                    if case_insensitive
+                        && let Some(movers) = move_from_by_fold.get(&caps.case_fold(&anc))
+                    {
+                        for &u in movers {
+                            add_edge(u, idx);
                         }
                     }
                 }
@@ -599,20 +598,19 @@ fn topo_sort_stage2(state: &PlannerState<'_>, side: Side, op_ids: &[OpId]) -> Ve
                         add_edge(u, idx);
                     }
                 }
-                if case_insensitive {
-                    if let Some(movers) = move_from_by_fold.get(&caps.case_fold(to)) {
-                        for &u in movers {
-                            add_edge(u, idx);
-                        }
+                if case_insensitive && let Some(movers) = move_from_by_fold.get(&caps.case_fold(to))
+                {
+                    for &u in movers {
+                        add_edge(u, idx);
                     }
                 }
                 // A `Move` whose source is absent from the target snapshot (e.g. the
                 // completion leg of a §6.7.2 swap evacuation via `.sumsync.swap.*`) must
                 // wait for the `Move` that creates that exact source path first.
-                if state.entry_on(side, from).is_none() {
-                    if let Some(&u) = move_to_by_path.get(from) {
-                        add_edge(u, idx);
-                    }
+                if state.entry_on(side, from).is_none()
+                    && let Some(&u) = move_to_by_path.get(from)
+                {
+                    add_edge(u, idx);
                 }
             }
             _ => {}

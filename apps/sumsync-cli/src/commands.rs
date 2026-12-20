@@ -469,10 +469,10 @@ async fn cmd_job_update(
         ));
     }
 
-    if let Some(ref new_name) = args.name {
-        if new_name.trim().is_empty() {
-            return Err(CliError::Usage("job name must not be empty".to_owned()));
-        }
+    if let Some(ref new_name) = args.name
+        && new_name.trim().is_empty()
+    {
+        return Err(CliError::Usage("job name must not be empty".to_owned()));
     }
 
     let parsed_versioning = args

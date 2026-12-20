@@ -240,27 +240,27 @@ impl StorageEndpoint for ResumableCipherEndpoint {
             if n == 0 {
                 break;
             }
-            if let Some(limit) = fail_limit {
-                if streamed_this_call.saturating_add(n as u64) >= limit {
-                    let take = usize::try_from(limit.saturating_sub(streamed_this_call))
-                        .unwrap_or(0)
-                        .min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                    self.sessions
-                        .lock()
-                        .unwrap()
-                        .insert(url_key.clone(), buf.clone());
-                    on_checkpoint
-                        .call(ResumeContext {
-                            upload_session_url: session_url.clone(),
-                            bytes_transferred: buf.len() as u64,
-                            session_expires_ms: self.session_expires_ms,
-                        })
-                        .await?;
-                    return Err(StorageError::Transient(format!(
-                        "simulated mid-stream drop after {limit} bytes"
-                    )));
-                }
+            if let Some(limit) = fail_limit
+                && streamed_this_call.saturating_add(n as u64) >= limit
+            {
+                let take = usize::try_from(limit.saturating_sub(streamed_this_call))
+                    .unwrap_or(0)
+                    .min(n);
+                buf.extend_from_slice(&chunk[..take]);
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .insert(url_key.clone(), buf.clone());
+                on_checkpoint
+                    .call(ResumeContext {
+                        upload_session_url: session_url.clone(),
+                        bytes_transferred: buf.len() as u64,
+                        session_expires_ms: self.session_expires_ms,
+                    })
+                    .await?;
+                return Err(StorageError::Transient(format!(
+                    "simulated mid-stream drop after {limit} bytes"
+                )));
             }
             buf.extend_from_slice(&chunk[..n]);
             streamed_this_call = streamed_this_call.saturating_add(n as u64);

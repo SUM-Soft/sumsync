@@ -1,7 +1,7 @@
 //! Pure-Rust SSH/SFTP connection establishment, authentication, and the bounded, reconnecting
 //! session pool for [`crate::sftp::SftpEndpoint`] (`docs/specs/remote.md` §8.4.1).
 //!
-//! Builds on `russh 0.55` (pure-Rust SSH transport with the `ring` + `rsa` features — zero
+//! Builds on `russh 0.66` (pure-Rust SSH transport with the `ring` backend — zero
 //! `aws-lc-sys`/`libssh2-sys`/OpenSSL) and `russh-sftp 3.0` (`RawSftpSession` over the SFTP
 //! subsystem channel). Each pooled session owns one authenticated `russh` `Handle` plus one
 //! `RawSftpSession`; the pool is bounded by `max_concurrency` and transparently reconnects when
@@ -14,9 +14,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::ssh_key::PublicKey;
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, load_secret_key};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Packet, StatusCode};
@@ -87,14 +87,14 @@ impl russh::client::Handler for SftpClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         // Run the (small but blocking) `known_hosts` file I/O on the blocking pool so the SSH
         // session event loop is never stalled by host-key verification.
         let verifier = self.verifier.clone();
         let host = self.host.clone();
         let port = self.port;
-        let key = server_public_key.clone();
+        let key = server_public_key.public_key();
         tokio::task::spawn_blocking(move || {
             verifier
                 .verify(&host, port, &key)
@@ -344,22 +344,40 @@ where
     }
 
     let mut last_failure = None;
-    for pubkey in identities {
-        let candidates = if pubkey.algorithm().is_rsa() {
+    for identity in identities {
+        let is_rsa = match &identity {
+            AgentIdentity::PublicKey { key, .. } => key.algorithm().is_rsa(),
+            AgentIdentity::Certificate { certificate, .. } => certificate.algorithm().is_rsa(),
+        };
+        let candidates = if is_rsa {
             rsa_hash_candidates(handle).await
         } else {
             vec![None]
         };
         for hash_alg in candidates {
-            match handle
-                .authenticate_publickey_with(
-                    spec.username.clone(),
-                    pubkey.clone(),
-                    hash_alg,
-                    &mut agent,
-                )
-                .await
-            {
+            let auth_result = match &identity {
+                AgentIdentity::PublicKey { key, .. } => {
+                    handle
+                        .authenticate_publickey_with(
+                            spec.username.clone(),
+                            key.clone(),
+                            hash_alg,
+                            &mut agent,
+                        )
+                        .await
+                }
+                AgentIdentity::Certificate { certificate, .. } => {
+                    handle
+                        .authenticate_certificate_with(
+                            spec.username.clone(),
+                            certificate.clone(),
+                            hash_alg,
+                            &mut agent,
+                        )
+                        .await
+                }
+            };
+            match auth_result {
                 Ok(result) if result.success() => return Ok(()),
                 Ok(_) => {
                     last_failure = Some(StorageError::PermissionDenied(format!(

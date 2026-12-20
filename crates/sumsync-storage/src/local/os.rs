@@ -1445,10 +1445,10 @@ mod imp {
         if fid == 0 {
             return None;
         }
-        if let Some(root_vol) = platform.root_volume_serial {
-            if vol != root_vol {
-                return None;
-            }
+        if let Some(root_vol) = platform.root_volume_serial
+            && vol != root_vol
+        {
+            return None;
         }
         Some(format!("{fid:032x}"))
     }
@@ -1468,10 +1468,10 @@ mod imp {
         if meta.file_type().is_symlink() {
             return true;
         }
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            if let Ok(Some(tag)) = query_reparse_tag(path) {
-                return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
-            }
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && let Ok(Some(tag)) = query_reparse_tag(path)
+        {
+            return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
         }
         false
     }
@@ -1674,10 +1674,10 @@ mod imp {
     fn is_path_locked_by_another_handle(path: &Path) -> bool {
         let ext = to_extended_path(path);
         // A read-only attribute causes genuine PermissionDenied, not a process lock.
-        if let Ok(meta) = fs::symlink_metadata(&ext) {
-            if meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
-                return false;
-            }
+        if let Ok(meta) = fs::symlink_metadata(&ext)
+            && meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0
+        {
+            return false;
         }
         let wide = encode_wide_nul(&ext);
         // SAFETY: `wide` is NUL-terminated UTF-16; probing `DELETE` access with share_mode = 0

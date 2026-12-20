@@ -489,16 +489,14 @@ fn probe_segment_read_dir(
         if entry_nfc == nfc_seg {
             let raw_owned = raw_str.to_owned();
             nfc_matches.push((os_name, raw_owned));
-        } else if check_case && exclude_raw_for_case != Some(os_name.as_os_str()) {
-            if let (Some(target_rel), Some(t_fold)) = (&target_seg_rel, &target_folded) {
-                if let Ok(existing_rel) = RelPath::from_segments([entry_nfc.as_str()]) {
-                    if existing_rel != *target_rel
-                        && capabilities.case_fold(&existing_rel) == *t_fold
-                    {
-                        case_collision = true;
-                    }
-                }
-            }
+        } else if check_case
+            && exclude_raw_for_case != Some(os_name.as_os_str())
+            && let (Some(target_rel), Some(t_fold)) = (&target_seg_rel, &target_folded)
+            && let Ok(existing_rel) = RelPath::from_segments([entry_nfc.as_str()])
+            && existing_rel != *target_rel
+            && capabilities.case_fold(&existing_rel) == *t_fold
+        {
+            case_collision = true;
         }
     }
 
