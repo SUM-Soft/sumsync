@@ -1,0 +1,1057 @@
+//! In-process, filesystem-backed SFTP v3 server for SumSync integration tests
+//! (`docs/specs/remote.md` §8.5). Built on `russh 0.55` (pure-Rust SSH server) +
+//! `russh-sftp 3.0` (`russh_sftp::server`), serving a local temporary directory as the SFTP root.
+//!
+//! This is test infrastructure modelled on `sumsync-onedrive::mock` (the stateful Graph mock):
+//! it lets the `sumsync-remote` and `sumsync-runner` test suites exercise the real SFTP protocol
+//! end-to-end — strict `known_hosts` verification, dynamic `posix-rename@openssh.com` atomicity
+//! probing, case-sensitivity probing, streaming writes, conditional mutations, and Local <-> SFTP
+//! sync invariants (**I1**-**I4**, **I6**, **I8**, **I10**-**I12**) — on Windows, Linux, and macOS
+//! without shelling out to an external `sshd`.
+//!
+//! The server accepts every username and accepts both password and public-key authentication
+//! (tests configure `known_hosts` / agent / password auth explicitly). `advertise_posix_rename`
+//! toggles whether `posix-rename@openssh.com` is advertised during `SSH_FXP_VERSION`, so the same
+//! harness exercises both the atomic-rename and the forced non-atomic fallback paths.
+//!
+//! Deterministic fault/mode hooks (all cross-platform: Windows, Linux, macOS):
+//! - [`TestSftpServer::add_unreadable_dir`]: configured relative paths deny `opendir` with
+//!   `StatusCode::PermissionDenied` (**I10** subtree-barrier testing).
+//! - [`TestSftpServer::faults`]: [`MockFaults`] arms a rename outage and/or a mid-stream write
+//!   drop (fail-on-rename / fail-after-N-writes) for **I3** / **I4** crash + mid-stream tests.
+//! - [`TestSftpServer::set_case_insensitive`]: case-insensitive path resolution (**I6** dynamic
+//!   `probe_root()` + `CaseCollision` testing on Linux and Windows alike).
+//! - [`TestSftpServer::inject_raw_sibling_names`]: raw/non-NFC listing-name injection so NFC
+//!   collision pairs round-trip deterministically even on host filesystems that normalize or
+//!   alias variant names (macOS APFS).
+//! - [`TestSftpServer::read_count`] / [`TestSftpServer::write_count`]: request counters proving
+//!   `StreamHash` writes never re-read the staged temp.
+//!
+//! The `russh` / `russh-sftp` server handler traits are RPITIT (they return `impl Future`), so
+//! their synchronous filesystem hooks are necessarily written as `async fn`; the resulting
+//! `unused_async_trait_impl` warning is a structural false positive here and is allowed
+//! module-wide.
+#![allow(clippy::unused_async_trait_impl)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use russh::keys::ssh_key::{PrivateKey, PublicKey};
+use russh::server::{Auth, Msg, Session};
+use russh::{Channel, ChannelId};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+/// Throwaway ed25519 host key (OpenSSH PEM) generated ONLY for these tests — not a real
+/// credential. The matching public key is what clients must pin in `known_hosts`.
+const TEST_HOST_KEY_OPENSSH_PEM: &str = r"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACASxvb9xAxb3JEDhyf0GTI4sYeH5OmvmEetStqOsXswrQAAAJgCg9j9AoPY
+/QAAAAtzc2gtZWQyNTUxOQAAACASxvb9xAxb3JEDhyf0GTI4sYeH5OmvmEetStqOsXswrQ
+AAAECkAL380MKMsBygz4A28YTXIJ37oxFyXyGWlsUWp0pe/xLG9v3EDFvckQOHJ/QZMjix
+h4fk6a+YR61K2o6xezCtAAAAEGhvc3Rfa2V5QGV4YW1wbGUBAgMEBQ==
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// `posix-rename@openssh.com` extension name (mirrors the client encoder; no flags on the wire).
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
+
+/// Test-only fault-injection knobs shared by every session of a [`TestSftpServer`], making
+/// crash / mid-stream-drop (**I3** / **I4**) scenarios deterministic on Windows, Linux, and
+/// macOS. All counters are atomic so tests can arm/disarm faults while the server is live.
+#[derive(Debug, Default)]
+pub struct MockFaults {
+    /// When armed, every `RENAME` / `posix-rename@openssh.com` request fails with
+    /// `StatusCode::Failure` (simulating a server-side rename outage).
+    fail_rename: AtomicBool,
+    /// When non-zero, the Nth `WRITE` request after arming (1-based) AND every subsequent write
+    /// fail with `StatusCode::Failure` until disarmed — a deterministic mid-stream upload drop
+    /// that survives executor transient retries. `0` = disabled.
+    fail_write_on_nth: AtomicUsize,
+    /// WRITE ordinal counter, RESET on every `arm_fail_write_on_nth` so the armed Nth write is
+    /// deterministic regardless of prior server traffic (e.g. `probe_root` case-probe writes).
+    write_ordinal: AtomicUsize,
+}
+
+impl MockFaults {
+    /// Arms `fail_rename`: every rename/posix-rename request fails until disarmed.
+    pub fn arm_fail_rename(&self) {
+        self.fail_rename.store(true, Ordering::SeqCst);
+    }
+
+    /// Disarms `fail_rename`.
+    pub fn disarm_fail_rename(&self) {
+        self.fail_rename.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether `fail_rename` is currently armed.
+    #[must_use]
+    pub fn fail_rename_armed(&self) -> bool {
+        self.fail_rename.load(Ordering::SeqCst)
+    }
+
+    /// Arms the mid-stream write drop: the `n`th `WRITE` request AFTER ARMING fails with
+    /// `StatusCode::Failure`, and EVERY subsequent write fails too while armed — so the armed
+    /// op fails deterministically even if the executor retries a transient failure (a one-shot
+    /// fault would let the retry succeed). The `n-1` writes before the armed write still land,
+    /// making this a true mid-stream drop (**I4**). Disarm with `disarm_fail_write`.
+    /// `n` must be `>= 1`.
+    pub fn arm_fail_write_on_nth(&self, n: usize) {
+        debug_assert!(n >= 1, "fail_write_on_nth must be >= 1");
+        self.fail_write_on_nth.store(n.max(1), Ordering::SeqCst);
+        self.write_ordinal.store(0, Ordering::SeqCst);
+    }
+
+    /// Disarms the write-drop fault.
+    pub fn disarm_fail_write(&self) {
+        self.fail_write_on_nth.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether a write-drop fault is armed.
+    #[must_use]
+    pub fn fail_write_armed(&self) -> bool {
+        self.fail_write_on_nth.load(Ordering::SeqCst) != 0
+    }
+
+    /// Called by the handler for every `WRITE` request: returns `true` when this write must
+    /// fail (the armed Nth write since arming AND every write after it, until disarmed),
+    /// `false` otherwise.
+    fn should_fail_write(&self) -> bool {
+        let nth = self.fail_write_on_nth.load(Ordering::SeqCst);
+        if nth == 0 {
+            return false;
+        }
+        let ordinal = self.write_ordinal.fetch_add(1, Ordering::SeqCst) + 1;
+        ordinal >= nth
+    }
+}
+
+/// Mutable + observable server state shared (via `Arc`) by every spawned session handler, so
+/// tests can configure and observe the server across connections.
+#[derive(Debug)]
+struct ServerShared {
+    /// Whether `posix-rename@openssh.com` is advertised (immutable after `start`).
+    advertise_posix_rename: bool,
+    /// Case-insensitive path resolution mode (**I6**): every path segment resolves to the
+    /// actual on-disk sibling name under a case-insensitive match, mirroring Win32/macOS
+    /// case-insensitive path resolution deterministically on every host OS.
+    case_insensitive: AtomicBool,
+    /// Relative paths (from the served root) whose `opendir` must fail with
+    /// `StatusCode::PermissionDenied` (unreadable-subtree barrier, **I10**).
+    unreadable_dirs: StdMutex<Vec<PathBuf>>,
+    /// Extra raw `readdir` listing names per served directory (keyed by the local directory
+    /// path), used to seed NFC-collision pairs deterministically on host filesystems that
+    /// normalize or alias variant names (e.g. macOS APFS). Listing-only: colliding siblings
+    /// are omitted by `scan()` before any `lstat`, so dummy attrs never leave the listing.
+    raw_sibling_overlay: StdMutex<HashMap<PathBuf, Vec<String>>>,
+    /// Fault-injection knobs (see [`MockFaults`]).
+    faults: MockFaults,
+    /// Observability: total `READ` requests served (proves `StreamHash` never re-reads).
+    reads: AtomicUsize,
+    /// Observability: total `WRITE` requests served.
+    writes: AtomicUsize,
+}
+
+impl ServerShared {
+    fn new(advertise_posix_rename: bool) -> Self {
+        Self {
+            advertise_posix_rename,
+            case_insensitive: AtomicBool::new(false),
+            unreadable_dirs: StdMutex::new(Vec::new()),
+            raw_sibling_overlay: StdMutex::new(HashMap::new()),
+            faults: MockFaults::default(),
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Translates an SFTP path to a local path under the served root (chroot-clamped),
+    /// optionally resolving segments case-insensitively against existing siblings.
+    fn translate(&self, root: &Path, sftp_path: &str) -> PathBuf {
+        let case_insensitive = self.case_insensitive.load(Ordering::SeqCst);
+        let mut path = root.to_path_buf();
+        for segment in sftp_path.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    // Clamp at the root (never escape the served directory).
+                    if path.parent().is_some_and(|parent| parent.starts_with(root)) {
+                        path.pop();
+                    }
+                }
+                other => {
+                    if case_insensitive {
+                        let resolved = resolve_case_insensitive_sibling(&path, other);
+                        path.push(resolved);
+                    } else {
+                        path.push(other);
+                    }
+                }
+            }
+        }
+        path
+    }
+
+    /// Whether `local` (under the root) is configured as an unreadable directory (**I10**).
+    fn is_unreadable(&self, root: &Path, local: &Path) -> bool {
+        let Some(rel) = local.strip_prefix(root).ok().map(Path::to_path_buf) else {
+            return false;
+        };
+        let Ok(dirs) = self.unreadable_dirs.lock() else {
+            return false;
+        };
+        dirs.iter().any(|dir| dir == &rel)
+    }
+
+    /// Extra raw listing names injected for `local` (empty when none were injected).
+    fn overlay_names(&self, local: &Path) -> Vec<String> {
+        self.raw_sibling_overlay
+            .lock()
+            .map(|overlay| overlay.get(local).cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+}
+
+/// Resolves `name` against the real children of `dir`, returning the actual on-disk name when
+/// a case-insensitive match exists (mirroring Win32/macOS case-insensitive path resolution);
+/// otherwise `name` verbatim (new-entry creation keeps the caller's case). ASCII folding is
+/// sufficient and deterministic for the mock's test corpus.
+fn resolve_case_insensitive_sibling(dir: &Path, name: &str) -> String {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return name.to_owned();
+    };
+    for entry in read_dir.flatten() {
+        let existing = entry.file_name().to_string_lossy().into_owned();
+        if existing.eq_ignore_ascii_case(name) {
+            return existing;
+        }
+    }
+    name.to_owned()
+}
+
+/// A running in-process SFTP server bound to an ephemeral loopback port, serving `root`.
+pub struct TestSftpServer {
+    port: u16,
+    root: PathBuf,
+    host_key: PrivateKey,
+    shared: Arc<ServerShared>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestSftpServer {
+    /// Binds an ephemeral loopback port and spawns the SSH + SFTP server serving `root`.
+    ///
+    /// When `advertise_posix_rename` is `true`, the SFTP `SSH_FXP_VERSION` response advertises
+    /// `posix-rename@openssh.com` (atomic rename); otherwise the server runs in legacy non-atomic
+    /// mode so clients exercise the non-atomic fallback path.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] when the listener cannot be bound or the embedded host key cannot be
+    /// parsed.
+    pub async fn start(root: PathBuf, advertise_posix_rename: bool) -> io::Result<Self> {
+        fs::create_dir_all(&root)?;
+        let host_key = PrivateKey::from_openssh(TEST_HOST_KEY_OPENSSH_PEM)
+            .map_err(|err| io::Error::other(format!("test host key parse failed: {err}")))?;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+
+        let config = Arc::new(russh::server::Config {
+            auth_rejection_time: std::time::Duration::from_millis(0),
+            auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+            keys: vec![host_key.clone()],
+            ..russh::server::Config::default()
+        });
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let shared = Arc::new(ServerShared::new(advertise_posix_rename));
+        let root_for_task = root.clone();
+        let shared_for_task = Arc::clone(&shared);
+        let task = tokio::spawn(async move {
+            run_accept_loop(
+                listener,
+                config,
+                root_for_task,
+                shared_for_task,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        Ok(Self {
+            port,
+            root,
+            host_key,
+            shared,
+            shutdown_tx,
+            task,
+        })
+    }
+
+    /// The loopback port the server is bound to.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The loopback host clients connect to.
+    #[must_use]
+    pub const fn host(&self) -> &'static str {
+        "127.0.0.1"
+    }
+
+    /// The served root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether `posix-rename@openssh.com` is advertised.
+    #[must_use]
+    pub fn advertises_posix_rename(&self) -> bool {
+        self.shared.advertise_posix_rename
+    }
+
+    /// The server host key's OpenSSH public-key line (for `known_hosts` pinning).
+    pub fn host_key_public_openssh(&self) -> String {
+        self.host_key
+            .public_key()
+            .to_openssh()
+            .unwrap_or_else(|_| String::new())
+    }
+
+    /// The server host key's public [`PublicKey`].
+    #[must_use]
+    pub fn host_key_public(&self) -> PublicKey {
+        self.host_key.public_key().clone()
+    }
+
+    /// The shared fault-injection knobs (rename outage / mid-stream write drop, **I3**/**I4**).
+    #[must_use]
+    pub fn faults(&self) -> &MockFaults {
+        &self.shared.faults
+    }
+
+    /// Enables/disables case-insensitive path resolution (**I6**): every path segment resolves
+    /// to the actual on-disk sibling name under a case-insensitive match, deterministically on
+    /// every host OS (Linux/macOS/Windows alike).
+    pub fn set_case_insensitive(&self, enabled: bool) {
+        self.shared
+            .case_insensitive
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Whether case-insensitive path resolution is enabled.
+    #[must_use]
+    pub fn case_insensitive(&self) -> bool {
+        self.shared.case_insensitive.load(Ordering::SeqCst)
+    }
+
+    /// Configures `rel` (a path relative to the served root, e.g. `"locked"`) as an unreadable
+    /// directory: `opendir` on it (and therefore its listing) fails with
+    /// `StatusCode::PermissionDenied` (**I10** subtree-barrier testing).
+    pub fn add_unreadable_dir(&self, rel: &str) {
+        let mut dirs = self
+            .shared
+            .unreadable_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normalized = PathBuf::from(rel);
+        if !dirs.contains(&normalized) {
+            dirs.push(normalized);
+        }
+    }
+
+    /// Injects extra raw `readdir` listing names for the served directory `dir_rel` (relative to
+    /// the root), so NFC-collision pairs (e.g. an NFD + an NFC sibling) can be seeded
+    /// deterministically on host filesystems that normalize or alias variant names. The names
+    /// are listing-only (dummy attrs): `scan()` omits colliding siblings before any `lstat`, so
+    /// they are never opened, stat-ed, or mutated.
+    pub fn inject_raw_sibling_names(&self, dir_rel: &str, names: Vec<String>) {
+        let dir = self.root.join(dir_rel);
+        let mut overlay = self
+            .shared
+            .raw_sibling_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        overlay.entry(dir).or_default().extend(names);
+    }
+
+    /// Total `READ` requests served so far (observability: proves a `StreamHash` write never
+    /// re-downloads the staged temp).
+    #[must_use]
+    pub fn read_count(&self) -> usize {
+        self.shared.reads.load(Ordering::SeqCst)
+    }
+
+    /// Total `WRITE` requests served so far.
+    #[must_use]
+    pub fn write_count(&self) -> usize {
+        self.shared.writes.load(Ordering::SeqCst)
+    }
+
+    /// Requests a graceful shutdown of the accept loop and aborts the spawned task. [`Drop`]
+    /// also signals shutdown as a safety net, so the task never outlives the server handle.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.task.abort();
+    }
+}
+
+impl fmt::Debug for TestSftpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestSftpServer")
+            .field("port", &self.port)
+            .field("root", &self.root)
+            .field(
+                "advertise_posix_rename",
+                &self.shared.advertise_posix_rename,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TestSftpServer {
+    fn drop(&mut self) {
+        // Best-effort: signal shutdown so the accept loop stops even if `shutdown()` was not called.
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Accept loop: spawns a background SSH session per accepted connection via `russh::server::run_stream`.
+async fn run_accept_loop(
+    listener: TcpListener,
+    config: Arc<russh::server::Config>,
+    root: PathBuf,
+    shared: Arc<ServerShared>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((socket, _peer)) => {
+                        let config = config.clone();
+                        let root = root.clone();
+                        let shared = Arc::clone(&shared);
+                        tokio::spawn(async move {
+                            let handler = SftpSessionHandler {
+                                root,
+                                shared,
+                                channels: Arc::new(Mutex::new(HashMap::new())),
+                            };
+                            if let Err(err) =
+                                russh::server::run_stream(config, socket, handler).await
+                            {
+                                eprintln!("sumsync test SFTP session error: {err:?}");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("sumsync test SFTP accept error: {err}");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// SSH session handler (auth + channel + SFTP subsystem)
+// ============================================================================
+
+#[derive(Clone)]
+struct SftpSessionHandler {
+    root: PathBuf,
+    shared: Arc<ServerShared>,
+    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+}
+
+impl russh::server::Handler for SftpSessionHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _public_key: &PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.channels.lock().await.insert(channel.id(), channel);
+        Ok(true)
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+        let channel = {
+            let mut channels = self.channels.lock().await;
+            channels.remove(&channel_id)
+        };
+        let Some(channel) = channel else {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+        session.channel_success(channel_id)?;
+        let sftp_handler = SftpFileHandler {
+            root: self.root.clone(),
+            shared: Arc::clone(&self.shared),
+            handles: HashMap::new(),
+            next_handle: 1,
+        };
+        // `russh_sftp::server::run` spawns the SFTP request loop on the channel stream.
+        russh_sftp::server::run(channel.into_stream(), sftp_handler).await;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Filesystem-backed SFTP file handler
+// ============================================================================
+
+enum HandleKind {
+    File(fs::File),
+    Dir {
+        entries: Vec<(String, FileAttributes)>,
+        cursor: usize,
+    },
+}
+
+struct SftpFileHandler {
+    root: PathBuf,
+    shared: Arc<ServerShared>,
+    handles: HashMap<String, HandleKind>,
+    next_handle: u64,
+}
+
+impl SftpFileHandler {
+    /// Translates an SFTP path (absolute or relative) to a local path under the served root,
+    /// clamping any `..` traversal at the root so the server is effectively chroot-ed.
+    fn translate(&self, sftp_path: &str) -> PathBuf {
+        self.shared.translate(&self.root, sftp_path)
+    }
+
+    fn next_handle_str(&mut self) -> String {
+        let id = self.next_handle;
+        self.next_handle += 1;
+        format!("h{id}")
+    }
+}
+
+fn ok_status(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".to_owned(),
+        language_tag: "en-US".to_owned(),
+    }
+}
+
+fn err_status(id: u32, code: StatusCode) -> Status {
+    Status {
+        id,
+        status_code: code,
+        error_message: code.to_string(),
+        language_tag: "en-US".to_owned(),
+    }
+}
+
+/// Builds the `REALPATH` reply carrying a single canonicalized filename.
+fn realpath_name_reply(id: u32, canonical: &Path) -> Name {
+    Name {
+        id,
+        files: vec![File {
+            filename: canonical.to_string_lossy().into_owned(),
+            longname: String::new(),
+            attrs: FileAttributes::dummy(),
+        }],
+    }
+}
+
+/// Builds [`FileAttributes`] from local metadata (type bits + size + 1s-granularity mtime/atime).
+fn attrs_from_metadata(local: &Path, meta: &fs::Metadata, is_symlink: bool) -> FileAttributes {
+    let mtime = meta.modified().ok().and_then(unix_secs);
+    let atime = meta.accessed().ok().and_then(unix_secs);
+    // SFTP `permissions` carries the file-type bits (`FileAttributes::file_type()` reads them
+    // back) OR-ed with the rwx/sticky bits.
+    let type_bit = if is_symlink {
+        0xA000
+    } else if meta.is_dir() {
+        0x4000
+    } else {
+        0x8000
+    };
+    let attrs = FileAttributes {
+        size: Some(meta.len()),
+        mtime,
+        atime,
+        permissions: Some(permission_bits(meta, is_symlink) | type_bit),
+        ..FileAttributes::default()
+    };
+    let _ = local;
+    attrs
+}
+
+fn unix_secs(time: std::time::SystemTime) -> Option<u32> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())
+}
+
+#[cfg(unix)]
+fn permission_bits(meta: &fs::Metadata, _is_symlink: bool) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    // `PermissionsExt::mode()` already returns `mode_t` (a `u32` on all supported Unix targets).
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn permission_bits(meta: &fs::Metadata, is_symlink: bool) -> u32 {
+    if is_symlink {
+        0o777
+    } else if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o666
+    }
+}
+
+impl russh_sftp::server::Handler for SftpFileHandler {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        let mut version = Version::new();
+        if self.shared.advertise_posix_rename {
+            version
+                .extensions
+                .insert(POSIX_RENAME.to_owned(), "1".to_owned());
+        }
+        Ok(version)
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let local = self.translate(&filename);
+        let mut options = fs::OpenOptions::new();
+        options.read(pflags.contains(OpenFlags::READ));
+        options.write(pflags.contains(OpenFlags::WRITE));
+        options.append(pflags.contains(OpenFlags::APPEND));
+        if pflags.contains(OpenFlags::EXCLUDE) {
+            options.create_new(true);
+        } else if pflags.contains(OpenFlags::CREATE) {
+            options.create(true);
+        }
+        if pflags.contains(OpenFlags::TRUNCATE) {
+            options.truncate(true);
+        }
+        // A read-only open must not require write access; default to read when no write flags set.
+        if !options_requested_write(pflags) {
+            options.read(true);
+        }
+        let file = options.open(&local).map_err(|err| map_io_to_status(&err))?;
+        let handle = self.next_handle_str();
+        self.handles.insert(handle.clone(), HandleKind::File(file));
+        Ok(Handle {
+            id,
+            handle: handle.clone(),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        self.handles.remove(&handle);
+        Ok(ok_status(id))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        self.shared.reads.fetch_add(1, Ordering::SeqCst);
+        let Some(HandleKind::File(file)) = self.handles.get_mut(&handle) else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        let mut data = vec![0u8; len as usize];
+        let mut filled = 0usize;
+        while filled < data.len() {
+            match file.read(&mut data[filled..]) {
+                Ok(0) => break, // EOF
+                Ok(n) => filled += n,
+                Err(_) => return Err(StatusCode::Failure),
+            }
+        }
+        if filled == 0 {
+            return Err(StatusCode::Eof);
+        }
+        data.truncate(filled);
+        Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        // Fault injection (**I4**): the armed Nth write (counted since arming) fails once —
+        // a deterministic mid-stream upload drop.
+        if self.shared.faults.should_fail_write() {
+            return Err(StatusCode::Failure);
+        }
+        self.shared.writes.fetch_add(1, Ordering::SeqCst);
+        let Some(HandleKind::File(file)) = self.handles.get_mut(&handle) else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        file.write_all(&data).map_err(|_| StatusCode::Failure)?;
+        file.flush().map_err(|_| StatusCode::Failure)?;
+        Ok(ok_status(id))
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let local = self.translate(&path);
+        let meta = fs::symlink_metadata(&local).map_err(|err| map_io_to_status(&err))?;
+        let is_symlink = local
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        Ok(Attrs {
+            id,
+            attrs: attrs_from_metadata(&local, &meta, is_symlink),
+        })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        let Some(HandleKind::File(file)) = self.handles.get(&handle) else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        let meta = file.metadata().map_err(|_| StatusCode::Failure)?;
+        let local = std::path::PathBuf::new();
+        Ok(Attrs {
+            id,
+            attrs: attrs_from_metadata(&local, &meta, false),
+        })
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let local = self.translate(&path);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&local)
+            .map_err(|err| map_io_to_status(&err))?;
+        if let Some(mtime) = attrs.mtime {
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime));
+            file.set_modified(modified)
+                .map_err(|_| StatusCode::Failure)?;
+        }
+        Ok(ok_status(id))
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let Some(HandleKind::File(file)) = self.handles.get_mut(&handle) else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        if let Some(mtime) = attrs.mtime {
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime));
+            file.set_modified(modified)
+                .map_err(|_| StatusCode::Failure)?;
+        }
+        Ok(ok_status(id))
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        let local = self.translate(&path);
+        // Fault injection (**I10**): configured unreadable directories deny listing.
+        if self.shared.is_unreadable(&self.root, &local) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let read_dir = fs::read_dir(&local).map_err(|err| map_io_to_status(&err))?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = entry.metadata() else { continue };
+            let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
+            entries.push((name, attrs_from_metadata(&local, &meta, is_symlink)));
+        }
+        // Test-only raw-name overlay: merge injected listing names (NFC-collision seeding) with
+        // dummy attrs — colliding siblings are omitted by `scan()` before any `lstat`, so these
+        // names are never stat-ed, opened, or mutated.
+        for name in self.shared.overlay_names(&local) {
+            entries.push((name, FileAttributes::dummy()));
+        }
+        let handle = self.next_handle_str();
+        self.handles
+            .insert(handle.clone(), HandleKind::Dir { entries, cursor: 0 });
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        let Some(HandleKind::Dir { entries, cursor }) = self.handles.get_mut(&handle) else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        if *cursor >= entries.len() {
+            return Err(StatusCode::Eof);
+        }
+        // Return the remaining entries in one batch, then EOF on the next call.
+        let batch: Vec<File> = entries[*cursor..]
+            .iter()
+            .map(|(name, attrs)| File::new(name.clone(), attrs.clone()))
+            .collect();
+        *cursor = entries.len();
+        Ok(Name { id, files: batch })
+    }
+
+    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        let local = self.translate(&filename);
+        fs::remove_file(&local).map_err(|err| map_io_to_status(&err))?;
+        Ok(ok_status(id))
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let local = self.translate(&path);
+        fs::create_dir(&local).map_err(|err| map_io_to_status(&err))?;
+        Ok(ok_status(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        let local = self.translate(&path);
+        fs::remove_dir(&local).map_err(|err| map_io_to_status(&err))?;
+        Ok(ok_status(id))
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let local = self.translate(&path);
+        // Fail-closed REALPATH (mirrors OpenSSH's `realpath(3)`-backed `process_realpath`,
+        // which answers `SSH2_FX_NO_SUCH_FILE` when the path cannot be canonicalized): an
+        // uncanonicalized reply must NEVER be echoed, because the client's containment
+        // guards (`follow_contained`) would then observe a non-canonical path that can
+        // falsely pass containment (issue #108). When the final component is missing but
+        // its parent canonicalizes, the resolved parent + the final name is returned (the
+        // newer OpenSSH `sftp_realpath()` behavior); otherwise `SSH2_FX_NO_SUCH_FILE`.
+        match fs::canonicalize(&local) {
+            Ok(canonical) => Ok(realpath_name_reply(id, &canonical)),
+            Err(_) => match (local.parent(), local.file_name()) {
+                (Some(parent), Some(leaf)) => match fs::canonicalize(parent) {
+                    Ok(canonical_parent) => {
+                        Ok(realpath_name_reply(id, &canonical_parent.join(leaf)))
+                    }
+                    Err(_) => Err(StatusCode::NoSuchFile),
+                },
+                _ => Err(StatusCode::NoSuchFile),
+            },
+        }
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let local = self.translate(&path);
+        let meta = fs::metadata(&local).map_err(|err| map_io_to_status(&err))?;
+        Ok(Attrs {
+            id,
+            attrs: attrs_from_metadata(&local, &meta, false),
+        })
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: String,
+        newpath: String,
+    ) -> Result<Status, Self::Error> {
+        // Fault injection (**I3**/**I4**): a simulated server-side rename outage.
+        if self.shared.faults.fail_rename_armed() {
+            return Err(StatusCode::Failure);
+        }
+        let from = self.translate(&oldpath);
+        let to = self.translate(&newpath);
+        // Standard SFTP v3 RENAME is no-clobber: fail when the destination exists.
+        if to.symlink_metadata().is_ok() {
+            return Err(StatusCode::Failure);
+        }
+        fs::rename(&from, &to).map_err(|err| map_io_to_status(&err))?;
+        Ok(ok_status(id))
+    }
+
+    async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let local = self.translate(&path);
+        let target = fs::read_link(&local).map_err(|err| map_io_to_status(&err))?;
+        Ok(Name {
+            id,
+            files: vec![File {
+                filename: target.to_string_lossy().into_owned(),
+                longname: String::new(),
+                attrs: FileAttributes::dummy(),
+            }],
+        })
+    }
+
+    async fn symlink(
+        &mut self,
+        id: u32,
+        linkpath: String,
+        targetpath: String,
+    ) -> Result<Status, Self::Error> {
+        // OpenSSH's SSH_FXP_SYMLINK carries (targetpath, linkpath) on the wire: the FIRST string
+        // is the raw symlink target (never translated under the chroot root, so relative targets
+        // survive), and the SECOND is the link to create. russh-sftp surfaces the wire strings as
+        // (linkpath, targetpath), so the raw target arrives in `linkpath` and the link to create
+        // in `targetpath`.
+        let raw_target = PathBuf::from(linkpath);
+        let link = self.translate(&targetpath);
+        create_symlink(&raw_target, &link).map_err(|err| map_io_to_status(&err))?;
+        Ok(ok_status(id))
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != POSIX_RENAME {
+            return Err(StatusCode::OpUnsupported);
+        }
+        // Fault injection (**I3**/**I4**): a simulated server-side rename outage.
+        if self.shared.faults.fail_rename_armed() {
+            return Ok(Packet::Status(err_status(id, StatusCode::Failure)));
+        }
+        // OpenSSH's posix-rename@openssh.com is a bare rename(2): `oldpath` + `newpath` only
+        // (NO flags), always atomically overwriting an existing destination, and it answers with
+        // SSH_FXP_STATUS (not ExtendedReply).
+        let (oldpath, newpath) = decode_posix_rename(&data).ok_or(StatusCode::BadMessage)?;
+        let from = self.translate(&oldpath);
+        let to = self.translate(&newpath);
+        if from.symlink_metadata().is_err() {
+            return Ok(Packet::Status(err_status(id, StatusCode::NoSuchFile)));
+        }
+        fs::rename(&from, &to).map_err(|err| map_io_to_status(&err))?;
+        Ok(Packet::Status(ok_status(id)))
+    }
+}
+
+fn options_requested_write(pflags: OpenFlags) -> bool {
+    pflags.contains(OpenFlags::WRITE) || pflags.contains(OpenFlags::APPEND)
+}
+
+fn map_io_to_status(err: &io::Error) -> StatusCode {
+    match err.kind() {
+        io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+        io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+        // `AlreadyExists` (no-clobber create) and every other failure map to the generic code.
+        _ => StatusCode::Failure,
+    }
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+    // Best effort: directory symlinks vs file symlinks; Windows may require privileges.
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_target: &Path, _link: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "symlinks unsupported on this platform",
+    ))
+}
+
+/// Decodes a `posix-rename@openssh.com` request body: `string oldpath`, `string newpath` (OpenSSH
+/// carries no flags). Returns `None` when the body is malformed.
+fn decode_posix_rename(data: &[u8]) -> Option<(String, String)> {
+    let mut pos = 0usize;
+    let oldpath = read_ssh_string(data, &mut pos)?;
+    let newpath = read_ssh_string(data, &mut pos)?;
+    Some((oldpath, newpath))
+}
+
+fn read_ssh_string(data: &[u8], pos: &mut usize) -> Option<String> {
+    if data.len() - *pos < 4 {
+        return None;
+    }
+    let len =
+        u32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as usize;
+    *pos += 4;
+    if data.len() - *pos < len {
+        return None;
+    }
+    let s = String::from_utf8(data[*pos..*pos + len].to_vec()).ok()?;
+    *pos += len;
+    Some(s)
+}

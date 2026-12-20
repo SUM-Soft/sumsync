@@ -1,0 +1,1906 @@
+//! [`StorageEndpoint`] implementation for [`SftpEndpoint`] (`docs/specs/remote.md` §8.3–§8.4.1).
+//!
+//! Covers root probing (dynamic case sensitivity **I6** + `posix-rename` atomicity §8.3.2), full
+//! recursive scanning (§8.3.3: NFC collisions, **I10** permission barriers, system-folder /
+//! reserved-temp skipping, `SymlinkPolicy`), streaming reads, streaming atomic / non-atomic
+//! writes (**I4**, **I12**), conditional mutations, temp hygiene, and on-demand hashing.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
+use sumsync_model::{
+    CaseFoldingMode, ContentHash, DirectoryPruneDecision, EndpointSnapshot, EntryKind,
+    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy,
+    VerifyPolicy,
+};
+use sumsync_storage::{
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ResumeContext, ScanOptions,
+    ScanResult, StorageEndpoint, StorageError, WriteReceipt,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::mpsc;
+
+use super::connect::{POSIX_RENAME_EXTENSION, SessionGuard, map_sftp_error};
+use super::{
+    SftpEndpoint, entry_from_attrs, validate_host_segment, verify_expected_state, write_state,
+};
+use crate::common::{is_system_scan_entry, normalize_sibling_names, probe_case_sensitivity};
+
+/// Streaming chunk size for uploads and downloads (bounded memory `<= 10 MiB` per worker;
+/// matches `LocalEndpoint`).
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// Bounded read-ahead chunk size for `read_stream` background pumping.
+const READER_CHUNK_SIZE: u32 = 64 * 1024;
+/// Bounded number of in-flight read chunks (memory budget: `READER_CHUNK_SIZE * READER_CAPACITY`).
+const READER_CAPACITY: usize = 8;
+
+// ============================================================================
+// Background SFTP read stream
+// ============================================================================
+
+/// [`AsyncRead`] adapter pumped by a background task that issues bounded SFTP `READ` requests into
+/// a bounded channel, so `read_stream` never buffers a whole file in RAM and `poll_read` never
+/// blocks an executor thread.
+struct SftpStreamReader {
+    rx: mpsc::Receiver<Result<Vec<u8>, StorageError>>,
+    buf: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl AsyncRead for SftpStreamReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if this.pos < this.buf.len() {
+                let available = this.buf.len() - this.pos;
+                let n = available.min(buf.remaining());
+                buf.put_slice(&this.buf[this.pos..this.pos + n]);
+                this.pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            if this.done {
+                return Poll::Ready(Ok(()));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    this.buf = chunk;
+                    this.pos = 0;
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.done = true;
+                    this.buf.clear();
+                    this.pos = 0;
+                    return Poll::Ready(Err(io::Error::other(err.to_string())));
+                }
+                Poll::Ready(None) => {
+                    // Sender dropped (clean EOF or the background pump finished).
+                    this.done = true;
+                    this.buf.clear();
+                    this.pos = 0;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Shared helpers
+// ============================================================================
+
+/// Verifies the SFTP root is reachable and is a directory (**I8**: never an empty snapshot on an
+/// unreachable / missing root).
+async fn verify_root_reachable(guard: &mut SessionGuard, root: &str) -> Result<(), StorageError> {
+    match guard.call_raw(|s| Box::pin(s.lstat(root.to_owned()))).await {
+        Ok(attrs) if matches!(attrs.attrs.file_type(), FileType::Dir) => Ok(()),
+        Ok(_) => Err(StorageError::RootUnavailable(format!(
+            "SFTP root '{root}' is not a directory"
+        ))),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            Err(StorageError::RootUnavailable(format!(
+                "SFTP root '{root}' does not exist or appears unmounted"
+            )))
+        }
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied => {
+            Err(StorageError::PermissionDenied(format!(
+                "SFTP root '{root}' is not accessible: {}",
+                status.error_message
+            )))
+        }
+        Err(err) => Err(map_sftp_error(&err)),
+    }
+}
+
+/// Resolves `remote` to its canonical absolute path via `REALPATH`.
+///
+/// FAILS CLOSED on a `REALPATH` error (including `NoSuchFile`, which real OpenSSH answers
+/// when the path cannot be canonicalized) and on an empty/whitespace reply: the containment
+/// guards (`follow_contained`) must NEVER observe an uncanonicalized or blank path —
+/// echoing the input on failure would let `<root>/../outside/missing`-style or
+/// vanished/dangling paths under an escaping symlink directory falsely pass containment
+/// (issue #108). Callers handle `Err` per contract: absent entries never reach the guard
+/// (`stat` returns `Ok(None)` from `lstat` first), and dangling symlinks under `Follow`
+/// record the raw entry (scan/stat) or fail closed (`read_stream`).
+async fn canonicalize_path(guard: &mut SessionGuard, remote: &str) -> Result<String, StorageError> {
+    let name = guard
+        .call(|s| Box::pin(s.realpath(remote.to_owned())))
+        .await?;
+    name.files
+        .first()
+        .map(|file| file.filename.clone())
+        // A blank filename is as unusable as an empty reply: reject it (issue #108).
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            StorageError::Permanent(format!("REALPATH returned an empty reply for '{remote}'"))
+        })
+}
+
+/// LSTATs `remote` and builds a [`FileEntry`] (populating `symlink_target` for symlinks), or
+/// `Ok(None)` when the entry is absent.
+async fn lstat_entry(
+    guard: &mut SessionGuard,
+    rel: &RelPath,
+    remote: &str,
+) -> Result<Option<FileEntry>, StorageError> {
+    match guard
+        .call_raw(|s| Box::pin(s.lstat(remote.to_owned())))
+        .await
+    {
+        Ok(attr_packet) => {
+            let mut entry = entry_from_attrs(rel.clone(), &attr_packet.attrs);
+            if entry.kind == EntryKind::Symlink {
+                if let Ok(target) = read_link(guard, remote).await {
+                    entry.symlink_target = Some(target);
+                }
+            }
+            Ok(Some(entry))
+        }
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(err) => Err(map_sftp_error(&err)),
+    }
+}
+
+async fn read_link(guard: &mut SessionGuard, remote: &str) -> Result<String, StorageError> {
+    guard
+        .call(|s| Box::pin(s.readlink(remote.to_owned())))
+        .await
+        .map(|name| {
+            name.files
+                .first()
+                .map_or_else(String::new, |file| file.filename.clone())
+        })
+}
+
+/// Lists a directory's raw entry names (opendir + readdir until EOF), closing the handle on every
+/// path. Used for case-collision sibling checks and temp cleanup.
+async fn list_dir_names(
+    guard: &mut SessionGuard,
+    remote: &str,
+) -> Result<Vec<String>, StorageError> {
+    let dir = match guard
+        .call_raw(|s| Box::pin(s.opendir(remote.to_owned())))
+        .await
+    {
+        Ok(dir) => dir,
+        Err(SftpError::Status(status))
+            if status.status_code == StatusCode::NoSuchFile
+                || status.status_code == StatusCode::PermissionDenied =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(map_sftp_error(&err)),
+    };
+    let handle = dir.handle;
+    let mut names = Vec::new();
+    let mut result = Ok(());
+    loop {
+        match guard
+            .call_raw(|s| Box::pin(s.readdir(handle.clone())))
+            .await
+        {
+            Ok(packet) => {
+                if packet.files.is_empty() {
+                    break;
+                }
+                for file in packet.files {
+                    if file.filename != "." && file.filename != ".." {
+                        names.push(file.filename);
+                    }
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
+            Err(err) => {
+                result = Err(map_sftp_error(&err));
+                break;
+            }
+        }
+    }
+    let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+    result?;
+    Ok(names)
+}
+
+/// Returns `true` when a case-colliding sibling (same case-fold under `capabilities.case_folding`,
+/// different raw name) exists in the parent directory of `target` — used to refuse no-clobber
+/// writes that would silently alias on case-insensitive servers. `exclude_file_name` skips one
+/// raw sibling name (the move source's own name for same-parent case-only renames, which must
+/// not self-block the destination check, issue #108).
+async fn case_collision_exists(
+    guard: &mut SessionGuard,
+    endpoint: &SftpEndpoint,
+    target: &RelPath,
+    capabilities: &sumsync_model::EndpointCapabilities,
+    exclude_file_name: Option<&str>,
+) -> Result<bool, StorageError> {
+    if capabilities.is_case_sensitive() {
+        return Ok(false);
+    }
+    let parent_remote = match target.parent() {
+        Some(parent) => endpoint.remote_path(&parent),
+        None => endpoint.remote_root(),
+    };
+    let target_key = RelPath::from_segments([target.file_name()])
+        .map(|seg| seg.case_folded_with(capabilities.case_folding))
+        .ok();
+    let Some(target_key) = target_key else {
+        return Ok(false);
+    };
+    let names = list_dir_names(guard, &parent_remote).await?;
+    Ok(names.iter().any(|name| {
+        if name == target.file_name() || Some(name.as_str()) == exclude_file_name {
+            return false;
+        }
+        RelPath::from_segments([name.as_str()])
+            .is_ok_and(|seg| seg.case_folded_with(capabilities.case_folding) == target_key)
+    }))
+}
+
+// ============================================================================
+// StorageEndpoint implementation
+// ============================================================================
+
+/// One iterative DFS frame of [`SftpEndpoint::scan_with_options`] under `SymlinkPolicy::Follow`:
+/// `Dir` expands a directory (carrying its canonical path for the ancestor stack); `Close`
+/// retires a frame's canonical path from the active ancestor stack once its whole subtree has
+/// been scanned (issue #108).
+enum ScanFrame {
+    Dir {
+        rel: Option<RelPath>,
+        opendir: String,
+        canonical: Option<String>,
+    },
+    Close(String),
+}
+
+#[async_trait]
+impl StorageEndpoint for SftpEndpoint {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn capabilities(&self) -> sumsync_model::EndpointCapabilities {
+        self.capabilities_snapshot()
+    }
+
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        let mut guard = self.acquire().await?;
+        let root = self.remote_root();
+        verify_root_reachable(&mut guard, &root).await?;
+        let canonical = canonicalize_path(&mut guard, &root).await?;
+        let posix_rename = guard.extensions().contains_key(POSIX_RENAME_EXTENSION);
+        drop(guard);
+
+        let fingerprint = if canonical.trim().is_empty() {
+            root.clone()
+        } else {
+            canonical
+        };
+        {
+            let mut state = write_state(&self.state);
+            if !self.force_non_atomic {
+                state.capabilities.supports_atomic_rename = posix_rename;
+            }
+            state.root_fingerprint = Some(fingerprint.clone());
+        }
+
+        // Dynamic two-file case-sensitivity probe (§8.3.1, **I6**) through the shared helper, which
+        // drives the raw [`sumsync_storage::CaseProbeOps`] ops (each acquiring its own session).
+        let mode = probe_case_sensitivity(self, &self.job8).await;
+        {
+            let mut state = write_state(&self.state);
+            state.capabilities.case_folding = mode;
+            state.capabilities.supports_case_only_rename = matches!(mode, CaseFoldingMode::None);
+        }
+
+        Ok(RootInfo {
+            fingerprint,
+            root_id: None,
+        })
+    }
+
+    async fn scan(&self, _cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.scan_with_options(_cursor, &ScanOptions::default())
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn scan_with_options(
+        &self,
+        _cursor: Option<&str>,
+        options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
+        let mut guard = self.acquire().await?;
+        let root = self.remote_root();
+        verify_root_reachable(&mut guard, &root).await?;
+
+        let follow = self.symlink_policy == SymlinkPolicy::Follow;
+        let canonical_root = if follow {
+            canonicalize_path(&mut guard, &root).await?
+        } else {
+            String::new()
+        };
+
+        let prune_rules = options.prune_rules.clone();
+        let version_folder = prune_rules.as_ref().map_or("", |_| "");
+
+        // Refresh the sparse raw-name override map from THIS scan: stale overrides from
+        // previous scans (entries since deleted, moved, or renamed out of band) must never
+        // linger, and every wire name discovered below is re-recorded (§8.3.3, issue #108).
+        self.clear_raw_rel();
+
+        let mut snapshot = EndpointSnapshot::default();
+        // `active_dirs` is the DFS ANCESTOR stack (the canonical directory paths currently being
+        // traversed), mirroring `LocalEndpoint`'s `active_dirs`: a canonical path is inserted
+        // when its directory frame STARTS processing and removed when the frame's whole subtree
+        // is done (the `Close` marker). A symlink resolving to an ACTIVE ancestor is a true
+        // cycle; a symlink resolving to a directory whose frame already FINISHED must still be
+        // followed — the old global `visited` set wrongly skipped the real `z_real` subtree
+        // when an `a_link -> z_real` sorted alphabetically before it (I2 silent data loss,
+        // issue #108).
+        let mut active_dirs: HashSet<String> = HashSet::new();
+        if follow {
+            active_dirs.insert(canonical_root.clone());
+        }
+
+        // Iterative depth-first traversal. `Dir` frames push their children in reverse-sorted
+        // order (deterministic recursive pre-order), each child preceded (pushed first, popped
+        // LAST) by its `Close` marker so the child's canonical path leaves the ancestor stack
+        // only after its ENTIRE subtree is scanned.
+        let mut stack: Vec<ScanFrame> = vec![ScanFrame::Dir {
+            rel: None,
+            opendir: root.clone(),
+            canonical: if follow {
+                Some(canonical_root.clone())
+            } else {
+                None
+            },
+        }];
+
+        while let Some(frame) = stack.pop() {
+            let (rel_dir, opendir_path) = match frame {
+                ScanFrame::Close(canonical) => {
+                    active_dirs.remove(&canonical);
+                    continue;
+                }
+                ScanFrame::Dir {
+                    rel,
+                    opendir,
+                    canonical,
+                } => {
+                    if follow {
+                        if let Some(ref canonical_path) = canonical {
+                            active_dirs.insert(canonical_path.clone());
+                        }
+                    }
+                    (rel, opendir)
+                }
+            };
+            let dir = match guard
+                .call_raw(|s| Box::pin(s.opendir(opendir_path.clone())))
+                .await
+            {
+                Ok(dir) => dir,
+                Err(SftpError::Status(status))
+                    if status.status_code == StatusCode::PermissionDenied =>
+                {
+                    // **I10** unreadable SUBDIRECTORY barrier: emit the issue and continue
+                    // siblings. An unreadable ROOT fails closed (**I8**) — never an empty snapshot.
+                    if let Some(rel) = &rel_dir {
+                        snapshot.issues.push(ScanIssue::PermissionDenied {
+                            path: rel.clone(),
+                            is_directory: true,
+                            message: status.error_message.clone(),
+                        });
+                        continue;
+                    }
+                    return Err(StorageError::PermissionDenied(status.error_message.clone()));
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    // A subdirectory that vanished mid-scan is skipped; a MISSING ROOT is
+                    // unavailable (**I8**) — never an empty snapshot.
+                    if rel_dir.is_none() {
+                        return Err(StorageError::RootUnavailable(format!(
+                            "SFTP root '{opendir_path}' does not exist"
+                        )));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    // Transport/protocol errors abort the scan (fail closed) on the root or any
+                    // subdirectory — only `PermissionDenied` barriers a subtree (**I10**).
+                    return Err(map_sftp_error(&err));
+                }
+            };
+
+            let handle = dir.handle;
+            // Collect raw sibling names for this directory.
+            let mut raw_names: Vec<String> = Vec::new();
+            let mut collect_err = None;
+            loop {
+                match guard
+                    .call_raw(|s| Box::pin(s.readdir(handle.clone())))
+                    .await
+                {
+                    Ok(packet) => {
+                        if packet.files.is_empty() {
+                            break;
+                        }
+                        for file in packet.files {
+                            if file.filename != "." && file.filename != ".." {
+                                raw_names.push(file.filename);
+                            }
+                        }
+                    }
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        break;
+                    }
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::PermissionDenied =>
+                    {
+                        if let Some(rel) = &rel_dir {
+                            snapshot.issues.push(ScanIssue::PermissionDenied {
+                                path: rel.clone(),
+                                is_directory: true,
+                                message: status.error_message.clone(),
+                            });
+                            break;
+                        }
+                        // Root readdir denied => fail closed (**I8**).
+                        return Err(StorageError::PermissionDenied(status.error_message.clone()));
+                    }
+                    Err(err) => {
+                        collect_err = Some(map_sftp_error(&err));
+                        break;
+                    }
+                }
+            }
+            let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+            if let Some(err) = collect_err {
+                // Transport/protocol errors abort the scan (fail closed) — root or subdirectory.
+                return Err(err);
+            }
+
+            // NFC-normalize + collision-detect siblings (shared helper, §8.3.3).
+            let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
+            // Prefix each issue path with the current directory so nested collisions point at
+            // `sub/<name>` rather than a root-level `<name>` (the engine reserves/protects the
+            // colliding subtree via `normalized_path`).
+            for mut issue in normalization.issues {
+                if let Some(parent) = &rel_dir {
+                    match &mut issue {
+                        ScanIssue::NormalizationCollision {
+                            normalized_path, ..
+                        } => {
+                            let joined = parent.join_path(normalized_path);
+                            *normalized_path = joined;
+                        }
+                        ScanIssue::InvalidLocalPath { raw_path, .. } => {
+                            let prefixed = format!("{}/{}", parent.as_str(), raw_path);
+                            *raw_path = prefixed;
+                        }
+                        ScanIssue::PermissionDenied { .. } => {}
+                    }
+                }
+                snapshot.issues.push(issue);
+            }
+
+            // Process children in deterministic (sorted) order; collect dirs to recurse into.
+            let mut sorted_unique: BTreeMap<&RelPath, &String> = BTreeMap::new();
+            for (rel, raw) in &normalization.unique {
+                sorted_unique.insert(rel, raw);
+            }
+            let mut children_to_recurse: Vec<(RelPath, Option<String>)> = Vec::new();
+
+            // Raw on-wire relative path of the CURRENT directory ("" for the sync root); every
+            // child's wire path is derived from it so single non-NFC (e.g. NFD) names survive
+            // NFC normalization (§8.3.3).
+            let parent_raw_rel = match &rel_dir {
+                Some(rd) => self
+                    .raw_rel_override(rd)
+                    .unwrap_or_else(|| rd.as_str().to_owned()),
+                None => String::new(),
+            };
+
+            for (seg_rel, raw_name) in sorted_unique {
+                // Join the NFC-normalized sibling segment onto the current directory to form the
+                // full child path (a bare segment would misresolve every nested entry).
+                let child_rel = match rel_dir.as_ref() {
+                    Some(parent) => parent.join_path(seg_rel),
+                    None => seg_rel.clone(),
+                };
+                // System exclusion: version folder + reserved temp prefixes (§8.3.3).
+                let system_excluded = prune_rules
+                    .as_ref()
+                    .is_some_and(|rules| rules.is_system_excluded(&child_rel))
+                    || is_system_scan_entry(child_rel.file_name(), version_folder);
+                if system_excluded {
+                    continue;
+                }
+
+                // Record the raw on-wire path as a sparse override BEFORE resolving: lstat-ing
+                // the NFC path alone would silently drop the entry on NFC-sensitive servers, so
+                // `remote_path` (and every later operation) must resolve the real wire name.
+                let child_raw_rel = if parent_raw_rel.is_empty() {
+                    raw_name.clone()
+                } else {
+                    format!("{parent_raw_rel}/{raw_name}")
+                };
+                self.record_raw_rel(&child_rel, &child_raw_rel);
+
+                let child_remote = self.remote_path(&child_rel);
+                let Some(entry) = lstat_entry(&mut guard, &child_rel, &child_remote).await? else {
+                    continue;
+                };
+
+                // Symlink policy handling.
+                if entry.kind == EntryKind::Symlink {
+                    match self.symlink_policy {
+                        SymlinkPolicy::Skip | SymlinkPolicy::PreserveIfSupported => {
+                            snapshot.entries.insert(child_rel.clone(), entry);
+                            continue;
+                        }
+                        SymlinkPolicy::Follow => {
+                            let Some(target) = entry.symlink_target.clone() else {
+                                snapshot.entries.insert(child_rel.clone(), entry);
+                                continue;
+                            };
+                            let resolved = resolve_symlink_target(&child_remote, &target);
+                            let Ok(canonical_target) =
+                                canonicalize_path(&mut guard, &resolved).await
+                            else {
+                                // Broken / dangling / looping symlink: record raw entry.
+                                snapshot.entries.insert(child_rel.clone(), entry);
+                                continue;
+                            };
+                            if !follow_contained(&canonical_root, &canonical_target) {
+                                // Escape guard: never dereference outside the canonical root.
+                                snapshot.entries.insert(child_rel.clone(), entry);
+                                continue;
+                            }
+                            if active_dirs.contains(&canonical_target) {
+                                // True cycle: the canonical target is an ACTIVE ancestor frame
+                                // (link -> dir -> ... -> the same directory). Record the raw
+                                // entry and do NOT recurse so loops terminate (issue #108).
+                                // A directory whose frame already FINISHED is deliberately
+                                // absent from this set: its subtree must still be scanned
+                                // through THIS link (issue #108, I2).
+                                snapshot.entries.insert(child_rel.clone(), entry);
+                                continue;
+                            }
+                            match lstat_entry(&mut guard, &child_rel, &canonical_target).await? {
+                                Some(target_entry) => {
+                                    let mut followed = target_entry;
+                                    followed.path = child_rel.clone();
+                                    followed.symlink_target = None;
+                                    snapshot.entries.insert(child_rel.clone(), followed.clone());
+                                    if followed.kind == EntryKind::Directory {
+                                        // Followed directories honor the SAME prune rules as
+                                        // regular directories (§8.3.3): user-excluded subtrees
+                                        // are recorded and never traversed (issue #108).
+                                        if let Some(rules) = prune_rules.as_ref() {
+                                            match rules.classify_directory_prune(&child_rel) {
+                                                DirectoryPruneDecision::Traverse => {}
+                                                DirectoryPruneDecision::PruneSystemExcluded => {
+                                                    continue;
+                                                }
+                                                DirectoryPruneDecision::PruneUserExcluded => {
+                                                    snapshot
+                                                        .pruned_excluded_dirs
+                                                        .insert(child_rel.clone());
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        // Recurse through the canonical target. Its frame inserts the
+                                        // canonical path into the active ancestor stack when it pops and
+                                        // retires it via the `Close` marker after the subtree is scanned:
+                                        // true cycles (canonical path is an ACTIVE ancestor) terminate,
+                                        // while a directory already scanned under a DIFFERENT, finished
+                                        // frame is still traversed through THIS link (issue #108, **I2**).
+                                        children_to_recurse
+                                            .push((child_rel.clone(), Some(canonical_target)));
+                                    }
+                                }
+                                None => {
+                                    snapshot.entries.insert(child_rel.clone(), entry);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                snapshot.entries.insert(child_rel.clone(), entry.clone());
+
+                if entry.kind == EntryKind::Directory {
+                    // Descend decision (prune rules + system exclusion).
+                    if let Some(rules) = prune_rules.as_ref() {
+                        match rules.classify_directory_prune(&child_rel) {
+                            DirectoryPruneDecision::Traverse => {}
+                            DirectoryPruneDecision::PruneSystemExcluded => continue,
+                            DirectoryPruneDecision::PruneUserExcluded => {
+                                snapshot.pruned_excluded_dirs.insert(child_rel.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    let child_canonical = if follow {
+                        let canonical = canonicalize_path(&mut guard, &child_remote).await?;
+                        if active_dirs.contains(&canonical) {
+                            // Cycle guard: this canonical directory is already an ACTIVE ancestor
+                            // frame (self-referencing subtree / bind-mount alias) — the entry was
+                            // recorded above, so skip recursion. A directory whose frame already
+                            // FINISHED is deliberately absent from this set: its subtree must
+                            // still be traversed through THIS directory too (issue #108, **I2**).
+                            continue;
+                        }
+                        Some(canonical)
+                    } else {
+                        None
+                    };
+                    children_to_recurse.push((child_rel.clone(), child_canonical));
+                }
+            }
+
+            // Push children in reverse order so they pop in sorted order (deterministic pre-order).
+            // Each child is preceded by its `Close` marker (pushed FIRST, popped LAST) so the
+            // child's canonical path leaves the active ancestor stack only after its ENTIRE
+            // subtree is scanned (issue #108).
+            for (child_rel, child_canonical) in children_to_recurse.into_iter().rev() {
+                let child_remote = self.remote_path(&child_rel);
+                if follow {
+                    if let Some(ref canonical) = child_canonical {
+                        stack.push(ScanFrame::Close(canonical.clone()));
+                    }
+                }
+                // Under `Follow`, recurse through the child's wire path (the server dereferences
+                // symlinks on the rel path too); the `canonical` field keeps the ancestor-stack
+                // identity stable.
+                stack.push(ScanFrame::Dir {
+                    rel: Some(child_rel),
+                    opendir: child_remote,
+                    canonical: child_canonical,
+                });
+            }
+        }
+
+        Ok(ScanResult::Full {
+            snapshot,
+            new_cursor: None,
+        })
+    }
+
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        let mut guard = self.acquire().await?;
+        let remote = self.remote_path(path);
+        let follow = self.symlink_policy == SymlinkPolicy::Follow;
+        // A missing path NEVER reaches the containment guard below: `lstat` already
+        // returned `Ok(None)` (issue #108).
+        let Some(entry) = lstat_entry(&mut guard, path, &remote).await? else {
+            return Ok(None);
+        };
+
+        if follow {
+            // Root-containment guard for EVERY entry (issue #108): `stat`/`read_stream` only
+            // checked containment when `lstat` itself reported a symlink, so a REGULAR FILE
+            // beneath an escaping symlink directory (`escape_dir/secret.txt` with
+            // `escape_dir -> /outside`) leaked metadata outside the canonical sync root.
+            // Canonicalize via `REALPATH` (dereferences ancestor symlinks AND the final
+            // component) and fail closed whenever the canonical path escapes the root.
+            let canonical_root = canonicalize_path(&mut guard, &self.remote_root()).await?;
+
+            if entry.kind == EntryKind::Symlink {
+                // Ancestor containment for the LINK ITSELF (issue #108): a dangling symlink
+                // under an escaping symlink directory (`escape_dir/dangle`) must NEVER leak
+                // its own metadata/`symlink_target` via `Ok(Some(entry))`, and a link under
+                // `escape_dir/` pointing back INTO the root must not bypass ancestor
+                // containment — verify the parent directory's canonical path stays inside
+                // the sync root BEFORE returning or following the symlink leaf.
+                if let Some(parent) = path.parent() {
+                    let canonical_parent =
+                        canonicalize_path(&mut guard, &self.remote_path(&parent)).await?;
+                    if !follow_contained(&canonical_root, &canonical_parent) {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "'{path}' lives outside the canonical sync root through a symlinked ancestor"
+                        )));
+                    }
+                }
+                // Dereference the link itself to its root-contained target metadata.
+                let Some(target) = entry.symlink_target.clone() else {
+                    return Ok(Some(entry));
+                };
+                let resolved = resolve_symlink_target(&remote, &target);
+                let Ok(canonical_target) = canonicalize_path(&mut guard, &resolved).await else {
+                    return Ok(Some(entry));
+                };
+                if !follow_contained(&canonical_root, &canonical_target) {
+                    return Err(StorageError::PermissionDenied(format!(
+                        "symlink target for '{path}' escapes the canonical sync root"
+                    )));
+                }
+                if let Some(target_entry) = lstat_entry(&mut guard, path, &canonical_target).await?
+                {
+                    let mut followed = target_entry;
+                    followed.path = path.clone();
+                    followed.symlink_target = None;
+                    return Ok(Some(followed));
+                }
+                return Ok(Some(entry));
+            }
+
+            // Non-symlink entry: enforce containment of its canonical (ancestor-dereferenced)
+            // path BEFORE returning metadata.
+            let canonical_target = canonicalize_path(&mut guard, &remote).await?;
+            if !follow_contained(&canonical_root, &canonical_target) {
+                return Err(StorageError::PermissionDenied(format!(
+                    "'{path}' escapes the canonical sync root through a symlinked ancestor"
+                )));
+            }
+        }
+
+        Ok(Some(entry))
+    }
+
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        let mut guard = self.acquire().await?;
+        let remote = self.remote_path(path);
+
+        // Validate the entry exists and resolve the regular file to stream. Under
+        // `SymlinkPolicy::Follow`, a symlink is dereferenced to its root-contained canonical
+        // target (fail closed when the target escapes the root) and THAT regular file is
+        // streamed; a regular file's canonical (ancestor-dereferenced) path is likewise
+        // containment-checked before opening — a regular file beneath an escaping symlink
+        // directory (`escape_dir/secret.txt`) must NEVER be streamed (issue #108). Under any
+        // other policy, symlinks are rejected as non-regular files.
+        let read_remote = match guard.call_raw(|s| Box::pin(s.lstat(remote.clone()))).await {
+            Ok(attr_packet) => match attr_packet.attrs.file_type() {
+                FileType::File if self.symlink_policy == SymlinkPolicy::Follow => {
+                    let canonical_root = canonicalize_path(&mut guard, &self.remote_root()).await?;
+                    let canonical_target = canonicalize_path(&mut guard, &remote).await?;
+                    if !follow_contained(&canonical_root, &canonical_target) {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "read_stream target '{path}' escapes the canonical sync root"
+                        )));
+                    }
+                    canonical_target
+                }
+                FileType::File => remote.clone(),
+                FileType::Symlink if self.symlink_policy == SymlinkPolicy::Follow => {
+                    resolve_follow_read_target(&mut guard, self, path, &remote).await?
+                }
+                _ => {
+                    return Err(StorageError::Permanent(format!(
+                        "read_stream target '{path}' is not a regular file"
+                    )));
+                }
+            },
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+            }
+            Err(err) => return Err(map_sftp_error(&err)),
+        };
+
+        // Validate the offset is in range against the resolved regular file.
+        let size = match guard
+            .call_raw(|s| Box::pin(s.lstat(read_remote.clone())))
+            .await
+        {
+            Ok(attr_packet) => attr_packet.attrs.size.unwrap_or(0),
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+            }
+            Err(err) => return Err(map_sftp_error(&err)),
+        };
+        if offset > size {
+            return Err(StorageError::Permanent(format!(
+                "read offset {offset} exceeds file length {size} for '{path}'"
+            )));
+        }
+
+        let handle = guard
+            .call(|s| {
+                Box::pin(s.open(
+                    read_remote.clone(),
+                    OpenFlags::READ,
+                    FileAttributes::default(),
+                ))
+            })
+            .await?;
+        let handle_str = handle.handle;
+
+        let (tx, rx) = mpsc::channel(READER_CAPACITY);
+        let error_path = path.clone();
+        tokio::spawn(async move {
+            let mut offset = offset;
+            let mut guard = guard;
+            let mut failure = None;
+            loop {
+                let chunk_handle = handle_str.clone();
+                match guard
+                    .call_raw(move |s| Box::pin(s.read(chunk_handle, offset, READER_CHUNK_SIZE)))
+                    .await
+                {
+                    Ok(packet) => {
+                        if packet.data.is_empty() {
+                            break;
+                        }
+                        if tx.send(Ok(packet.data.clone())).await.is_err() {
+                            break; // consumer dropped
+                        }
+                        offset = offset.saturating_add(packet.data.len() as u64);
+                    }
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        break;
+                    }
+                    Err(err) => {
+                        failure = Some(map_sftp_error(&err));
+                        break;
+                    }
+                }
+            }
+            let _ = guard.call(|s| Box::pin(s.close(handle_str))).await;
+            if let Some(err) = failure {
+                let _ = tx.send(Err(err)).await;
+            }
+            // `guard` drops here: healthy sessions return to the idle pool, broken ones close.
+            let _ = error_path;
+        });
+
+        Ok(Box::pin(SftpStreamReader {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            done: false,
+        }) as BoxAsyncRead)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        mut stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        _resume_ctx: Option<ResumeContext>,
+        _on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        validate_host_segment(op_id)?;
+        let capabilities = self.capabilities_snapshot();
+        let atomic = capabilities.supports_atomic_rename;
+
+        // Stage the temp file in `path.parent()` — the SAME directory as the target entry —
+        // so the final `posix-rename` / `rename` commit stays within one filesystem /
+        // subvolume (never `EXDEV` across NAS subvolumes, issue #108, §8.3.4). `raw_rel`
+        // note (§8.3.3): the commit renames the temp onto `target_remote` — the sparse
+        // override path when `scan()` recorded one (so any recorded override keeps naming
+        // the real wire entry and stays consistent through overwrite/create), or the plain
+        // NFC path otherwise (nothing to record). No stale override can survive the
+        // mutation.
+        let temp_remote = self.temp_remote_path(path, op_id)?;
+        let target_remote = self.remote_path(path);
+
+        let mut guard = self.acquire().await?;
+
+        // ---- Phase 1: preconditions (target kind + `ExpectedEntryState` + case collision). ----
+        let existing = lstat_entry(&mut guard, path, &target_remote).await?;
+        precondition_check(
+            path,
+            expected_target,
+            existing.as_ref(),
+            &mut guard,
+            self,
+            &capabilities,
+        )
+        .await?;
+
+        // ---- Phase 2: exclusive temp creation. ----
+        let open_result = guard
+            .call(|s| {
+                Box::pin({
+                    s.open(
+                        temp_remote.clone(),
+                        OpenFlags::CREATE
+                            | OpenFlags::EXCLUDE
+                            | OpenFlags::WRITE
+                            | OpenFlags::TRUNCATE,
+                        FileAttributes::default(),
+                    )
+                })
+            })
+            .await;
+        let handle = match open_result {
+            Ok(handle) => handle,
+            Err(err) => {
+                // `EXCLUDE` violation => a stale temp from a previous crashed run occupies the slot.
+                return Err(map_open_temp_error(err, path, &temp_remote));
+            }
+        };
+        let handle_str = handle.handle;
+
+        // SFTP advertises `preferred_hash == None` (§8.4.1), so BOTH hashing verify policies
+        // stream Blake3 locally while uploading (§8.3.4) — never gate `StreamHash` on the
+        // absent server preference and never re-download the temp over SFTP just to hash it.
+        let streaming_alg = match verify {
+            VerifyPolicy::SizeOnly => None,
+            VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => Some(HashAlgorithm::Blake3),
+        };
+        let mut hasher = streaming_alg.map(ContentHasher::new);
+        let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
+        let mut bytes_written: u64 = 0;
+        let mut offset: u64 = 0;
+
+        // From here until the temp is renamed away, EVERY error path MUST delete the staged
+        // temp file (no leaks on NAS subvolumes or after crashed/cancelled plans, issue
+        // #108). The trailing `match outcome` below guarantees that cleanup on every failure.
+        let outcome: Result<WriteReceipt, StorageError> = async {
+            // ---- Phase 2b: bounded streaming upload + streaming hash. ----
+            let stream_result: Result<(), StorageError> = async {
+                loop {
+                    let n = stream.read(&mut chunk).await.map_err(|err| {
+                        StorageError::Transient(format!(
+                            "failed reading source stream for '{path}': {err}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    let next_total = bytes_written.saturating_add(n as u64);
+                    if next_total > total_size {
+                        return Err(StorageError::VerificationMismatch {
+                            path: path.clone(),
+                            expected: format!("{total_size} bytes"),
+                            actual: format!("at least {next_total} bytes"),
+                        });
+                    }
+                    let data = chunk[..n].to_vec();
+                    let write_offset = offset;
+                    let write_handle = handle_str.clone();
+                    guard
+                        .call(move |s| Box::pin(s.write(write_handle, write_offset, data)))
+                        .await?;
+                    offset = next_total;
+                    bytes_written = next_total;
+                    if let Some(ref mut h) = hasher {
+                        h.update(&chunk[..n]);
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = stream_result {
+                let _ = guard.call(|s| Box::pin(s.close(handle_str.clone()))).await;
+                return Err(err);
+            }
+            if bytes_written != total_size {
+                let _ = guard.call(|s| Box::pin(s.close(handle_str.clone()))).await;
+                return Err(StorageError::VerificationMismatch {
+                    path: path.clone(),
+                    expected: format!("{total_size} bytes"),
+                    actual: format!("{bytes_written} bytes"),
+                });
+            }
+
+            // ---- Phase 3: flush (close) + SETSTAT mtime at 1s granularity. ----
+            guard
+                .call(|s| Box::pin(s.close(handle_str.clone())))
+                .await?;
+            let mtime_secs = u32::try_from(mtime_ms.div_euclid(1_000)).unwrap_or(u32::MAX);
+            let stat_attrs = FileAttributes {
+                atime: Some(mtime_secs),
+                mtime: Some(mtime_secs),
+                ..FileAttributes::default()
+            };
+            guard
+                .call(|s| Box::pin(s.setstat(temp_remote.clone(), stat_attrs)))
+                .await?;
+
+            // ---- Phase 4: `before_commit` strictly AFTER source EOF + flush, BEFORE commit (**I12**). ----
+            let source_hash = before_commit.run().await?;
+
+            // ---- Phase 5: content verification per `VerifyPolicy`. ----
+            let verified_hash: Option<ContentHash> = match verify {
+                VerifyPolicy::SizeOnly => None,
+                VerifyPolicy::StreamHash => {
+                    // The streaming Blake3 computed WHILE uploading IS the verification
+                    // hash (§8.3.4): populate `WriteReceipt.verified_hash` from it and never
+                    // re-download the temp over SFTP. Compare against the pre-commit source
+                    // hash only when the algorithms match — cross-protocol sources may hash
+                    // with a different algorithm (e.g. OneDrive QuickXor), in which case the
+                    // `bytes_written == total_size` check above is the guarantee.
+                    let computed = match hasher {
+                        Some(h) => h.finalize(),
+                        None => {
+                            return Err(StorageError::Transient(
+                                "StreamHash verify policy requires a streaming hasher".to_owned(),
+                            ));
+                        }
+                    };
+                    if let Some(expected) = source_hash
+                        .as_ref()
+                        .filter(|h| h.alg == HashAlgorithm::Blake3)
+                    {
+                        if computed != *expected {
+                            return Err(StorageError::VerificationMismatch {
+                                path: path.clone(),
+                                expected: expected.value.clone(),
+                                actual: computed.value.clone(),
+                            });
+                        }
+                    }
+                    Some(computed)
+                }
+                VerifyPolicy::VerifyReadBack => {
+                    // Paranoid mode (§8.3.4): read the staged temp back BEFORE the rename
+                    // and compare against `before_commit`'s source hash — the
+                    // `compute_temp_hash` contract. The held session is reused here (rather
+                    // than calling the standalone `compute_temp_hash`, which would acquire a
+                    // second pool lease) so the bounded pool can never deadlock on a nested
+                    // acquire while every worker holds its own write lease.
+                    let alg = source_hash
+                        .as_ref()
+                        .map_or(HashAlgorithm::Blake3, |h| h.alg);
+                    let computed = hash_remote_file(&mut guard, &temp_remote, alg).await?;
+                    if let Some(expected) = source_hash {
+                        if computed != expected {
+                            return Err(StorageError::VerificationMismatch {
+                                path: path.clone(),
+                                expected: expected.value,
+                                actual: computed.value,
+                            });
+                        }
+                    }
+                    Some(computed)
+                }
+            };
+
+            // ---- Phase 6: final precondition re-check (TOCTOU) + commit. ----
+            let existing_final = lstat_entry(&mut guard, path, &target_remote).await?;
+            if let Some(ref entry) = existing_final {
+                if entry.kind == EntryKind::Directory {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: "target became a directory before commit".to_owned(),
+                    });
+                }
+            }
+            precondition_check(
+                path,
+                expected_target,
+                existing_final.as_ref(),
+                &mut guard,
+                self,
+                &capabilities,
+            )
+            .await?;
+
+            let overwrite = existing_final.is_some();
+            if atomic {
+                guard
+                    .posix_rename(&temp_remote, &target_remote, overwrite)
+                    .await?;
+            } else if overwrite {
+                // Non-atomic authorized overwrite (versioned or `allow_non_atomic_overwrite`):
+                // delete the old target then rename. The crash window is recovered by Startup
+                // Reconciliation Case C (**I4**).
+                guard
+                    .call(|s| Box::pin(s.remove(target_remote.clone())))
+                    .await?;
+                guard
+                    .call(|s| Box::pin(s.rename(temp_remote.clone(), target_remote.clone())))
+                    .await?;
+            } else {
+                // Non-atomic no-clobber create: standard RENAME fails if the destination
+                // appeared.
+                guard
+                    .call(|s| Box::pin(s.rename(temp_remote.clone(), target_remote.clone())))
+                    .await?;
+            }
+
+            // ---- Phase 7: post-commit stat => accurate `WriteReceipt`. ----
+            let mut committed = lstat_entry(&mut guard, path, &target_remote)
+                .await?
+                .ok_or_else(|| {
+                    StorageError::Transient(format!(
+                        "committed file '{path}' vanished immediately after commit"
+                    ))
+                })?;
+            let verified_for_entry = verified_hash.clone();
+            committed.hash = verified_for_entry;
+
+            Ok(WriteReceipt {
+                entry: committed,
+                bytes_written,
+                verified_hash,
+            })
+        }
+        .await;
+
+        match outcome {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                // Best-effort temp cleanup on EVERY error path after temp creation (the temp
+                // is already renamed away after a successful commit, so the remove is a
+                // harmless no-op then).
+                let _ = guard
+                    .call(|s| Box::pin(s.remove(temp_remote.clone())))
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        let mut guard = self.acquire().await?;
+        let mut rel_prefix: Option<RelPath> = None;
+
+        for segment in path.segments() {
+            validate_host_segment(segment)?;
+            let seg_rel = RelPath::from_segments([segment]).map_err(|err| {
+                StorageError::Permanent(format!("invalid path segment '{segment}': {err}"))
+            })?;
+            let step_rel = match rel_prefix {
+                Some(ref prev) => prev.join_path(&seg_rel),
+                None => seg_rel.clone(),
+            };
+            let step_remote = self.remote_path(&step_rel);
+
+            match guard
+                .call_raw(|s| Box::pin(s.lstat(step_remote.clone())))
+                .await
+            {
+                Ok(attr_packet) if matches!(attr_packet.attrs.file_type(), FileType::Dir) => {
+                    // Existing directory: continue.
+                }
+                Ok(attr_packet) if matches!(attr_packet.attrs.file_type(), FileType::Symlink) => {
+                    return Err(StorageError::PermissionDenied(format!(
+                        "refusing to traverse a symlink while creating directory '{path}'"
+                    )));
+                }
+                Ok(_) => {
+                    return Err(StorageError::PreconditionFailed {
+                        path: step_rel.clone(),
+                        reason: format!(
+                            "non-directory entry exists at segment '{segment}' of '{path}'"
+                        ),
+                    });
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    let mkdir_result = guard
+                        .call(|s| {
+                            Box::pin({
+                                s.mkdir(
+                                    step_remote.clone(),
+                                    FileAttributes {
+                                        permissions: Some(0o755 | 0x4000),
+                                        ..FileAttributes::default()
+                                    },
+                                )
+                            })
+                        })
+                        .await;
+                    match mkdir_result {
+                        Ok(_) => {}
+                        Err(err) => {
+                            // Race: another creator won. Re-lstat to confirm it is now a directory.
+                            if let Some(entry) =
+                                lstat_entry(&mut guard, &step_rel, &step_remote).await?
+                            {
+                                if entry.kind == EntryKind::Directory {
+                                    rel_prefix = Some(step_rel);
+                                    continue;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => return Err(map_sftp_error(&err)),
+            }
+            rel_prefix = Some(step_rel);
+        }
+        Ok(())
+    }
+
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        if !self.capabilities_snapshot().supports_symlinks {
+            return Err(StorageError::Unsupported {
+                endpoint: self.id.clone(),
+                op: "create_symlink".to_owned(),
+            });
+        }
+        let mut guard = self.acquire().await?;
+        let capabilities = self.capabilities_snapshot();
+        let remote = self.remote_path(path);
+
+        let existing = lstat_entry(&mut guard, path, &remote).await?;
+        if let Some(ref entry) = existing {
+            if entry.kind == EntryKind::Directory {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "cannot replace a directory with a symlink".to_owned(),
+                });
+            }
+        }
+        // Case-collision guard (§8.3.3 / **I6**, issue #108): mirror `write_stream` — on
+        // case-insensitive servers a no-clobber symlink create (`expected_target.exists ==
+        // false`) must refuse when a case-colliding sibling in the parent would alias the
+        // destination. There is no move source here, so no sibling name is excluded.
+        let case_collision =
+            if !expected_target.exists && capabilities.case_folding != CaseFoldingMode::None {
+                case_collision_exists(&mut guard, self, path, &capabilities, None).await?
+            } else {
+                false
+            };
+        verify_expected_state(
+            path,
+            expected_target,
+            existing.as_ref(),
+            case_collision,
+            &capabilities,
+        )?;
+
+        if existing.is_some() {
+            // SFTP has no atomic symlink replace: remove the verified old entry, then create.
+            // `raw_rel` note (§8.3.3): the symlink is created at `remote` — the sparse
+            // override path when `scan()` recorded one (so any recorded override keeps naming
+            // the real wire entry), or the plain NFC path otherwise. No stale override can
+            // survive the create.
+            guard.call(|s| Box::pin(s.remove(remote.clone()))).await?;
+        }
+        // OpenSSH's SSH_FXP_SYMLINK carries (targetpath, linkpath) on the wire, while
+        // russh-sftp's `symlink(path, target)` sends its args as (linkpath, targetpath); pass the
+        // symlink target first and the link to create second so real OpenSSH creates the link at
+        // `remote` pointing to `target`.
+        guard
+            .call(|s| Box::pin(s.symlink(target.to_owned(), remote.clone())))
+            .await
+            .map_err(|err| {
+                if is_already_exists(&err) {
+                    StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: "target already exists while creating symlink".to_owned(),
+                    }
+                } else {
+                    err
+                }
+            })?;
+
+        lstat_entry(&mut guard, path, &remote)
+            .await?
+            .ok_or_else(|| {
+                StorageError::Transient(format!(
+                    "symlink '{path}' vanished immediately after creation"
+                ))
+            })
+    }
+
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        let capabilities = self.capabilities_snapshot();
+        if !capabilities.supports_server_side_move {
+            return Err(StorageError::Unsupported {
+                endpoint: self.id.clone(),
+                op: "move_entry_if_unchanged".to_owned(),
+            });
+        }
+        let mut guard = self.acquire().await?;
+        let from_remote = self.remote_path(from);
+        let to_remote = self.remote_path(to);
+
+        let source = lstat_entry(&mut guard, from, &from_remote).await?;
+        verify_expected_state(from, expected_source, source.as_ref(), false, &capabilities)?;
+        let Some(source_entry) = source else {
+            return Err(StorageError::PreconditionFailed {
+                path: from.clone(),
+                reason: "move source does not exist".to_owned(),
+            });
+        };
+
+        if source_entry.kind == EntryKind::Directory {
+            if !capabilities.supports_dir_move {
+                return Err(StorageError::Unsupported {
+                    endpoint: self.id.clone(),
+                    op: "move_directory".to_owned(),
+                });
+            }
+            if to.is_descendant_of(from) {
+                return Err(StorageError::Permanent(format!(
+                    "cannot move directory '{from}' into its own descendant '{to}'"
+                )));
+            }
+        }
+
+        let target = lstat_entry(&mut guard, to, &to_remote).await?;
+        // Case-collision guard (§8.3.3 / **I6**, issue #108): on case-insensitive servers a
+        // no-clobber move (`expected_target.exists == false`) must refuse when a case-colliding
+        // sibling in the destination parent would alias the target. The source's own raw name
+        // is EXCLUDED for same-parent case-only renames (`from.parent() == to.parent()`): the
+        // source is about to BE the destination's new name, so it must not self-block.
+        let case_collision = if !expected_target.exists
+            && capabilities.case_folding != CaseFoldingMode::None
+        {
+            let exclude_file_name = if from.parent() == to.parent() {
+                Some(from.file_name())
+            } else {
+                None
+            };
+            case_collision_exists(&mut guard, self, to, &capabilities, exclude_file_name).await?
+        } else {
+            false
+        };
+        verify_expected_state(
+            to,
+            expected_target,
+            target.as_ref(),
+            case_collision,
+            &capabilities,
+        )?;
+
+        if from == to {
+            return Ok(source_entry);
+        }
+
+        if let Some(ref existing_target) = target {
+            if existing_target.kind == EntryKind::Directory {
+                return Err(StorageError::PreconditionFailed {
+                    path: to.clone(),
+                    reason: "cannot overwrite an existing directory via move".to_owned(),
+                });
+            }
+            if source_entry.kind == EntryKind::Directory {
+                return Err(StorageError::PreconditionFailed {
+                    path: to.clone(),
+                    reason: "cannot replace a non-directory entry with a directory via move"
+                        .to_owned(),
+                });
+            }
+        }
+
+        if capabilities.supports_atomic_rename {
+            // `posix-rename`: REPLACE only when the target is authorized to be overwritten. When
+            // `expected_target.exists == false`, the bare RENAME flag fails closed on an occupied
+            // destination (§8.4.1 no-clobber guard).
+            guard
+                .posix_rename(&from_remote, &to_remote, expected_target.exists)
+                .await?;
+        } else if target.is_some() {
+            // Non-atomic authorized overwrite: delete the destination then rename.
+            guard
+                .call(|s| Box::pin(s.remove(to_remote.clone())))
+                .await?;
+            guard
+                .call(|s| Box::pin(s.rename(from_remote.clone(), to_remote.clone())))
+                .await?;
+        } else {
+            // Non-atomic no-clobber: standard RENAME fails on an existing destination.
+            guard
+                .call(|s| Box::pin(s.rename(from_remote.clone(), to_remote.clone())))
+                .await?;
+        }
+
+        // `raw_rel` maintenance (§8.3.3, issue #108): re-home the source's (and its
+        // descendants') sparse raw-name overrides under the destination so later operations
+        // keep resolving the moved subtree's real wire names; no stale override survives the
+        // move.
+        self.move_raw_rel(from, to);
+
+        lstat_entry(&mut guard, to, &to_remote)
+            .await?
+            .ok_or_else(|| {
+                StorageError::Transient(format!(
+                    "moved entry '{to}' vanished immediately after rename"
+                ))
+            })
+    }
+
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        let mut guard = self.acquire().await?;
+        let remote = self.remote_path(path);
+        let actual = lstat_entry(&mut guard, path, &remote).await?;
+        verify_expected_state(
+            path,
+            expected,
+            actual.as_ref(),
+            false,
+            &self.capabilities_snapshot(),
+        )?;
+
+        let Some(entry) = actual else {
+            // `expected.exists == false` and already absent: idempotent success. Drop any
+            // stale override so the map never outlives the entry it names (§8.3.3).
+            self.forget_raw_rel(path);
+            return Ok(());
+        };
+
+        if entry.kind == EntryKind::Directory {
+            match guard.call_raw(|s| Box::pin(s.rmdir(remote.clone()))).await {
+                Ok(_) => {
+                    // `raw_rel` maintenance (§8.3.3): the entry AND its descendants are gone;
+                    // drop every override so no stale raw name survives the delete.
+                    self.forget_raw_rel(path);
+                    Ok(())
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    Ok(())
+                }
+                Err(err) => Err(map_sftp_error(&err)),
+            }
+        } else {
+            match guard.call_raw(|s| Box::pin(s.remove(remote.clone()))).await {
+                Ok(_) => {
+                    // `raw_rel` maintenance (§8.3.3): no stale raw override survives the delete.
+                    self.forget_raw_rel(path);
+                    Ok(())
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    Ok(())
+                }
+                Err(err) => Err(map_sftp_error(&err)),
+            }
+        }
+    }
+
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        let mut removed = 0usize;
+        let mut guard = self.acquire().await?;
+        let root = self.remote_root();
+        cleanup_temps_recursive(&mut guard, &root, &self.job8, op_id_filter, &mut removed).await?;
+        Ok(removed)
+    }
+
+    async fn compute_hash(
+        &self,
+        _path: &RelPath,
+        _alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        // SFTP advertises no server-side hashes (`supported_hashes == []`, §8.3.4); the runner
+        // falls back to streaming `read_stream` hashes via `read_back_hash`.
+        Err(StorageError::Unsupported {
+            endpoint: self.id.clone(),
+            op: format!("compute_hash({_alg:?})"),
+        })
+    }
+
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        // The staged temp lives in `path.parent()` — the same directory `write_stream` stages
+        // into (§8.3.4 / issue #108) — and is stream-hashed with a fresh session lease. This
+        // backs `VerifyPolicy::VerifyReadBack` (pre-rename temp read-back) and startup
+        // reconciliation / diagnostics of uncommitted `.sumsync.tmp.<job8>.<op_id>` files.
+        let temp_remote = self.temp_remote_path(path, op_id)?;
+        let mut guard = self.acquire().await?;
+        // Fail closed when the staged temp is absent (never hash a missing entry).
+        match guard
+            .call_raw(|s| Box::pin(s.lstat(temp_remote.clone())))
+            .await
+        {
+            Ok(_) => {}
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                return Err(StorageError::Permanent(format!(
+                    "temp file '{temp_remote}' (op '{op_id}' for '{path}') does not exist"
+                )));
+            }
+            Err(err) => return Err(map_sftp_error(&err)),
+        }
+        hash_remote_file(&mut guard, &temp_remote, alg).await
+    }
+}
+
+// ============================================================================
+// write_stream / scan helpers
+// ============================================================================
+
+fn map_open_temp_error(err: StorageError, path: &RelPath, temp_remote: &str) -> StorageError {
+    // An `EXCLUDE` (create_new) violation surfaces as a generic SFTP failure status; surface it as
+    // a precondition failure so the runner can distinguish a stale temp from a real I/O error.
+    if err.to_string().contains("File exists") || err.to_string().contains("already exists") {
+        StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("temp file '{temp_remote}' already exists (exclusive create)"),
+        }
+    } else {
+        err
+    }
+}
+
+fn is_already_exists(err: &StorageError) -> bool {
+    let text = err.to_string();
+    text.contains("File exists") || text.contains("already exists")
+}
+
+/// Resolves a (possibly relative) symlink `target` against the symlink's own directory `link_remote`.
+///
+/// A root-level ABSOLUTE link (`base_path == "/"`, `link_remote == "/link.txt"`) resolves a
+/// relative target against `/` — NOT against the server's `$HOME` / effective CWD: dropping
+/// the leading `/` would make real non-chrooted OpenSSH servers resolve the target against
+/// `$HOME`, silently reading the wrong file through a `follow_contained("/", ...)` pass
+/// (issue #108).
+fn resolve_symlink_target(link_remote: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        return target.to_owned();
+    }
+    let parent = match link_remote.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    };
+    if parent.is_empty() {
+        if link_remote.starts_with('/') {
+            // Root-level absolute link: keep the target anchored at `/`.
+            format!("/{target}")
+        } else {
+            // Root-level RELATIVE link (no `base_path`): keep the target relative so the
+            // server resolves it against its own effective root, exactly like the link.
+            target.to_owned()
+        }
+    } else {
+        format!("{parent}/{target}")
+    }
+}
+
+/// Returns `true` when `canonical_target` is the canonical root itself or nested inside it.
+///
+/// FAILS CLOSED on empty/whitespace inputs (issue #108): a blank canonical root or target
+/// (e.g. from an empty server reply) must NEVER pass containment. The filesystem root `"/"`
+/// is handled explicitly: when the normalized root IS `"/"`, only absolute targets starting
+/// with `"/"` are contained (a relative target would resolve against the server's effective
+/// CWD, not the root).
+///
+/// On Windows the server's `REALPATH` answers with verbatim backslash paths (`\\?\C:\...`),
+/// so BOTH sides are normalized to `/` before the containment comparison — otherwise every
+/// contained target would misread as an escape (issue #108). Backslashes stay legal filename
+/// characters on Unix, so the normalization is Windows-only.
+fn follow_contained(canonical_root: &str, canonical_target: &str) -> bool {
+    if canonical_root.trim().is_empty() || canonical_target.trim().is_empty() {
+        // Fail closed: an empty root NEVER contains anything (issue #108).
+        return false;
+    }
+    #[cfg(windows)]
+    let (canonical_root, canonical_target) = (
+        canonical_root.replace('\\', "/"),
+        canonical_target.replace('\\', "/"),
+    );
+    if canonical_root == "/" {
+        // Filesystem root: every absolute target is contained; relative targets are not.
+        return canonical_target.starts_with('/');
+    }
+    canonical_target == canonical_root
+        || canonical_target.starts_with(&format!("{}/", canonical_root.trim_end_matches('/')))
+}
+
+/// Resolves a symlink `remote` to its root-contained canonical regular-file target under
+/// [`SymlinkPolicy::Follow`] (issue #108): READLINK -> resolve against the link's own
+/// directory -> canonicalize (REALPATH) -> root-containment guard (fail closed when the
+/// target escapes the root) -> `stat` the resolved target (confirming a regular file).
+async fn resolve_follow_read_target(
+    guard: &mut SessionGuard,
+    endpoint: &SftpEndpoint,
+    path: &RelPath,
+    remote: &str,
+) -> Result<String, StorageError> {
+    let target = read_link(guard, remote).await?;
+    let resolved = resolve_symlink_target(remote, &target);
+    let canonical_root = canonicalize_path(guard, &endpoint.remote_root()).await?;
+    // Ancestor containment for the LINK ITSELF (issue #108): never stream through a symlink
+    // beneath an escaping symlink directory (`escape_dir/dangle`) or one pointing back into
+    // the root — verify the parent directory's canonical path stays inside the sync root
+    // BEFORE following anything.
+    if let Some(parent) = path.parent() {
+        let canonical_parent = canonicalize_path(guard, &endpoint.remote_path(&parent)).await?;
+        if !follow_contained(&canonical_root, &canonical_parent) {
+            return Err(StorageError::PermissionDenied(format!(
+                "read_stream target '{path}' lives outside the canonical sync root through a symlinked ancestor"
+            )));
+        }
+    }
+    let canonical_target = canonicalize_path(guard, &resolved).await?;
+    if !follow_contained(&canonical_root, &canonical_target) {
+        // Escape guard: never dereference outside the canonical root.
+        return Err(StorageError::PermissionDenied(format!(
+            "symlink target for '{path}' escapes the canonical sync root"
+        )));
+    }
+    // `stat` (server-side dereference) the resolved target: it MUST be a regular file before
+    // streaming it.
+    match guard
+        .call_raw(|s| Box::pin(s.stat(canonical_target.clone())))
+        .await
+    {
+        Ok(statted) if matches!(statted.attrs.file_type(), FileType::File) => Ok(canonical_target),
+        Ok(_) => Err(StorageError::Permanent(format!(
+            "read_stream target '{path}' is not a regular file"
+        ))),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            Err(StorageError::Permanent(format!("file not found: '{path}'")))
+        }
+        Err(err) => Err(map_sftp_error(&err)),
+    }
+}
+
+/// Phase-1/6 precondition check: target-kind guard + `ExpectedEntryState` + case-collision sibling
+/// guard for no-clobber writes on case-insensitive servers.
+async fn precondition_check(
+    path: &RelPath,
+    expected_target: Option<&ExpectedEntryState>,
+    existing: Option<&FileEntry>,
+    guard: &mut SessionGuard,
+    endpoint: &SftpEndpoint,
+    capabilities: &sumsync_model::EndpointCapabilities,
+) -> Result<(), StorageError> {
+    if let Some(entry) = existing {
+        if entry.kind == EntryKind::Directory {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: "cannot overwrite a directory with a file".to_owned(),
+            });
+        }
+    }
+    let case_collision = match expected_target {
+        Some(exp) if !exp.exists => {
+            case_collision_exists(guard, endpoint, path, capabilities, None).await?
+        }
+        None if existing.is_none() => {
+            case_collision_exists(guard, endpoint, path, capabilities, None).await?
+        }
+        _ => false,
+    };
+    if let Some(exp) = expected_target {
+        verify_expected_state(path, exp, existing, case_collision, capabilities)?;
+    } else if existing.is_none() && case_collision {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: "case-colliding sibling exists at target".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Streams a remote file into a streaming [`ContentHasher`] in bounded chunks.
+async fn hash_remote_file(
+    guard: &mut SessionGuard,
+    remote: &str,
+    alg: HashAlgorithm,
+) -> Result<ContentHash, StorageError> {
+    let handle = guard
+        .call(|s| {
+            Box::pin(s.open(
+                remote.to_owned(),
+                OpenFlags::READ,
+                FileAttributes::default(),
+            ))
+        })
+        .await?;
+    let handle_str = handle.handle;
+    let mut hasher = ContentHasher::new(alg);
+    let mut offset: u64 = 0;
+    let read_len = u32::try_from(STREAM_CHUNK_SIZE).unwrap_or(u32::MAX);
+    loop {
+        let read_handle = handle_str.clone();
+        match guard
+            .call_raw(move |s| Box::pin(s.read(read_handle, offset, read_len)))
+            .await
+        {
+            Ok(packet) => {
+                if packet.data.is_empty() {
+                    break;
+                }
+                hasher.update(&packet.data);
+                offset = offset.saturating_add(packet.data.len() as u64);
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
+            Err(err) => {
+                let _ = guard.call(|s| Box::pin(s.close(handle_str))).await;
+                return Err(map_sftp_error(&err));
+            }
+        }
+    }
+    guard.call(|s| Box::pin(s.close(handle_str))).await?;
+    Ok(hasher.finalize())
+}
+
+/// Recursively removes ONLY `.sumsync.tmp.<job8>.*` temp files (never `.sumsync.swap.*` /
+/// `.sumsync.case.*`), mirroring `LocalEndpoint::cleanup_temps_recursive`. Symlinks are never
+/// followed, and system-excluded directories (the version folder) are never descended into since
+/// committed version artifacts never carry temp names.
+async fn cleanup_temps_recursive(
+    guard: &mut SessionGuard,
+    remote_dir: &str,
+    job8: &str,
+    op_id_filter: Option<&str>,
+    removed: &mut usize,
+) -> Result<(), StorageError> {
+    // Iterative depth-first traversal (an explicit stack avoids async-fn recursion boxing).
+    let mut stack = vec![remote_dir.to_owned()];
+    while let Some(dir) = stack.pop() {
+        // Unreadable / missing directories contribute no temp files (best-effort cleanup).
+        let Ok(dir_handle) = guard.call_raw(|s| Box::pin(s.opendir(dir.clone()))).await else {
+            continue;
+        };
+        let handle = dir_handle.handle;
+        let mut files = Vec::new();
+        // `while let` ends the loop on the EOF/transport `Err` status (best-effort cleanup).
+        while let Ok(packet) = guard
+            .call_raw(|s| Box::pin(s.readdir(handle.clone())))
+            .await
+        {
+            if packet.files.is_empty() {
+                break;
+            }
+            for file in packet.files {
+                if file.filename != "." && file.filename != ".." {
+                    files.push(file);
+                }
+            }
+        }
+        let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+
+        for file in files {
+            let child_remote = join_child(&dir, &file.filename);
+            let file_type = file.attrs.file_type();
+            if matches!(file_type, FileType::Dir) {
+                // Skip system-excluded subtrees (version folder); temp files never live there.
+                if is_system_scan_entry(&file.filename, "") {
+                    continue;
+                }
+                stack.push(child_remote);
+                continue;
+            }
+            if matches!(file_type, FileType::Symlink) {
+                // Never follow or delete temp-suffixed symlinks recursively.
+                continue;
+            }
+            if sumsync_storage::is_matching_temp_file(&file.filename, job8, op_id_filter) {
+                match guard
+                    .call_raw(|s| Box::pin(s.remove(child_remote.clone())))
+                    .await
+                {
+                    Ok(_) => *removed += 1,
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::NoSuchFile => {}
+                    Err(err) => return Err(map_sftp_error(&err)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join_child(parent: &str, child: &str) -> String {
+    if parent.is_empty() || parent == "." {
+        child.to_owned()
+    } else {
+        format!("{}/{child}", parent.trim_end_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{follow_contained, resolve_symlink_target};
+
+    /// Issue #108 (Cycle 4): `follow_contained` must FAIL CLOSED on empty/whitespace
+    /// inputs and treat the filesystem root `"/"` explicitly (only absolute targets are
+    /// contained under `"/"`).
+    #[test]
+    fn follow_contained_fails_closed_on_empty_and_handles_root_explicitly() {
+        // Empty/whitespace inputs NEVER contain anything.
+        assert!(!follow_contained("", "/anything"));
+        assert!(!follow_contained("/root", ""));
+        assert!(!follow_contained("   ", "/anything"));
+        assert!(!follow_contained("/root", "   "));
+        assert!(!follow_contained("", ""));
+
+        // Filesystem root: absolute targets are contained; relative targets are not.
+        assert!(follow_contained("/", "/foo"));
+        assert!(follow_contained("/", "/"));
+        assert!(!follow_contained("/", "relative"));
+        assert!(!follow_contained("/", "foo/bar"));
+
+        // Nested containment + separator-bounded prefix matching.
+        assert!(follow_contained("/root", "/root"));
+        assert!(follow_contained("/root", "/root/child"));
+        assert!(follow_contained("/root", "/root/child/grandchild"));
+        assert!(follow_contained("/root/", "/root/child"));
+        assert!(!follow_contained("/root", "/other"));
+        assert!(!follow_contained("/root", "/rootlookalike"));
+        assert!(!follow_contained("/root", "relative"));
+        assert!(!follow_contained("/root", "/"));
+    }
+
+    /// Windows-only: the verbatim `\\?\` backslash canonicalization is separator-normalized
+    /// before the containment comparison (issue #108).
+    #[cfg(windows)]
+    #[test]
+    fn follow_contained_normalizes_windows_verbatim_paths() {
+        assert!(follow_contained(r"\\?\C:\root", r"\\?\C:\root\child.txt"));
+        assert!(follow_contained(r"\\?\C:\root", r"\\?\C:\root"));
+        assert!(!follow_contained(r"\\?\C:\root", r"\\?\C:\other\x.txt"));
+        assert!(follow_contained(r"\\?\C:\", r"\\?\C:\foo"));
+    }
+
+    /// Issue #108 (Cycle 4): a root-level ABSOLUTE link resolves a relative target against
+    /// `/` (never the server's `$HOME`), while relative/nested cases stay unchanged.
+    #[test]
+    fn resolve_symlink_target_anchors_root_level_absolute_links_at_slash() {
+        // Root-level absolute link (`base_path == "/"`, link at `/link.txt`): the relative
+        // target MUST stay anchored at `/`.
+        assert_eq!(resolve_symlink_target("/link.txt", "real.txt"), "/real.txt");
+        assert_eq!(
+            resolve_symlink_target("/link.txt", "sub/real.txt"),
+            "/sub/real.txt"
+        );
+        // Nested absolute link: unchanged.
+        assert_eq!(
+            resolve_symlink_target("/sub/link.txt", "real.txt"),
+            "/sub/real.txt"
+        );
+        // Root-level RELATIVE link (no `base_path`): stays relative.
+        assert_eq!(resolve_symlink_target("link.txt", "real.txt"), "real.txt");
+        // Nested relative link: unchanged.
+        assert_eq!(
+            resolve_symlink_target("sub/link.txt", "real.txt"),
+            "sub/real.txt"
+        );
+        // Absolute targets pass through verbatim.
+        assert_eq!(
+            resolve_symlink_target("/link.txt", "/abs/real.txt"),
+            "/abs/real.txt"
+        );
+        assert_eq!(
+            resolve_symlink_target("link.txt", "/abs/real.txt"),
+            "/abs/real.txt"
+        );
+    }
+}
