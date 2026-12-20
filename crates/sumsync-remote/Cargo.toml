@@ -12,7 +12,7 @@ authors.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
-russh = { version = "0.55", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.60", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3.0"
 secrecy.workspace = true
 sumsync-model = { path = "../sumsync-model" }
