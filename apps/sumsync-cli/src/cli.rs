@@ -55,7 +55,7 @@ pub enum Command {
         action: AuthCommand,
     },
     /// Manage non-secret NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3) and their
-    /// `SecretStore` secrets (v0.4 Step 8a; protocol backends land in Steps 8b–8e).
+    /// `SecretStore` secrets.
     Remote {
         #[command(subcommand)]
         action: RemoteCommand,
@@ -213,8 +213,8 @@ pub enum RemoteCommand {
     List(RemoteListArgs),
     /// Show full non-secret metadata for one remote profile.
     Show(RemoteShowArgs),
-    /// Verify remote profile metadata and secret availability (connectivity `probe_root()`
-    /// runs once the protocol backend lands in Steps 8b–8e).
+    /// Verify remote profile metadata and secret availability, and probe live connectivity
+    /// and capabilities where the protocol backend is available.
     Test(RemoteTestArgs),
     /// Delete a remote profile's secrets and non-secret metadata (fails closed when
     /// referenced by an existing job unless `--force`).
@@ -224,14 +224,14 @@ pub enum RemoteCommand {
 /// Protocols supported by `sumsync remote add <protocol>`.
 #[derive(Debug, Subcommand)]
 pub enum RemoteAddProtocol {
-    /// Configure an SFTP profile (`russh` + `russh-sftp` backend lands in Step 8b).
+    /// Configure an SFTP profile.
     Sftp(RemoteAddSftpArgs),
-    /// Configure a WebDAV profile (`opendal` `services-webdav` backend lands in Step 8c).
+    /// Configure a WebDAV profile.
     #[command(name = "webdav")]
     WebDav(RemoteAddWebDavArgs),
-    /// Configure an S3-compatible profile (`opendal` `services-s3` backend lands in Step 8d).
+    /// Configure an S3-compatible profile (sync backend not yet available).
     S3(RemoteAddS3Args),
-    /// Configure an SMB2/3 profile (`smb2` backend lands in Step 8e).
+    /// Configure an SMB2/3 profile (sync backend not yet available).
     Smb(RemoteAddSmbArgs),
 }
 
@@ -1270,6 +1270,56 @@ pub fn resolve_state_db_path(explicit: Option<PathBuf>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Returns the first internal roadmap reference (`Step <digit>` or `v0.<digit>`) found in
+    /// `text`, if any.
+    fn find_roadmap_reference(text: &str) -> Option<String> {
+        ["Step ", "v0."].iter().find_map(|marker| {
+            text.match_indices(marker).find_map(|(idx, _)| {
+                let rest = &text[idx + marker.len()..];
+                rest.starts_with(|c: char| c.is_ascii_digit()).then(|| {
+                    let suffix: String = rest.chars().take(3).collect();
+                    format!("{marker}{suffix}")
+                })
+            })
+        })
+    }
+
+    /// User-facing `--help` text MUST NOT reference internal roadmap milestones (`Step 8d`,
+    /// `v0.4`, ...): they are meaningless to end users and go stale as soon as the milestone
+    /// ships. Describe current behavior instead (e.g. "not yet available").
+    #[test]
+    fn help_text_has_no_internal_roadmap_references() {
+        fn walk(cmd: &mut clap::Command, path: &str, offenders: &mut Vec<String>) {
+            let path = format!("{path} {}", cmd.get_name());
+            let help = cmd.render_long_help().to_string();
+            if let Some(found) = find_roadmap_reference(&help) {
+                offenders.push(format!("`{}` help mentions `{found}`", path.trim()));
+            }
+            for sub in cmd.get_subcommands_mut() {
+                walk(sub, &path, offenders);
+            }
+        }
+
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        cmd.build();
+        let mut offenders = Vec::new();
+        walk(&mut cmd, "", &mut offenders);
+        assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+    }
+
+    #[test]
+    fn roadmap_reference_detection() {
+        assert_eq!(
+            find_roadmap_reference("lands in Step 8d."),
+            Some("Step 8d.".to_owned())
+        );
+        assert_eq!(
+            find_roadmap_reference("since v0.4"),
+            Some("v0.4".to_owned())
+        );
+        assert_eq!(find_roadmap_reference("Step back; v0.x"), None);
+    }
 
     #[test]
     fn parses_versioning_specs() {

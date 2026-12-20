@@ -1098,7 +1098,7 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
 }
 
 // ============================================================================
-// `sumsync remote` reports (v0.4 Step 8a; ZERO secrets in any output)
+// `sumsync remote` reports (ZERO secrets in any output)
 // ============================================================================
 
 /// Structured JSON payload for `sumsync remote add <protocol> --json` (contains ZERO secrets).
@@ -1122,18 +1122,18 @@ pub struct RemoteTestReport {
     /// otherwise `"missing"` (with the offending field names in `missing_secret_fields`).
     pub secret_status: String,
     pub missing_secret_fields: Vec<String>,
-    /// `false` in Step 8a: protocol backends (`probe_root()` connectivity probing) land in
-    /// Steps 8b–8e.
+    /// `true` when the protocol backend is implemented and `probe_root()` connectivity
+    /// probing ran; `false` for protocols whose backend is not yet available.
     pub backend_implemented: bool,
     /// Connectivity/capability probe payload for `sumsync remote test --json`
-    /// (`docs/specs/remote.md` §8.2.3). Always serialized — `null` in Step 8a until the
-    /// protocol backend lands in Steps 8b–8e (stable JSON schema for consumers).
+    /// (`docs/specs/remote.md` §8.2.3). Always serialized — `null` when the protocol
+    /// backend is not yet available (stable JSON schema for consumers).
     pub probe: Option<RemoteProbeReport>,
     pub message: String,
 }
 
 /// Connectivity/capability probe payload for `sumsync remote test --json`
-/// (`docs/specs/remote.md` §8.2.3). Populated by protocol backends in Steps 8b–8e.
+/// (`docs/specs/remote.md` §8.2.3). Populated by implemented protocol backends.
 #[derive(Debug, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct RemoteProbeReport {

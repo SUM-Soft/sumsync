@@ -263,7 +263,7 @@ async fn remote_profile_lifecycle_end_to_end_with_zero_secret_leakage() {
     assert_eq!(shown["name"], "home-nas");
     assert_eq!(shown["config"]["host"], "nas.local");
 
-    // --- remote test: Step 8a verifies metadata + secrets, backend pending ----
+    // --- remote test: SMB verifies metadata + secrets, backend pending -------
     let test = env.run_secret(&["remote", "test", "home-nas", "--json"]);
     assert!(
         test.status.success(),
@@ -274,10 +274,13 @@ async fn remote_profile_lifecycle_end_to_end_with_zero_secret_leakage() {
     let test_report: Value = serde_json::from_str(stdout_of(&test).trim()).unwrap();
     assert_eq!(test_report["secret_status"], "present");
     assert_eq!(test_report["backend_implemented"], false);
-    // `probe` MUST be emitted as an explicit JSON null in Step 8a (stable schema;
+    // `probe` MUST be emitted as an explicit JSON null while the backend is pending (stable schema;
     // `docs/specs/remote.md` §8.2.3) — NOT omitted.
     assert_eq!(test_report.get("probe"), Some(&Value::Null));
-    assert!(test_report["message"].as_str().unwrap().contains("Step 8e"));
+    let message = test_report["message"].as_str().unwrap();
+    assert!(message.contains("not yet available"), "{message}");
+    // User-facing output never references internal roadmap steps.
+    assert!(!message.contains("Step "), "{message}");
 
     // --- remote remove: secrets deleted first, then metadata ------------------
     let remove = env.run_secret(&["remote", "remove", "home-nas", "--json"]);
@@ -846,7 +849,7 @@ async fn job_create_validates_remote_profiles_and_reference_guard() {
 
     // Step 8b: `plan` is now executable for SFTP — it builds the endpoint and attempts a real
     // connection. Against the closed local port it fails closed with a connectivity error (never
-    // a partial plan). WebDAV/S3/SMB still fail closed with "not yet executable" (Steps 8c-8e).
+    // a partial plan). S3/SMB still fail closed with "not yet executable".
     let plan = env.run(&["plan", "Remote-Job"]);
     assert!(
         !plan.status.success(),
