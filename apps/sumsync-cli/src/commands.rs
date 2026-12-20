@@ -1444,7 +1444,7 @@ async fn cmd_auth_status(state_db_path: &Path, args: &AuthStatusArgs) -> Result<
 }
 
 // ============================================================================
-// `sumsync remote` commands (v0.4 Step 8a; ZERO secrets in stdout/stderr/logs)
+// `sumsync remote` commands (ZERO secrets in stdout/stderr/logs)
 // ============================================================================
 
 const REMOTE_REQUIRED_PASSWORD: &[RemoteSecretField] = &[RemoteSecretField::Password];
@@ -1879,15 +1879,15 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
     }
 }
 
-/// `sumsync remote test <name>` — Step 8a behavior (`docs/specs/remote.md` §8.2.3):
+/// `sumsync remote test <name>` (`docs/specs/remote.md` §8.2.3):
 /// verifies profile existence, opens the active `SecretStore` (skipped entirely for
 /// secretless profiles like `sftp --agent` / anonymous WebDAV, which never store secrets),
 /// confirms the resolved backend matches the recorded one, and confirms every required
 /// secret for the profile is present (never echoing secret values). The connectivity
 /// `probe_root()` runs (probed `CaseFoldingMode`, `supports_atomic_rename`, `preserves_mtime`,
-/// `supports_server_side_move`, `supports_dir_move`, `supports_symlinks`) are reported once
-/// the protocol backend lands in Steps 8b–8e; until then the report carries
-/// `backend_implemented: false` and exits `0` when metadata + secrets verify.
+/// `supports_server_side_move`, `supports_dir_move`, `supports_symlinks`) are reported for
+/// protocols whose backend is implemented (SFTP, WebDAV); for the remaining protocols the
+/// report carries `backend_implemented: false` and exits `0` when metadata + secrets verify.
 #[allow(clippy::too_many_lines)]
 async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<String, CliError> {
     let record = find_remote(state_db_path, &args.name)?
@@ -1921,7 +1921,7 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
 
     let (backend_implemented, probe, message) = match protocol {
         RemoteProtocol::Sftp => {
-            // Step 8b: open the SFTP endpoint, run `probe_root()`, and report live connectivity +
+            // Open the SFTP endpoint, run `probe_root()`, and report live connectivity +
             // probed capabilities. ZERO secrets appear in the report (host keys are public; the
             // probe payload carries only capability booleans).
             let resolved = resolve_secret_store(
@@ -1954,7 +1954,7 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
             )
         }
         RemoteProtocol::WebDav => {
-            // Step 8c: open the WebDAV endpoint, run `probe_root()`, and report live connectivity
+            // Open the WebDAV endpoint, run `probe_root()`, and report live connectivity
             // + probed capabilities (case folding + atomic `MOVE Overwrite: T`). Anonymous
             // profiles (`username == None`) skip `SecretStore` completely (headless-safe).
             let store_arc: Arc<dyn SecretStore> = if profile_stores_secrets(&record) {
@@ -1989,20 +1989,15 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
             )
         }
         RemoteProtocol::S3 | RemoteProtocol::Smb => {
-            let step = match protocol {
-                RemoteProtocol::S3 => "8d",
-                RemoteProtocol::Smb => "8e",
-                RemoteProtocol::Sftp | RemoteProtocol::WebDav => unreachable!(),
-            };
             let message = if profile_stores_secrets(&record) {
                 format!(
-                    "profile metadata and secrets verified in '{}' — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
+                    "profile metadata and secrets verified in '{}' — live connectivity and capability probing for {} remotes is not yet available in this version of SumSync",
                     record.secret_backend,
                     protocol.as_str()
                 )
             } else {
                 format!(
-                    "profile metadata verified (this auth mode stores no secrets) — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
+                    "profile metadata verified (this auth mode stores no secrets) — live connectivity and capability probing for {} remotes is not yet available in this version of SumSync",
                     protocol.as_str()
                 )
             };
@@ -2233,12 +2228,12 @@ async fn build_job_endpoints(
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
 
-    // S3 / SMB backends land in Steps 8d–8e. Fail closed with an actionable message
+    // S3 / SMB backends are not implemented yet. Fail closed with an actionable message
     // BEFORE opening any secret store or endpoint connection.
     for cfg in [&left_cfg, &right_cfg] {
         if matches!(cfg, EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. }) {
             return Err(CliError::Usage(format!(
-                "remote endpoint '{}' is not yet executable: the S3/SMB protocol backends land in Steps 8d–8e of sumsync-remote. Manage profiles with `sumsync remote add/list/show/test/remove`.",
+                "remote endpoint '{}' is not yet executable: S3/SMB sync is not yet available in this version of SumSync. Manage profiles with `sumsync remote add/list/show/test/remove`.",
                 cfg.display_uri()
             )));
         }
@@ -2415,7 +2410,7 @@ fn build_single_endpoint(
             Ok(Arc::new(endpoint))
         }
         EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. } => Err(CliError::Usage(
-            "remote S3/SMB endpoints are not yet executable: the S3/SMB protocol backends land in Steps 8d–8e of sumsync-remote".to_owned(),
+            "remote S3/SMB endpoints are not yet executable: S3/SMB sync is not yet available in this version of SumSync".to_owned(),
         )),
     }
 }
