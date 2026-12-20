@@ -26,7 +26,7 @@ Normative specification for **`v0.4` (Step 8)** covering pure-Rust NAS & cloud s
 |---|---|---|---|
 | **SFTP** | `russh` + `russh-sftp` | `russh 0.66` + `russh-sftp 3.0` | `russh`: `default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"]` (pure-Rust `ring` backend, zero `aws-lc-rs`/CMake, patches all `russh < 0.65.1` / `rsa` / `pageant` / `russh-cryptovec` / `libcrux-sha3` security advisories, and avoids `russh 0.56`–`0.63` RustCrypto RC breakage) |
 | **S3 & WebDAV** | `opendal` + `rustls` | `opendal 0.57` + `rustls 0.23` | `opendal`: `default-features = false, features = ["reqwest-rustls-no-provider-tls", "executors-tokio", "services-s3", "services-webdav"]` paired with `rustls` `ring` provider (avoids `aws-lc-rs`) |
-| **SMB2/3** | `smb2` | `smb2 0.34` (`0.34.1`) | Default `tokio` feature; 100% pure Rust with zero OpenSSL/SSPI dependencies |
+| **SMB2/3** | `smb2` | `smb2 0.35` (`0.35.0`) | Default `tokio` feature; 100% pure Rust (`rust-version = "1.87"`) with zero OpenSSL/SSPI dependencies |
 
 *(Note: workspace MSRV was raised from `1.85` to `1.89` to adopt `russh 0.66+` and clear all `russh`/`rsa`/`pageant`/`russh-cryptovec`/`libcrux-sha3` Dependabot security advisories while keeping zero C/OpenSSL/`aws-lc-sys` dependencies.)*
 
@@ -231,10 +231,10 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
   - **ETag Reality:** S3 `ETag` is NOT a content hash (multipart ETags are `<md5-of-md5s>-<parts>` and SSE-KMS ETags are opaque). Store `ETag` strictly in `FileEntry.etag` for `ExpectedEntryState` / baseline fast-pathing; NEVER populate `FileEntry.hash` from S3 `ETag`.
   - **Mtime & I1 Idempotency:** S3 `LastModified` is server upload time (`preserves_mtime = false`). `WriteReceipt.entry` captures the fresh server `LastModified` + `ETag` via `stat()` after commit so immediate re-plan produces 0 actions (**I1**).
 
-### 8.4.4 SMB2/3 (`sumsync-remote::smb` — `smb2 0.34`)
+### 8.4.4 SMB2/3 (`sumsync-remote::smb` — `smb2 0.35`)
 
 - **Protocol & Security:**
-  - Pure-Rust SMB2/3 client (`smb2 0.34.1`) over TCP (default port `445`); SMB1 is strictly forbidden.
+  - Pure-Rust SMB2/3 client (`smb2 0.35.0`) over TCP (default port `445`); SMB1 is strictly forbidden.
   - Enables SMB3 message signing by default (`require_signing = true`) when negotiated; supports optional SMB3 transport encryption (`require_encryption = true`) for untrusted networks.
   - Authenticates with `username`, optional `domain`, and password retrieved from `SecretStore` (`sumsync:remote:smb:password:v1:<name>`).
 - **Capabilities:**
@@ -271,5 +271,5 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 2. **Step 8b:** SFTP backend (`russh 0.66` + `russh-sftp 3.0`), `known_hosts` verification, `posix-rename` probing, `sftp://` job/CLI wiring, and OpenSSH integration tests.
 3. **Step 8c:** WebDAV backend (`opendal 0.57` + `rustls` `ring`), dynamic case & `MOVE Overwrite: T` atomicity probing, non-atomic Case C recovery, `webdav://` job/CLI wiring, and WebDAV integration tests.
 4. **Step 8d:** S3 backend (`opendal 0.57` + `rustls` `ring`), `EndpointCapabilities::s3_object_store()`, virtual dirs, conditional `PutObject` & multipart abort, `s3://` job/CLI wiring, and S3-compatible (MinIO/Garage) integration tests.
-5. **Step 8e:** SMB2/3 backend (`smb2 0.34`), atomic `FileRenameInformation`, dynamic case probing, `TargetLocked` sharing-violation handling, `smb://` job/CLI wiring, and Samba integration tests.
+5. **Step 8e:** SMB2/3 backend (`smb2 0.35`), atomic `FileRenameInformation`, dynamic case probing, `TargetLocked` sharing-violation handling, `smb://` job/CLI wiring, and Samba integration tests.
 6. **Step 8f:** Cross-protocol E2E & **I1–I12** invariant test suite (Local ↔ Remote & Remote ↔ Remote), CI Docker integration workflow, and `README.md` NAS & Cloud setup guide.
