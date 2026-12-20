@@ -31,6 +31,8 @@
 pub mod common;
 pub mod mock;
 pub mod sftp;
+pub mod webdav;
+pub mod webdav_mock;
 
 pub use common::{
     RemoteConfigError, RemoteEndpointRef, RemoteFailureKind, RemoteProtocol, RemoteSecretField,
@@ -41,4 +43,8 @@ pub use common::{
 };
 pub use sftp::{
     KnownHostsPolicy, SftpAuthMethod, SftpEndpoint, SftpEndpointConfig, private_key_is_encrypted,
+};
+pub use webdav::{
+    WebDavEndpoint, WebDavEndpointConfig, is_strong_etag, parse_retry_after_secs,
+    strong_if_match_value,
 };

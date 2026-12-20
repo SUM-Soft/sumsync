@@ -25,6 +25,7 @@ use sumsync_remote::sftp::{
     KnownHostsPolicy as RemoteKnownHostsPolicy, SftpAuthMethod as RemoteSftpAuthMethod,
     SftpEndpoint, SftpEndpointConfig, private_key_is_encrypted,
 };
+use sumsync_remote::webdav::{WebDavEndpoint, WebDavEndpointConfig};
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
     ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, UploadSessionCipher,
@@ -1887,6 +1888,7 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
 /// `supports_server_side_move`, `supports_dir_move`, `supports_symlinks`) are reported once
 /// the protocol backend lands in Steps 8b–8e; until then the report carries
 /// `backend_implemented: false` and exits `0` when metadata + secrets verify.
+#[allow(clippy::too_many_lines)]
 async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<String, CliError> {
     let record = find_remote(state_db_path, &args.name)?
         .ok_or_else(|| remote_not_found_error(&args.name))?;
@@ -1917,57 +1919,95 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
         )));
     }
 
-    let (backend_implemented, probe, message) = if protocol == RemoteProtocol::Sftp {
-        // Step 8b: open the SFTP endpoint, run `probe_root()`, and report live connectivity +
-        // probed capabilities. ZERO secrets appear in the report (host keys are public; the
-        // probe payload carries only capability booleans).
-        let resolved = resolve_secret_store(
-            state_db_path,
-            args.vault.as_deref(),
-            args.keyfile.as_deref(),
-        )?;
-        let endpoint = build_sftp_endpoint(state_db_path, &record, None, None, &resolved, None)?;
-        // Fails closed (non-zero exit) with the canonical storage error when the root is
-        // unreachable, host-key verification fails, or the root is missing.
-        endpoint.probe_root().await?;
-        let caps = endpoint.capabilities();
-        let probe = RemoteProbeReport {
-            reachable: true,
-            case_folding: case_folding_label(caps.case_folding).to_owned(),
-            supports_atomic_rename: caps.supports_atomic_rename,
-            preserves_mtime: caps.preserves_mtime,
-            supports_server_side_move: caps.supports_server_side_move,
-            supports_dir_move: caps.supports_dir_move,
-            supports_symlinks: caps.supports_symlinks,
-        };
-        (
-            true,
-            Some(probe),
-            "SFTP backend probed successfully — strict known_hosts verified and capabilities \
-             probed (see the probe payload for case folding, atomic rename, mtime, move, and \
-             symlink support)"
-                .to_owned(),
-        )
-    } else {
-        let step = match protocol {
-            RemoteProtocol::WebDav => "8c",
-            RemoteProtocol::S3 => "8d",
-            RemoteProtocol::Smb => "8e",
-            RemoteProtocol::Sftp => "8b", // unreachable: SFTP is probed above
-        };
-        let message = if profile_stores_secrets(&record) {
-            format!(
-                "profile metadata and secrets verified in '{}' — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
-                record.secret_backend,
-                protocol.as_str()
+    let (backend_implemented, probe, message) = match protocol {
+        RemoteProtocol::Sftp => {
+            // Step 8b: open the SFTP endpoint, run `probe_root()`, and report live connectivity +
+            // probed capabilities. ZERO secrets appear in the report (host keys are public; the
+            // probe payload carries only capability booleans).
+            let resolved = resolve_secret_store(
+                state_db_path,
+                args.vault.as_deref(),
+                args.keyfile.as_deref(),
+            )?;
+            let endpoint =
+                build_sftp_endpoint(state_db_path, &record, None, None, &resolved, None)?;
+            // Fails closed (non-zero exit) with the canonical storage error when the root is
+            // unreachable, host-key verification fails, or the root is missing.
+            endpoint.probe_root().await?;
+            let caps = endpoint.capabilities();
+            let probe = RemoteProbeReport {
+                reachable: true,
+                case_folding: case_folding_label(caps.case_folding).to_owned(),
+                supports_atomic_rename: caps.supports_atomic_rename,
+                preserves_mtime: caps.preserves_mtime,
+                supports_server_side_move: caps.supports_server_side_move,
+                supports_dir_move: caps.supports_dir_move,
+                supports_symlinks: caps.supports_symlinks,
+            };
+            (
+                true,
+                Some(probe),
+                "SFTP backend probed successfully — strict known_hosts verified and capabilities \
+                 probed (see the probe payload for case folding, atomic rename, mtime, move, and \
+                 symlink support)"
+                    .to_owned(),
             )
-        } else {
-            format!(
-                "profile metadata verified (this auth mode stores no secrets) — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
-                protocol.as_str()
+        }
+        RemoteProtocol::WebDav => {
+            // Step 8c: open the WebDAV endpoint, run `probe_root()`, and report live connectivity
+            // + probed capabilities (case folding + atomic `MOVE Overwrite: T`). Anonymous
+            // profiles (`username == None`) skip `SecretStore` completely (headless-safe).
+            let store_arc: Arc<dyn SecretStore> = if profile_stores_secrets(&record) {
+                let resolved = resolve_secret_store(
+                    state_db_path,
+                    args.vault.as_deref(),
+                    args.keyfile.as_deref(),
+                )?;
+                ensure_secret_backend_matches(&record, resolved.backend_name)?;
+                resolved.store
+            } else {
+                Arc::new(sumsync_storage::MemorySecretStore::new())
+            };
+            let endpoint = build_webdav_endpoint(&record, None, None, store_arc, None)?;
+            endpoint.probe_root().await?;
+            let caps = endpoint.capabilities();
+            let probe = RemoteProbeReport {
+                reachable: true,
+                case_folding: case_folding_label(caps.case_folding).to_owned(),
+                supports_atomic_rename: caps.supports_atomic_rename,
+                preserves_mtime: caps.preserves_mtime,
+                supports_server_side_move: caps.supports_server_side_move,
+                supports_dir_move: caps.supports_dir_move,
+                supports_symlinks: caps.supports_symlinks,
+            };
+            (
+                true,
+                Some(probe),
+                "WebDAV backend probed successfully — root reachable and dynamic case/atomicity \
+                 capabilities probed (see the probe payload for details)"
+                    .to_owned(),
             )
-        };
-        (false, None, message)
+        }
+        RemoteProtocol::S3 | RemoteProtocol::Smb => {
+            let step = match protocol {
+                RemoteProtocol::S3 => "8d",
+                RemoteProtocol::Smb => "8e",
+                RemoteProtocol::Sftp | RemoteProtocol::WebDav => unreachable!(),
+            };
+            let message = if profile_stores_secrets(&record) {
+                format!(
+                    "profile metadata and secrets verified in '{}' — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
+                    record.secret_backend,
+                    protocol.as_str()
+                )
+            } else {
+                format!(
+                    "profile metadata verified (this auth mode stores no secrets) — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
+                    protocol.as_str()
+                )
+            };
+            (false, None, message)
+        }
     };
     let report = RemoteTestReport {
         name: record.name.clone(),
@@ -2193,15 +2233,12 @@ async fn build_job_endpoints(
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
 
-    // WebDAV / S3 / SMB backends land in Steps 8c–8e. Fail closed with an actionable message
+    // S3 / SMB backends land in Steps 8d–8e. Fail closed with an actionable message
     // BEFORE opening any secret store or endpoint connection.
     for cfg in [&left_cfg, &right_cfg] {
-        if matches!(
-            cfg,
-            EndpointConfig::WebDav { .. } | EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. }
-        ) {
+        if matches!(cfg, EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. }) {
             return Err(CliError::Usage(format!(
-                "remote endpoint '{}' is not yet executable: the WebDAV/S3/SMB protocol backends land in Steps 8c–8e of sumsync-remote. Manage profiles with `sumsync remote add/list/show/test/remove`.",
+                "remote endpoint '{}' is not yet executable: the S3/SMB protocol backends land in Steps 8d–8e of sumsync-remote. Manage profiles with `sumsync remote add/list/show/test/remove`.",
                 cfg.display_uri()
             )));
         }
@@ -2359,11 +2396,27 @@ fn build_single_endpoint(
             )?;
             Ok(Arc::new(endpoint))
         }
-        EndpointConfig::WebDav { .. } | EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. } => {
-            Err(CliError::Usage(
-                "remote NAS/cloud endpoints are not yet executable: the WebDAV/S3/SMB protocol backends land in Steps 8c–8e of sumsync-remote".to_owned(),
-            ))
+        EndpointConfig::WebDav {
+            profile,
+            root_path,
+        } => {
+            let record =
+                find_remote(state_db_path, profile)?.ok_or_else(|| remote_not_found_error(profile))?;
+            if profile_stores_secrets(&record) {
+                ensure_secret_backend_matches(&record, resolved_store.backend_name)?;
+            }
+            let endpoint = build_webdav_endpoint(
+                &record,
+                root_path.clone(),
+                Some(job),
+                resolved_store.store.clone(),
+                max_concurrency,
+            )?;
+            Ok(Arc::new(endpoint))
         }
+        EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. } => Err(CliError::Usage(
+            "remote S3/SMB endpoints are not yet executable: the S3/SMB protocol backends land in Steps 8d–8e of sumsync-remote".to_owned(),
+        )),
     }
 }
 
@@ -2445,6 +2498,44 @@ fn build_sftp_endpoint(
     endpoint = endpoint
         .with_job_id(job_id)
         .with_symlink_policy(symlink_policy);
+    Ok(endpoint)
+}
+
+/// Builds a live [`WebDavEndpoint`] for a persisted `webdav` remote profile record
+/// (`docs/specs/remote.md` §8.2.2, §8.4.2).
+fn build_webdav_endpoint(
+    record: &RemoteProfileRecord,
+    root_path: Option<RelPath>,
+    job: Option<&JobRecord>,
+    secret_store: Arc<dyn SecretStore>,
+    max_concurrency: Option<usize>,
+) -> Result<WebDavEndpoint, CliError> {
+    let RemoteConfig::WebDav(dav_cfg) = &record.config else {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' is not a webdav profile",
+            record.name
+        )));
+    };
+    let config = WebDavEndpointConfig {
+        profile_name: record.name.clone(),
+        endpoint_url: dav_cfg.endpoint_url.clone(),
+        username: dav_cfg.username.clone(),
+        base_path: dav_cfg.base_path.clone(),
+        root_path,
+        allow_insecure_http: dav_cfg.allow_insecure_http,
+        secret_store,
+    };
+    let mut endpoint = WebDavEndpoint::new(record.name.clone(), config)?;
+    if let Some(max_concurrency) = max_concurrency {
+        endpoint = endpoint.with_max_concurrency(max_concurrency);
+    }
+    let job_id = job.map_or("remote-test", |j| j.job_id.as_str());
+    endpoint = endpoint.with_job_id(job_id);
+    if let Some(job) = job
+        && let Some(folder) = job.config.versioning.trash_folder_name()
+    {
+        endpoint = endpoint.with_version_folder(folder);
+    }
     Ok(endpoint)
 }
 
