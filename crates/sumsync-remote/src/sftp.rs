@@ -2,8 +2,8 @@
 //! §8.4.1).
 //!
 //! Implements the [`sumsync_storage::StorageEndpoint`] + [`sumsync_storage::CaseProbeOps`]
-//! contracts over an SFTP v3 server using `russh 0.55` (pure-Rust SSH transport, `ring` + `rsa`
-//! features — zero `aws-lc-sys` / `libssh2-sys` / OpenSSL) and `russh-sftp 3.0`:
+//! contracts over an SFTP v3 server using `russh 0.66` (pure-Rust SSH transport, `ring` backend
+//! — zero `aws-lc-sys` / `libssh2-sys` / OpenSSL) and `russh-sftp 3.0`:
 //!
 //! - **Strict `known_hosts` host-key verification** (`strict` / `accept_new` TOFU / MITM fail-closed;
 //!   see the `known_hosts` verification module).
@@ -676,65 +676,65 @@ pub(crate) fn verify_expected_state(
         });
     };
 
-    if let Some(expected_kind) = expected.kind {
-        if actual.kind != expected_kind {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!("expected kind {expected_kind:?}, found {:?}", actual.kind),
-            });
-        }
+    if let Some(expected_kind) = expected.kind
+        && actual.kind != expected_kind
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected kind {expected_kind:?}, found {:?}", actual.kind),
+        });
     }
 
     if actual.kind != EntryKind::Directory {
-        if let Some(expected_size) = expected.size {
-            if actual.size != expected_size {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("expected size {expected_size}, found {}", actual.size),
-                });
-            }
+        if let Some(expected_size) = expected.size
+            && actual.size != expected_size
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("expected size {expected_size}, found {}", actual.size),
+            });
         }
-        if let Some(expected_mtime) = expected.mtime_ms {
-            if actual.mtime_ms != expected_mtime {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!(
-                        "expected mtime_ms {expected_mtime}, found {}",
-                        actual.mtime_ms
-                    ),
-                });
-            }
-        }
-    }
-
-    if let Some(ref expected_fid) = expected.file_id {
-        if actual.file_id.as_deref() != Some(expected_fid.as_str()) {
+        if let Some(expected_mtime) = expected.mtime_ms
+            && actual.mtime_ms != expected_mtime
+        {
             return Err(StorageError::PreconditionFailed {
                 path: path.clone(),
                 reason: format!(
-                    "expected file_id '{expected_fid}', found {:?}",
-                    actual.file_id
+                    "expected mtime_ms {expected_mtime}, found {}",
+                    actual.mtime_ms
                 ),
             });
         }
     }
 
-    if let Some(ref expected_etag) = expected.etag {
-        if actual.etag.as_deref() != Some(expected_etag.as_str()) {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!("expected etag '{expected_etag}', found {:?}", actual.etag),
-            });
-        }
+    if let Some(ref expected_fid) = expected.file_id
+        && actual.file_id.as_deref() != Some(expected_fid.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!(
+                "expected file_id '{expected_fid}', found {:?}",
+                actual.file_id
+            ),
+        });
     }
 
-    if let Some(ref expected_ctag) = expected.ctag {
-        if actual.ctag.as_deref() != Some(expected_ctag.as_str()) {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
-            });
-        }
+    if let Some(ref expected_etag) = expected.etag
+        && actual.etag.as_deref() != Some(expected_etag.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected etag '{expected_etag}', found {:?}", actual.etag),
+        });
+    }
+
+    if let Some(ref expected_ctag) = expected.ctag
+        && actual.ctag.as_deref() != Some(expected_ctag.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
+        });
     }
 
     Ok(())

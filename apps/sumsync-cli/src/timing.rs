@@ -75,10 +75,10 @@ impl PhaseTracker {
                 // Both parallel `ScanProgress` events (Left then Right) are emitted
                 // back-to-back after the concurrent scans finish; the second one closes the
                 // combined parallel scan phase (probe_root + Left/Right scan + delta merge).
-                if self.scan_progress_count == 2 {
-                    if let Some(scan) = self.scan_duration() {
-                        lines.push(format!("[scan] complete ({})", format_duration(scan)));
-                    }
+                if self.scan_progress_count == 2
+                    && let Some(scan) = self.scan_duration()
+                {
+                    lines.push(format!("[scan] complete ({})", format_duration(scan)));
                 }
             }
             ExecutionEvent::ReconciliationCompleted { .. } => {

@@ -279,27 +279,27 @@ impl StorageEndpoint for ResumableTestEndpoint {
             if n == 0 {
                 break;
             }
-            if let Some(limit) = fail_limit {
-                if streamed_this_call.saturating_add(n as u64) >= limit {
-                    let take = usize::try_from(limit.saturating_sub(streamed_this_call))
-                        .unwrap_or(0)
-                        .min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                    self.sessions
-                        .lock()
-                        .unwrap()
-                        .insert(url_key.clone(), buf.clone());
-                    on_checkpoint
-                        .call(ResumeContext {
-                            upload_session_url: session_url.clone(),
-                            bytes_transferred: buf.len() as u64,
-                            session_expires_ms: self.session_expires_ms,
-                        })
-                        .await?;
-                    return Err(StorageError::Transient(format!(
-                        "injected resumable drop after {limit} bytes"
-                    )));
-                }
+            if let Some(limit) = fail_limit
+                && streamed_this_call.saturating_add(n as u64) >= limit
+            {
+                let take = usize::try_from(limit.saturating_sub(streamed_this_call))
+                    .unwrap_or(0)
+                    .min(n);
+                buf.extend_from_slice(&chunk[..take]);
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .insert(url_key.clone(), buf.clone());
+                on_checkpoint
+                    .call(ResumeContext {
+                        upload_session_url: session_url.clone(),
+                        bytes_transferred: buf.len() as u64,
+                        session_expires_ms: self.session_expires_ms,
+                    })
+                    .await?;
+                return Err(StorageError::Transient(format!(
+                    "injected resumable drop after {limit} bytes"
+                )));
             }
             buf.extend_from_slice(&chunk[..n]);
             streamed_this_call = streamed_this_call.saturating_add(n as u64);
@@ -3085,12 +3085,12 @@ async fn apply_mutations(
             }
             MutationStep::DeleteLeft(i) => {
                 let p = RelPath::new(names[*i]).unwrap();
-                if let Ok(Some(entry)) = left.stat(&p).await {
-                    if entry.kind == EntryKind::File {
-                        let _ = left
-                            .delete_entry_if_unchanged(&p, &ExpectedEntryState::from_entry(&entry))
-                            .await;
-                    }
+                if let Ok(Some(entry)) = left.stat(&p).await
+                    && entry.kind == EntryKind::File
+                {
+                    let _ = left
+                        .delete_entry_if_unchanged(&p, &ExpectedEntryState::from_entry(&entry))
+                        .await;
                 }
             }
             MutationStep::ReplaceDirWithFileLeft => {
@@ -3101,13 +3101,13 @@ async fn apply_mutations(
                         .delete_entry_if_unchanged(&child_p, &ExpectedEntryState::from_entry(&c))
                         .await;
                 }
-                if let Ok(Some(d)) = left.stat(&dir_p).await {
-                    if d.kind == EntryKind::Directory {
-                        let _ = left
-                            .delete_entry_if_unchanged(&dir_p, &ExpectedEntryState::from_entry(&d))
-                            .await;
-                        let _ = left.seed_file(&dir_p, b"replaced-dir-file".as_slice(), ts);
-                    }
+                if let Ok(Some(d)) = left.stat(&dir_p).await
+                    && d.kind == EntryKind::Directory
+                {
+                    let _ = left
+                        .delete_entry_if_unchanged(&dir_p, &ExpectedEntryState::from_entry(&d))
+                        .await;
+                    let _ = left.seed_file(&dir_p, b"replaced-dir-file".as_slice(), ts);
                 }
             }
         }

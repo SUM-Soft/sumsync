@@ -429,67 +429,67 @@ fn verify_expected_state(
         });
     };
 
-    if let Some(expected_kind) = expected.kind {
-        if actual.kind != expected_kind {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!("expected kind {expected_kind:?}, found {:?}", actual.kind),
-            });
-        }
+    if let Some(expected_kind) = expected.kind
+        && actual.kind != expected_kind
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected kind {expected_kind:?}, found {:?}", actual.kind),
+        });
     }
 
     // Spec (§4): for EntryKind::Directory, size and mtime_ms MUST NOT be compared
     // because creating/deleting children mutates parent directory timestamps.
     if actual.kind != EntryKind::Directory {
-        if let Some(expected_size) = expected.size {
-            if actual.size != expected_size {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("expected size {expected_size}, found {}", actual.size),
-                });
-            }
+        if let Some(expected_size) = expected.size
+            && actual.size != expected_size
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("expected size {expected_size}, found {}", actual.size),
+            });
         }
-        if let Some(expected_mtime) = expected.mtime_ms {
-            if actual.mtime_ms != expected_mtime {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!(
-                        "expected mtime_ms {expected_mtime}, found {}",
-                        actual.mtime_ms
-                    ),
-                });
-            }
-        }
-    }
-
-    if let Some(ref expected_fid) = expected.file_id {
-        if actual.file_id.as_deref() != Some(expected_fid.as_str()) {
+        if let Some(expected_mtime) = expected.mtime_ms
+            && actual.mtime_ms != expected_mtime
+        {
             return Err(StorageError::PreconditionFailed {
                 path: path.clone(),
                 reason: format!(
-                    "expected file_id '{expected_fid}', found {:?}",
-                    actual.file_id
+                    "expected mtime_ms {expected_mtime}, found {}",
+                    actual.mtime_ms
                 ),
             });
         }
     }
 
-    if let Some(ref expected_etag) = expected.etag {
-        if actual.etag.as_deref() != Some(expected_etag.as_str()) {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!("expected etag '{expected_etag}', found {:?}", actual.etag),
-            });
-        }
+    if let Some(ref expected_fid) = expected.file_id
+        && actual.file_id.as_deref() != Some(expected_fid.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!(
+                "expected file_id '{expected_fid}', found {:?}",
+                actual.file_id
+            ),
+        });
     }
 
-    if let Some(ref expected_ctag) = expected.ctag {
-        if actual.ctag.as_deref() != Some(expected_ctag.as_str()) {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
-            });
-        }
+    if let Some(ref expected_etag) = expected.etag
+        && actual.etag.as_deref() != Some(expected_etag.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected etag '{expected_etag}', found {:?}", actual.etag),
+        });
+    }
+
+    if let Some(ref expected_ctag) = expected.ctag
+        && actual.ctag.as_deref() != Some(expected_ctag.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
+        });
     }
 
     Ok(())
@@ -1330,13 +1330,13 @@ impl StorageEndpoint for LocalEndpoint {
                     None => None,
                 };
 
-                if let Some(ref entry) = existing_entry {
-                    if entry.kind == EntryKind::Directory {
-                        return Err(StorageError::PreconditionFailed {
-                            path: path_c.clone(),
-                            reason: "cannot overwrite a directory with a file".to_owned(),
-                        });
-                    }
+                if let Some(ref entry) = existing_entry
+                    && entry.kind == EntryKind::Directory
+                {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path_c.clone(),
+                        reason: "cannot overwrite a directory with a file".to_owned(),
+                    });
                 }
                 if let Some(ref exp) = expected_c {
                     verify_expected_state(
@@ -1545,15 +1545,15 @@ impl StorageEndpoint for LocalEndpoint {
                         return Err(err);
                     }
                 };
-                if let Some(expected_hash) = expected_hash {
-                    if computed != expected_hash {
-                        cleanup_temp(temp_path).await;
-                        return Err(StorageError::VerificationMismatch {
-                            path: path_owned,
-                            expected: expected_hash.value,
-                            actual: computed.value,
-                        });
-                    }
+                if let Some(expected_hash) = expected_hash
+                    && computed != expected_hash
+                {
+                    cleanup_temp(temp_path).await;
+                    return Err(StorageError::VerificationMismatch {
+                        path: path_owned,
+                        expected: expected_hash.value,
+                        actual: computed.value,
+                    });
                 }
                 Some(computed)
             }
@@ -1592,13 +1592,13 @@ impl StorageEndpoint for LocalEndpoint {
                     )?),
                     None => None,
                 };
-                if let Some(ref e) = existing_entry {
-                    if e.kind == EntryKind::Directory {
-                        return Err(StorageError::PreconditionFailed {
-                            path: path_owned.clone(),
-                            reason: "target became a directory before commit".to_owned(),
-                        });
-                    }
+                if let Some(ref e) = existing_entry
+                    && e.kind == EntryKind::Directory
+                {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path_owned.clone(),
+                        reason: "target became a directory before commit".to_owned(),
+                    });
                 }
                 if let Some(ref exp) = expected_cloned {
                     verify_expected_state(
@@ -1831,13 +1831,13 @@ impl StorageEndpoint for LocalEndpoint {
                 )?),
                 None => None,
             };
-            if let Some(ref entry) = existing_entry {
-                if entry.kind == EntryKind::Directory {
-                    return Err(StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: "cannot replace a directory with a symlink".to_owned(),
-                    });
-                }
+            if let Some(ref entry) = existing_entry
+                && entry.kind == EntryKind::Directory
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "cannot replace a directory with a symlink".to_owned(),
+                });
             }
             verify_expected_state(
                 &path,

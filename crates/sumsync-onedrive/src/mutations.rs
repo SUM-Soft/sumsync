@@ -207,52 +207,52 @@ pub(crate) fn verify_expected_state(
         });
     };
 
-    if let Some(expected_kind) = expected.kind {
-        if actual.entry.kind != expected_kind {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: format!(
-                    "expected kind {expected_kind:?}, found {:?}",
-                    actual.entry.kind
-                ),
-            });
-        }
+    if let Some(expected_kind) = expected.kind
+        && actual.entry.kind != expected_kind
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!(
+                "expected kind {expected_kind:?}, found {:?}",
+                actual.entry.kind
+            ),
+        });
     }
 
     // Spec (§4): for EntryKind::Directory, size and mtime_ms MUST NOT be compared because
     // creating/deleting children mutates parent directory timestamps.
     if actual.entry.kind != EntryKind::Directory {
-        if let Some(expected_size) = expected.size {
-            if actual.entry.size != expected_size {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("expected size {expected_size}, found {}", actual.entry.size),
-                });
-            }
+        if let Some(expected_size) = expected.size
+            && actual.entry.size != expected_size
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("expected size {expected_size}, found {}", actual.entry.size),
+            });
         }
-        if let Some(expected_mtime) = expected.mtime_ms {
-            if actual.entry.mtime_ms != expected_mtime {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!(
-                        "expected mtime_ms {expected_mtime}, found {}",
-                        actual.entry.mtime_ms
-                    ),
-                });
-            }
-        }
-    }
-
-    if let Some(ref expected_fid) = expected.file_id {
-        if actual.entry.file_id.as_deref() != Some(expected_fid.as_str()) {
+        if let Some(expected_mtime) = expected.mtime_ms
+            && actual.entry.mtime_ms != expected_mtime
+        {
             return Err(StorageError::PreconditionFailed {
                 path: path.clone(),
                 reason: format!(
-                    "expected file_id '{expected_fid}', found {:?}",
-                    actual.entry.file_id
+                    "expected mtime_ms {expected_mtime}, found {}",
+                    actual.entry.mtime_ms
                 ),
             });
         }
+    }
+
+    if let Some(ref expected_fid) = expected.file_id
+        && actual.entry.file_id.as_deref() != Some(expected_fid.as_str())
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!(
+                "expected file_id '{expected_fid}', found {:?}",
+                actual.entry.file_id
+            ),
+        });
     }
 
     if let Some(ref expected_etag) = expected.etag {
@@ -366,15 +366,15 @@ pub(crate) async fn create_upload_session(
     let last_modified = format_unix_ms_to_rfc3339(mtime_ms)?;
 
     let req = if expected_target.exists {
-        if let Some(kind) = expected_target.kind {
-            if kind != EntryKind::File {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!(
-                        "cannot overwrite non-file entry ({kind:?}) via createUploadSession"
-                    ),
-                });
-            }
+        if let Some(kind) = expected_target.kind
+            && kind != EntryKind::File
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "cannot overwrite non-file entry ({kind:?}) via createUploadSession"
+                ),
+            });
         }
 
         let (item_id, etag) = resolve_existing_file_for_conditional_op(
@@ -497,26 +497,27 @@ pub(crate) async fn write_empty_file(
     let source_hash = before_commit.run().await?;
     let expected_empty_hash = ContentHash::new(HashAlgorithm::QuickXor, EMPTY_QUICK_XOR_HASH)
         .expect("static empty QuickXorHash is valid");
-    if let Some(ref src_hash) = source_hash {
-        if src_hash.alg == HashAlgorithm::QuickXor && src_hash.value != EMPTY_QUICK_XOR_HASH {
-            return Err(StorageError::VerificationMismatch {
-                path: path.clone(),
-                expected: src_hash.value.clone(),
-                actual: EMPTY_QUICK_XOR_HASH.to_owned(),
-            });
-        }
+    if let Some(ref src_hash) = source_hash
+        && src_hash.alg == HashAlgorithm::QuickXor
+        && src_hash.value != EMPTY_QUICK_XOR_HASH
+    {
+        return Err(StorageError::VerificationMismatch {
+            path: path.clone(),
+            expected: src_hash.value.clone(),
+            actual: EMPTY_QUICK_XOR_HASH.to_owned(),
+        });
     }
 
     // Enforce target precondition strictly before sending PUT .../content (which is not
     // documented as guaranteed conditional on Graph).
     let put_req = if expected_target.exists {
-        if let Some(kind) = expected_target.kind {
-            if kind != EntryKind::File {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("cannot overwrite non-file entry ({kind:?}) with 0-byte file"),
-                });
-            }
+        if let Some(kind) = expected_target.kind
+            && kind != EntryKind::File
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("cannot overwrite non-file entry ({kind:?}) with 0-byte file"),
+            });
         }
         if expected_target.etag.is_none() && !has_concrete_precondition(expected_target) {
             return Err(StorageError::PreconditionFailed {
@@ -869,11 +870,10 @@ pub(crate) async fn move_entry(
             }
             if let Ok(live_pid) =
                 resolve_parent_folder_id(client, drive_prefix, root_path, folder_cache, to).await
+                && dest_parent_id.as_deref() != Some(live_pid.as_str())
             {
-                if dest_parent_id.as_deref() != Some(live_pid.as_str()) {
-                    dest_parent_id = Some(live_pid);
-                    continue;
-                }
+                dest_parent_id = Some(live_pid);
+                continue;
             }
         }
         break resp;
@@ -936,16 +936,16 @@ pub(crate) async fn delete_entry(
 
     // Fast path ONLY for confirmed regular files carrying both item_id and concrete eTag:
     // Graph enforces `If-Match` atomically on `DELETE /items/{id}`.
-    if expected.kind == Some(EntryKind::File) {
-        if let (Some(id), Some(etag)) = (
+    if expected.kind == Some(EntryKind::File)
+        && let (Some(id), Some(etag)) = (
             expected.file_id.as_deref().filter(|s| !s.trim().is_empty()),
             expected.etag.as_deref(),
-        ) {
-            let valid_etag = validate_if_match_etag(path, Some(etag))?;
-            let res = send_conditional_delete(client, drive_prefix, id, valid_etag, path).await;
-            folder_cache.invalidate_path(path);
-            return res;
-        }
+        )
+    {
+        let valid_etag = validate_if_match_etag(path, Some(etag))?;
+        let res = send_conditional_delete(client, drive_prefix, id, valid_etag, path).await;
+        folder_cache.invalidate_path(path);
+        return res;
     }
 
     if expected.etag.is_none() && !has_concrete_precondition(expected) {
@@ -1025,14 +1025,15 @@ pub(crate) async fn create_dir_all_with_entry(
 
             // Reuse cached `(parent_key, exact_nfc_segment) -> item_id` for strict ancestors so
             // creating nested directories skips already-resolved parent segments.
-            if allow_cache && idx < last_idx {
-                if let Some(cached_id) = folder_cache.get_child(&parent_key, seg) {
-                    used_cache = true;
-                    parent_key = ParentKey::ItemId(cached_id.clone());
-                    parent_id = Some(cached_id);
-                    current_rel = Some(step_rel);
-                    continue;
-                }
+            if allow_cache
+                && idx < last_idx
+                && let Some(cached_id) = folder_cache.get_child(&parent_key, seg)
+            {
+                used_cache = true;
+                parent_key = ParentKey::ItemId(cached_id.clone());
+                parent_id = Some(cached_id);
+                current_rel = Some(step_rel);
+                continue;
             }
 
             let target = if let Some(ref pid) = parent_id {

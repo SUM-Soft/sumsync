@@ -383,10 +383,11 @@ pub(crate) fn run_migrations(
         let from_version = migration.target_version - 1;
         // Only back up pre-existing databases (never a brand-new `v0` DB initializing through
         // multiple versions in a single fresh open).
-        if initial_version > 0 && from_version > 0 {
-            if let Some(path) = db_path {
-                create_online_backup_from_path(path, from_version)?;
-            }
+        if initial_version > 0
+            && from_version > 0
+            && let Some(path) = db_path
+        {
+            create_online_backup_from_path(path, from_version)?;
         }
 
         tx.execute_batch(migration.sql)

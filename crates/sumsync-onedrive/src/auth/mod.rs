@@ -1012,12 +1012,11 @@ impl OAuthTokenProvider {
         let skew_ms =
             i64::try_from(self.oauth.config().refresh_skew.as_millis()).unwrap_or(i64::MAX);
 
-        if !force {
-            if let Some(cached) = &guard.access_token {
-                if now_ms.saturating_add(skew_ms) < guard.expires_at_ms {
-                    return Ok(cached.clone());
-                }
-            }
+        if !force
+            && let Some(cached) = &guard.access_token
+            && now_ms.saturating_add(skew_ms) < guard.expires_at_ms
+        {
+            return Ok(cached.clone());
         }
 
         let current_refresh = if let Some(rt) = &guard.refresh_token {

@@ -35,10 +35,10 @@ impl CacheInner {
         queue.push_back(item_id.to_owned());
 
         while let Some(id) = queue.pop_front() {
-            if let Some(key) = self.by_item_id.remove(&id) {
-                if self.children.get(&key).map(String::as_str) == Some(id.as_str()) {
-                    self.children.remove(&key);
-                }
+            if let Some(key) = self.by_item_id.remove(&id)
+                && self.children.get(&key).map(String::as_str) == Some(id.as_str())
+            {
+                self.children.remove(&key);
             }
             let parent_key = ParentKey::ItemId(id);
             let child_keys: Vec<(ParentKey, String)> = self
@@ -62,16 +62,16 @@ impl CacheInner {
         }
         // If this `item_id` was previously recorded under a different parent or name (e.g.
         // moved or renamed), remove its stale mapping while keeping its children intact.
-        if let Some(old_key) = self.by_item_id.remove(&item_id) {
-            if self.children.get(&old_key).map(String::as_str) == Some(item_id.as_str()) {
-                self.children.remove(&old_key);
-            }
+        if let Some(old_key) = self.by_item_id.remove(&item_id)
+            && self.children.get(&old_key).map(String::as_str) == Some(item_id.as_str())
+        {
+            self.children.remove(&old_key);
         }
         let key = (parent, segment.to_owned());
-        if let Some(prev_id) = self.children.insert(key.clone(), item_id.clone()) {
-            if prev_id != item_id {
-                self.by_item_id.remove(&prev_id);
-            }
+        if let Some(prev_id) = self.children.insert(key.clone(), item_id.clone())
+            && prev_id != item_id
+        {
+            self.by_item_id.remove(&prev_id);
         }
         self.by_item_id.insert(item_id, key);
     }

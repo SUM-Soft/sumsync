@@ -848,10 +848,10 @@ fn reconstruct_index_and_snapshot(
 
     let mut by_path: BTreeMap<RelPath, Vec<&IndexedRemoteItem>> = BTreeMap::new();
     for item_id in &item_ids {
-        if let Some(item) = working.get(item_id) {
-            if let Some(rel_path) = &item.rel_path {
-                by_path.entry(rel_path.clone()).or_default().push(item);
-            }
+        if let Some(item) = working.get(item_id)
+            && let Some(rel_path) = &item.rel_path
+        {
+            by_path.entry(rel_path.clone()).or_default().push(item);
         }
     }
 

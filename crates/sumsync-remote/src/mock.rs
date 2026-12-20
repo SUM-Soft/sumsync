@@ -1,5 +1,5 @@
 //! In-process, filesystem-backed SFTP v3 server for SumSync integration tests
-//! (`docs/specs/remote.md` §8.5). Built on `russh 0.55` (pure-Rust SSH server) +
+//! (`docs/specs/remote.md` §8.5). Built on `russh 0.66` (pure-Rust SSH server) +
 //! `russh-sftp 3.0` (`russh_sftp::server`), serving a local temporary directory as the SFTP root.
 //!
 //! This is test infrastructure modelled on `sumsync-onedrive::mock` (the stateful Graph mock):
@@ -43,7 +43,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use russh::keys::ssh_key::{PrivateKey, PublicKey};
-use russh::server::{Auth, Msg, Session};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
@@ -570,7 +570,7 @@ impl russh::server::Handler for SftpSessionHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &PublicKey,
+        _public_key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
@@ -578,10 +578,12 @@ impl russh::server::Handler for SftpSessionHandler {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channels.lock().await.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn subsystem_request(

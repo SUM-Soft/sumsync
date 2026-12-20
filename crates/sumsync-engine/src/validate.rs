@@ -61,21 +61,19 @@ pub fn validate_remote_path(
             }
         }
 
-        if check_control_chars {
-            if let Some(ctrl) = seg.chars().find(|&c| (c as u32) <= 0x1F) {
-                return Some(format!(
-                    "path component '{seg}' contains forbidden control character U+{:04X}",
-                    ctrl as u32
-                ));
-            }
+        if check_control_chars && let Some(ctrl) = seg.chars().find(|&c| (c as u32) <= 0x1F) {
+            return Some(format!(
+                "path component '{seg}' contains forbidden control character U+{:04X}",
+                ctrl as u32
+            ));
         }
 
-        if !caps.disallowed_chars.is_empty() {
-            if let Some(bad) = seg.chars().find(|&c| caps.disallowed_chars.contains(c)) {
-                return Some(format!(
-                    "path component '{seg}' contains forbidden character '{bad}'"
-                ));
-            }
+        if !caps.disallowed_chars.is_empty()
+            && let Some(bad) = seg.chars().find(|&c| caps.disallowed_chars.contains(c))
+        {
+            return Some(format!(
+                "path component '{seg}' contains forbidden character '{bad}'"
+            ));
         }
 
         if caps.forbids_leading_space && seg.starts_with(char::is_whitespace) {
@@ -98,10 +96,10 @@ pub fn validate_remote_path(
             ));
         }
 
-        if caps.forbids_onedrive_reserved_names {
-            if let Some(reason) = check_onedrive_rules(seg, seg_idx, depth, kind, caps) {
-                return Some(reason);
-            }
+        if caps.forbids_onedrive_reserved_names
+            && let Some(reason) = check_onedrive_rules(seg, seg_idx, depth, kind, caps)
+        {
+            return Some(reason);
         }
     }
 
@@ -241,15 +239,14 @@ pub(crate) fn run_validation_and_safety(state: &mut PlannerState<'_>) {
         let any_write_survives = triggering_writes
             .iter()
             .any(|wid| state.ops.contains_key(wid));
-        if !any_write_survives {
-            if let Some(Action::Delete {
+        if !any_write_survives
+            && let Some(Action::Delete {
                 pre_replace,
                 action_group_id: None,
                 ..
             }) = state.ops.get_mut(&del_op_id)
-            {
-                *pre_replace = false;
-            }
+        {
+            *pre_replace = false;
         }
     }
 
@@ -581,16 +578,16 @@ fn validate_post_plan_case_collisions(state: &mut PlannerState<'_>) -> bool {
                 .filter_map(|(&op_id, action)| {
                     let mut hit_issues: Vec<usize> = Vec::new();
                     let mut collect_hits = |path: &RelPath| {
-                        if let Some(&idx) = colliding_path_to_issue.get(path) {
-                            if !hit_issues.contains(&idx) {
-                                hit_issues.push(idx);
-                            }
+                        if let Some(&idx) = colliding_path_to_issue.get(path)
+                            && !hit_issues.contains(&idx)
+                        {
+                            hit_issues.push(idx);
                         }
                         for anc in path.ancestors() {
-                            if let Some(&idx) = colliding_path_to_issue.get(&anc) {
-                                if !hit_issues.contains(&idx) {
-                                    hit_issues.push(idx);
-                                }
+                            if let Some(&idx) = colliding_path_to_issue.get(&anc)
+                                && !hit_issues.contains(&idx)
+                            {
+                                hit_issues.push(idx);
                             }
                         }
                     };

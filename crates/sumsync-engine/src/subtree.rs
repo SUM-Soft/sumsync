@@ -636,11 +636,10 @@ fn compute_post_plan_kind_sets(
             pre_replace: false,
             ..
         } = action
+            && *s == side
         {
-            if *s == side {
-                dirs.remove(path);
-                non_dirs.remove(path);
-            }
+            dirs.remove(path);
+            non_dirs.remove(path);
         }
     }
 
@@ -842,10 +841,9 @@ pub(crate) fn compute_surviving_paths_on_side(
             pre_replace: false,
             ..
         } = action
+            && *s == side
         {
-            if *s == side {
-                surviving.remove(path);
-            }
+            surviving.remove(path);
         }
     }
 

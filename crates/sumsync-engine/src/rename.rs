@@ -243,14 +243,14 @@ fn detect_directory_moves(
     // (avoiding O(D * N) scans across snapshots when many directories move).
     let mut source_new_paths_by_fid: HashMap<String, Vec<RelPath>> = HashMap::new();
     for (p, entry) in &state.snapshot(source_side).entries {
-        if state.entry_on(target_side, p).is_none() && !state.compiled_filters.is_system_excluded(p)
+        if state.entry_on(target_side, p).is_none()
+            && !state.compiled_filters.is_system_excluded(p)
+            && let Some(fid) = entry.file_id.as_deref()
         {
-            if let Some(fid) = entry.file_id.as_deref() {
-                source_new_paths_by_fid
-                    .entry(fid.to_owned())
-                    .or_default()
-                    .push(p.clone());
-            }
+            source_new_paths_by_fid
+                .entry(fid.to_owned())
+                .or_default()
+                .push(p.clone());
         }
     }
 
@@ -1065,12 +1065,11 @@ fn effective_target_hash_for_fallback<'a>(
         return state.baseline_entry(old_path).and_then(|b| b.hash.as_ref());
     }
     // In Mirror, trust `baseline.hash` ONLY if `target_side` matches `baseline`.
-    if let Some(base) = state.baseline_entry(old_path) {
-        if compare_with_baseline(target_side, t_entry, base, &state.compare_ctx)
+    if let Some(base) = state.baseline_entry(old_path)
+        && compare_with_baseline(target_side, t_entry, base, &state.compare_ctx)
             == CompareOutcome::Equal
-        {
-            return base.hash.as_ref();
-        }
+    {
+        return base.hash.as_ref();
     }
     None
 }

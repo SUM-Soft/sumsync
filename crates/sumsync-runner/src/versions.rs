@@ -1753,12 +1753,12 @@ async fn scan_endpoint_version_root(
     }
 
     // Check if the version root itself is a symlink on the endpoint.
-    if let Some(root_entry) = snapshot.entries.get(&version_prefix) {
-        if root_entry.kind == EntryKind::Symlink {
-            return Err(RunnerError::Storage(StorageError::PermissionDenied(
-                format!("refusing to traverse symlink version root '{version_prefix}'"),
-            )));
-        }
+    if let Some(root_entry) = snapshot.entries.get(&version_prefix)
+        && root_entry.kind == EntryKind::Symlink
+    {
+        return Err(RunnerError::Storage(StorageError::PermissionDenied(
+            format!("refusing to traverse symlink version root '{version_prefix}'"),
+        )));
     }
 
     let symlink_paths: HashSet<&RelPath> = snapshot
@@ -1778,10 +1778,9 @@ async fn scan_endpoint_version_root(
                 .ancestors()
                 .iter()
                 .any(|anc| symlink_paths.contains(anc))
+            && let Some(parent) = path.parent()
         {
-            if let Some(parent) = path.parent() {
-                non_empty_dirs.insert(parent);
-            }
+            non_empty_dirs.insert(parent);
         }
     }
 
@@ -1923,15 +1922,15 @@ fn check_local_destination_containment(
             let nfc_name = entry_seg_rel.as_str();
             if nfc_name == *seg {
                 exact_matches.push(entry.path());
-            } else if let Some(ref want_fold) = target_fold {
-                if caps.case_fold(&entry_seg_rel) == *want_fold {
-                    return Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        path: step_rel,
-                        reason: format!(
-                            "case-aliasing collision on case-insensitive endpoint with existing entry '{name_str}'"
-                        ),
-                    }));
-                }
+            } else if let Some(ref want_fold) = target_fold
+                && caps.case_fold(&entry_seg_rel) == *want_fold
+            {
+                return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                    path: step_rel,
+                    reason: format!(
+                        "case-aliasing collision on case-insensitive endpoint with existing entry '{name_str}'"
+                    ),
+                }));
             }
         }
 
@@ -2023,21 +2022,21 @@ async fn check_endpoint_destination_containment(
         }
     }
 
-    if !caps.is_case_sensitive() {
-        if let ScanResult::Full { snapshot, .. } = endpoint.scan(None).await? {
-            let mut candidates = dest_path.ancestors();
-            candidates.push(dest_path.clone());
-            for candidate in candidates {
-                let want_fold = caps.case_fold(&candidate);
-                for existing in snapshot.entries.keys() {
-                    if existing != &candidate && caps.case_fold(existing) == want_fold {
-                        return Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                            path: candidate,
-                            reason: format!(
-                                "case-aliasing collision on case-insensitive endpoint with existing entry '{existing}'"
-                            ),
-                        }));
-                    }
+    if !caps.is_case_sensitive()
+        && let ScanResult::Full { snapshot, .. } = endpoint.scan(None).await?
+    {
+        let mut candidates = dest_path.ancestors();
+        candidates.push(dest_path.clone());
+        for candidate in candidates {
+            let want_fold = caps.case_fold(&candidate);
+            for existing in snapshot.entries.keys() {
+                if existing != &candidate && caps.case_fold(existing) == want_fold {
+                    return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                        path: candidate,
+                        reason: format!(
+                            "case-aliasing collision on case-insensitive endpoint with existing entry '{existing}'"
+                        ),
+                    }));
                 }
             }
         }

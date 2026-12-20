@@ -317,10 +317,11 @@ fn assert_no_temp_remnants(root: &Path) {
             {
                 found.push(item.path().display().to_string());
             }
-            if let Ok(meta) = fs::symlink_metadata(item.path()) {
-                if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-                    walk(&item.path(), found);
-                }
+            if let Ok(meta) = fs::symlink_metadata(item.path())
+                && meta.is_dir()
+                && !is_symlink_or_reparse(&meta)
+            {
+                walk(&item.path(), found);
             }
         }
     }

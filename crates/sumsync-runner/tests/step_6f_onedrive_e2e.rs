@@ -1061,10 +1061,10 @@ async fn dual_write_sigkill_after_final_chunk_commit_reconciles_case_a_without_r
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
     server.set_upload_event_hook(move |ev| {
-        if matches!(ev, MockUploadEvent::FinalCommitted { .. }) {
-            if let Some(sender) = tx_cell.lock().unwrap().take() {
-                let _ = sender.send(());
-            }
+        if matches!(ev, MockUploadEvent::FinalCommitted { .. })
+            && let Some(sender) = tx_cell.lock().unwrap().take()
+        {
+            let _ = sender.send(());
         }
     });
 

@@ -783,7 +783,7 @@ fn decode_hex_key(hex: &str) -> Result<Zeroizing<[u8; UPLOAD_SESSION_KEY_LEN]>, 
         ));
     }
     let mut out = Zeroizing::new([0u8; UPLOAD_SESSION_KEY_LEN]);
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| {
             CryptoError::Serialization("serialized key contains non-hex character".to_owned())
         })?;

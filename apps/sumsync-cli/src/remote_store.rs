@@ -354,16 +354,16 @@ fn save_remotes_atomic(
     ensure_owner_only_dir(&state_dir)?;
 
     let target = remotes_registry_path(state_db_path);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(CliError::Io(io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to overwrite symlinked remotes registry at '{}'",
-                    target.display()
-                ),
-            )));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CliError::Io(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite symlinked remotes registry at '{}'",
+                target.display()
+            ),
+        )));
     }
 
     let payload = RemotesRegistryFile {

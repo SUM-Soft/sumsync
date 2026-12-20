@@ -389,10 +389,10 @@ impl DriveState {
             }
             FakeItemData::File { content, quick_xor } => {
                 obj.insert("size".to_owned(), json!(content.len() as u64));
-                if !(for_delta && self.omit_ctag_in_delta) {
-                    if let Some(ref ctag) = item.ctag {
-                        obj.insert("cTag".to_owned(), json!(ctag));
-                    }
+                if !(for_delta && self.omit_ctag_in_delta)
+                    && let Some(ref ctag) = item.ctag
+                {
+                    obj.insert("cTag".to_owned(), json!(ctag));
                 }
                 let qx_val = if corrupt_quickxor {
                     corrupt_quickxor_string(quick_xor)
@@ -702,14 +702,14 @@ impl DriveState {
             .or_else(|| query.get("delta_from"))
             .and_then(|s| s.parse().ok());
 
-        if let Some(from_seq) = token_seq {
-            if from_seq < self.min_valid_cursor_seq {
-                return MockResponse::graph_error(
-                    StatusCode::GONE,
-                    "resyncRequired",
-                    "Delta token expired; full resync required",
-                );
-            }
+        if let Some(from_seq) = token_seq
+            && from_seq < self.min_valid_cursor_seq
+        {
+            return MockResponse::graph_error(
+                StatusCode::GONE,
+                "resyncRequired",
+                "Delta token expired; full resync required",
+            );
         }
 
         let snapshot_to_seq: u64 = query
@@ -1024,52 +1024,50 @@ impl DriveState {
             );
         };
 
-        if let Some(range_hdr) = req.header("range") {
-            if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-                if let Some((start_s, end_s)) = spec.split_once('-') {
-                    if let Ok(start) = start_s.trim().parse::<usize>() {
-                        if start >= content.len() {
-                            return MockResponse::graph_error(
-                                StatusCode::RANGE_NOT_SATISFIABLE,
-                                "invalidRange",
-                                "Range start >= file length",
-                            );
-                        }
-                        let end = if end_s.trim().is_empty() {
-                            content.len() - 1
-                        } else {
-                            end_s
-                                .trim()
-                                .parse::<usize>()
-                                .unwrap_or(content.len() - 1)
-                                .min(content.len() - 1)
-                        };
-                        if end < start {
-                            return MockResponse::graph_error(
-                                StatusCode::RANGE_NOT_SATISFIABLE,
-                                "invalidRange",
-                                "Range end < start",
-                            );
-                        }
-                        let slice = content[start..=end].to_vec();
-                        return MockResponse {
-                            status: StatusCode::PARTIAL_CONTENT,
-                            headers: vec![
-                                (
-                                    "Content-Type".to_owned(),
-                                    "application/octet-stream".to_owned(),
-                                ),
-                                (
-                                    "Content-Range".to_owned(),
-                                    format!("bytes {start}-{end}/{}", content.len()),
-                                ),
-                            ],
-                            body: slice,
-                            delay: Duration::ZERO,
-                        };
-                    }
-                }
+        if let Some(range_hdr) = req.header("range")
+            && let Some(spec) = range_hdr.strip_prefix("bytes=")
+            && let Some((start_s, end_s)) = spec.split_once('-')
+            && let Ok(start) = start_s.trim().parse::<usize>()
+        {
+            if start >= content.len() {
+                return MockResponse::graph_error(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "invalidRange",
+                    "Range start >= file length",
+                );
             }
+            let end = if end_s.trim().is_empty() {
+                content.len() - 1
+            } else {
+                end_s
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(content.len() - 1)
+                    .min(content.len() - 1)
+            };
+            if end < start {
+                return MockResponse::graph_error(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "invalidRange",
+                    "Range end < start",
+                );
+            }
+            let slice = content[start..=end].to_vec();
+            return MockResponse {
+                status: StatusCode::PARTIAL_CONTENT,
+                headers: vec![
+                    (
+                        "Content-Type".to_owned(),
+                        "application/octet-stream".to_owned(),
+                    ),
+                    (
+                        "Content-Range".to_owned(),
+                        format!("bytes {start}-{end}/{}", content.len()),
+                    ),
+                ],
+                body: slice,
+                delay: Duration::ZERO,
+            };
         }
 
         MockResponse {
@@ -1097,14 +1095,14 @@ impl DriveState {
             );
         };
 
-        if let Some(if_match) = req.header("if-match") {
-            if if_match != existing_etag {
-                return MockResponse::graph_error(
-                    StatusCode::PRECONDITION_FAILED,
-                    "preconditionFailed",
-                    "If-Match eTag mismatch on PUT /content",
-                );
-            }
+        if let Some(if_match) = req.header("if-match")
+            && if_match != existing_etag
+        {
+            return MockResponse::graph_error(
+                StatusCode::PRECONDITION_FAILED,
+                "preconditionFailed",
+                "If-Match eTag mismatch on PUT /content",
+            );
         }
 
         let etag = self.alloc_etag();
@@ -1634,14 +1632,14 @@ impl DriveState {
                 );
             }
             // Check sibling collision with any OTHER active item in target parent.
-            if let Some(other) = self.find_active_child(pid, &new_name) {
-                if other.id != item_id {
-                    return MockResponse::graph_error(
-                        StatusCode::CONFLICT,
-                        "nameAlreadyExists",
-                        &format!("sibling '{new_name}' already exists in target folder"),
-                    );
-                }
+            if let Some(other) = self.find_active_child(pid, &new_name)
+                && other.id != item_id
+            {
+                return MockResponse::graph_error(
+                    StatusCode::CONFLICT,
+                    "nameAlreadyExists",
+                    &format!("sibling '{new_name}' already exists in target folder"),
+                );
             }
         }
 

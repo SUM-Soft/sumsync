@@ -651,13 +651,13 @@ impl StateStore {
         deleted_item_ids: &[String],
         cursor: Option<&EndpointCursor>,
     ) -> Result<(), StateError> {
-        if let Some(c) = cursor {
-            if c.job_id != lease.job_id || c.side != side {
-                return Err(StateError::InvalidArgument(format!(
-                    "cursor ({}, {:?}) does not match lease/side ({}, {:?})",
-                    c.job_id, c.side, lease.job_id, side
-                )));
-            }
+        if let Some(c) = cursor
+            && (c.job_id != lease.job_id || c.side != side)
+        {
+            return Err(StateError::InvalidArgument(format!(
+                "cursor ({}, {:?}) does not match lease/side ({}, {:?})",
+                c.job_id, c.side, lease.job_id, side
+            )));
         }
 
         for item in upserts {
@@ -1295,12 +1295,12 @@ impl StateStore {
         now_ms: i64,
     ) -> Result<TransferJournalEntry, StateError> {
         let bytes_i64 = u64_to_i64("bytes_transferred", bytes_transferred)?;
-        if let Some(enc) = upload_session_url_enc {
-            if enc.is_empty() {
-                return Err(StateError::InvalidArgument(
-                    "upload_session_url_enc cannot be empty when Some".to_owned(),
-                ));
-            }
+        if let Some(enc) = upload_session_url_enc
+            && enc.is_empty()
+        {
+            return Err(StateError::InvalidArgument(
+                "upload_session_url_enc cannot be empty when Some".to_owned(),
+            ));
         }
 
         let tx = self
@@ -1593,25 +1593,25 @@ impl StateStore {
             });
         }
 
-        if let Some(group_id) = &existing.action_group_id {
-            if !baseline_mutations.is_empty() {
-                let incomplete: i64 = tx.query_row(
-                    "SELECT COUNT(*)
+        if let Some(group_id) = &existing.action_group_id
+            && !baseline_mutations.is_empty()
+        {
+            let incomplete: i64 = tx.query_row(
+                "SELECT COUNT(*)
                      FROM transfer_journal
                      WHERE run_id = ?1
                        AND action_group_id = ?2
                        AND op_id != ?3
                        AND status NOT IN ('done', 'reconciled')",
-                    params![existing.run_id, group_id, op_id],
-                    |row| row.get(0),
-                )?;
-                if incomplete > 0 {
-                    return Err(StateError::IncompleteActionGroup {
-                        run_id: existing.run_id,
-                        action_group_id: group_id.clone(),
-                        incomplete_siblings: i64_to_usize("incomplete_siblings", incomplete)?,
-                    });
-                }
+                params![existing.run_id, group_id, op_id],
+                |row| row.get(0),
+            )?;
+            if incomplete > 0 {
+                return Err(StateError::IncompleteActionGroup {
+                    run_id: existing.run_id,
+                    action_group_id: group_id.clone(),
+                    incomplete_siblings: i64_to_usize("incomplete_siblings", incomplete)?,
+                });
             }
         }
 
@@ -2213,13 +2213,13 @@ fn validate_resumable_adoption(
             new_entry.session_expires_ms
         )));
     }
-    if let Some(ref linked) = new_entry.resumed_from_op_id {
-        if linked != &old.op_id {
-            return Err(err(format!(
-                "new_entry.resumed_from_op_id `{linked}` does not match old_op_id `{}`",
-                old.op_id
-            )));
-        }
+    if let Some(ref linked) = new_entry.resumed_from_op_id
+        && linked != &old.op_id
+    {
+        return Err(err(format!(
+            "new_entry.resumed_from_op_id `{linked}` does not match old_op_id `{}`",
+            old.op_id
+        )));
     }
     Ok(())
 }
@@ -2352,13 +2352,13 @@ fn validate_new_journal_entry(entry: &NewJournalEntry) -> Result<(), StateError>
             entry.op_id
         )));
     }
-    if let Some(enc) = &entry.upload_session_url_enc {
-        if enc.is_empty() {
-            return Err(StateError::InvalidArgument(format!(
-                "journal entry `{}` upload_session_url_enc must not be empty when Some",
-                entry.op_id
-            )));
-        }
+    if let Some(enc) = &entry.upload_session_url_enc
+        && enc.is_empty()
+    {
+        return Err(StateError::InvalidArgument(format!(
+            "journal entry `{}` upload_session_url_enc must not be empty when Some",
+            entry.op_id
+        )));
     }
     if entry.status == JournalStatus::Resumable
         && (entry

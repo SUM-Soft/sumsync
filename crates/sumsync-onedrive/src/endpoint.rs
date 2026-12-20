@@ -272,12 +272,11 @@ impl OneDriveEndpoint {
         path: &RelPath,
         cached: Option<&FileEntry>,
     ) -> Result<Option<FileEntry>, StorageError> {
-        if let Some(entry) = cached {
-            if entry.kind == EntryKind::Directory
-                || entry.ctag.as_deref().is_some_and(|ct| !ct.is_empty())
-            {
-                return Ok(Some(entry.clone()));
-            }
+        if let Some(entry) = cached
+            && (entry.kind == EntryKind::Directory
+                || entry.ctag.as_deref().is_some_and(|ct| !ct.is_empty()))
+        {
+            return Ok(Some(entry.clone()));
         }
         self.stat(path).await
     }

@@ -159,10 +159,10 @@ async fn lstat_entry(
     {
         Ok(attr_packet) => {
             let mut entry = entry_from_attrs(rel.clone(), &attr_packet.attrs);
-            if entry.kind == EntryKind::Symlink {
-                if let Ok(target) = read_link(guard, remote).await {
-                    entry.symlink_target = Some(target);
-                }
+            if entry.kind == EntryKind::Symlink
+                && let Ok(target) = read_link(guard, remote).await
+            {
+                entry.symlink_target = Some(target);
             }
             Ok(Some(entry))
         }
@@ -398,10 +398,8 @@ impl StorageEndpoint for SftpEndpoint {
                     opendir,
                     canonical,
                 } => {
-                    if follow {
-                        if let Some(ref canonical_path) = canonical {
-                            active_dirs.insert(canonical_path.clone());
-                        }
+                    if follow && let Some(ref canonical_path) = canonical {
+                        active_dirs.insert(canonical_path.clone());
                     }
                     (rel, opendir)
                 }
@@ -683,10 +681,8 @@ impl StorageEndpoint for SftpEndpoint {
             // subtree is scanned (issue #108).
             for (child_rel, child_canonical) in children_to_recurse.into_iter().rev() {
                 let child_remote = self.remote_path(&child_rel);
-                if follow {
-                    if let Some(ref canonical) = child_canonical {
-                        stack.push(ScanFrame::Close(canonical.clone()));
-                    }
+                if follow && let Some(ref canonical) = child_canonical {
+                    stack.push(ScanFrame::Close(canonical.clone()));
                 }
                 // Under `Follow`, recurse through the child's wire path (the server dereferences
                 // symlinks on the rel path too); the `canonical` field keeps the ancestor-stack
@@ -1060,14 +1056,13 @@ impl StorageEndpoint for SftpEndpoint {
                     if let Some(expected) = source_hash
                         .as_ref()
                         .filter(|h| h.alg == HashAlgorithm::Blake3)
+                        && computed != *expected
                     {
-                        if computed != *expected {
-                            return Err(StorageError::VerificationMismatch {
-                                path: path.clone(),
-                                expected: expected.value.clone(),
-                                actual: computed.value.clone(),
-                            });
-                        }
+                        return Err(StorageError::VerificationMismatch {
+                            path: path.clone(),
+                            expected: expected.value.clone(),
+                            actual: computed.value.clone(),
+                        });
                     }
                     Some(computed)
                 }
@@ -1082,14 +1077,14 @@ impl StorageEndpoint for SftpEndpoint {
                         .as_ref()
                         .map_or(HashAlgorithm::Blake3, |h| h.alg);
                     let computed = hash_remote_file(&mut guard, &temp_remote, alg).await?;
-                    if let Some(expected) = source_hash {
-                        if computed != expected {
-                            return Err(StorageError::VerificationMismatch {
-                                path: path.clone(),
-                                expected: expected.value,
-                                actual: computed.value,
-                            });
-                        }
+                    if let Some(expected) = source_hash
+                        && computed != expected
+                    {
+                        return Err(StorageError::VerificationMismatch {
+                            path: path.clone(),
+                            expected: expected.value,
+                            actual: computed.value,
+                        });
                     }
                     Some(computed)
                 }
@@ -1097,13 +1092,13 @@ impl StorageEndpoint for SftpEndpoint {
 
             // ---- Phase 6: final precondition re-check (TOCTOU) + commit. ----
             let existing_final = lstat_entry(&mut guard, path, &target_remote).await?;
-            if let Some(ref entry) = existing_final {
-                if entry.kind == EntryKind::Directory {
-                    return Err(StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: "target became a directory before commit".to_owned(),
-                    });
-                }
+            if let Some(ref entry) = existing_final
+                && entry.kind == EntryKind::Directory
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "target became a directory before commit".to_owned(),
+                });
             }
             precondition_check(
                 path,
@@ -1226,11 +1221,10 @@ impl StorageEndpoint for SftpEndpoint {
                             // Race: another creator won. Re-lstat to confirm it is now a directory.
                             if let Some(entry) =
                                 lstat_entry(&mut guard, &step_rel, &step_remote).await?
+                                && entry.kind == EntryKind::Directory
                             {
-                                if entry.kind == EntryKind::Directory {
-                                    rel_prefix = Some(step_rel);
-                                    continue;
-                                }
+                                rel_prefix = Some(step_rel);
+                                continue;
                             }
                             return Err(err);
                         }
@@ -1260,13 +1254,13 @@ impl StorageEndpoint for SftpEndpoint {
         let remote = self.remote_path(path);
 
         let existing = lstat_entry(&mut guard, path, &remote).await?;
-        if let Some(ref entry) = existing {
-            if entry.kind == EntryKind::Directory {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: "cannot replace a directory with a symlink".to_owned(),
-                });
-            }
+        if let Some(ref entry) = existing
+            && entry.kind == EntryKind::Directory
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: "cannot replace a directory with a symlink".to_owned(),
+            });
         }
         // Case-collision guard (§8.3.3 / **I6**, issue #108): mirror `write_stream` — on
         // case-insensitive servers a no-clobber symlink create (`expected_target.exists ==
@@ -1662,13 +1656,13 @@ async fn precondition_check(
     endpoint: &SftpEndpoint,
     capabilities: &sumsync_model::EndpointCapabilities,
 ) -> Result<(), StorageError> {
-    if let Some(entry) = existing {
-        if entry.kind == EntryKind::Directory {
-            return Err(StorageError::PreconditionFailed {
-                path: path.clone(),
-                reason: "cannot overwrite a directory with a file".to_owned(),
-            });
-        }
+    if let Some(entry) = existing
+        && entry.kind == EntryKind::Directory
+    {
+        return Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: "cannot overwrite a directory with a file".to_owned(),
+        });
     }
     let case_collision = match expected_target {
         Some(exp) if !exp.exists => {

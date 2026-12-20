@@ -1,7 +1,7 @@
 //! Pure-Rust empirical one-sided soundness suite against documented historical legacy-NTFS
 //! (`NTFS 3.1`) `$UpCase` BMP case-folding tables (Windows XP, Windows Vista, and Windows 7).
 //!
-//! Safety property asserted across all platforms (Linux, Windows, macOS, MSRV 1.85.0):
+//! Safety property asserted across all platforms (Linux, Windows, macOS, MSRV 1.89.0):
 //!   `legacy_ntfs_upcase_collision(a, b) ==> EndpointCapabilities::windows_ntfs().paths_case_collide(a, b)`
 //!
 //! Why pure Rust instead of binary `.vhd` fixtures:
@@ -56,7 +56,7 @@ fn map_range(table: &mut [u16], first: u16, last: u16, target_first: u16) {
 
 fn map_alternating_lower_to_prev(table: &mut [u16], first_lower: u16, last_lower: u16) {
     assert!(
-        first_lower <= last_lower && (last_lower - first_lower) % 2 == 0,
+        first_lower <= last_lower && (last_lower - first_lower).is_multiple_of(2),
         "invalid alternating range {first_lower:#06X}..={last_lower:#06X}"
     );
     let mut cp = first_lower;

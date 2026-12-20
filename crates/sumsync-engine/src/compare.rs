@@ -95,10 +95,10 @@ pub fn matches_baseline_fast_path(
 
             // Never fast-path if a pre-fetched hash contradicts or has a mismatched algorithm
             // relative to `baseline.hash`.
-            if let (Some(eh), Some(bh)) = (&entry.hash, &baseline.hash) {
-                if eh.alg != bh.alg || eh.value != bh.value {
-                    return false;
-                }
+            if let (Some(eh), Some(bh)) = (&entry.hash, &baseline.hash)
+                && (eh.alg != bh.alg || eh.value != bh.value)
+            {
+                return false;
             }
 
             true
@@ -201,14 +201,14 @@ pub fn compare_with_baseline(
                     let Some(bh) = &baseline.hash else {
                         return CompareOutcome::UnknownHashUnavailable;
                     };
-                    if let Some(eh) = &entry.hash {
-                        if eh.alg == bh.alg {
-                            return if eh.value == bh.value {
-                                CompareOutcome::Equal
-                            } else {
-                                CompareOutcome::Different
-                            };
-                        }
+                    if let Some(eh) = &entry.hash
+                        && eh.alg == bh.alg
+                    {
+                        return if eh.value == bh.value {
+                            CompareOutcome::Equal
+                        } else {
+                            CompareOutcome::Different
+                        };
                     }
                     if ctx.side_supports_hash(side, bh.alg) {
                         CompareOutcome::NeedsCommonHash { target_alg: bh.alg }
@@ -284,14 +284,14 @@ fn compare_file_hashes_or_metadata(
             ctx.mtime_tolerance_ms,
         ),
         CompareMethod::ContentHashAlways => {
-            if let (Some(ha), Some(hb)) = (hash_a, hash_b) {
-                if ha.alg == hb.alg {
-                    return if ha.value == hb.value {
-                        CompareOutcome::Equal
-                    } else {
-                        CompareOutcome::Different
-                    };
-                }
+            if let (Some(ha), Some(hb)) = (hash_a, hash_b)
+                && ha.alg == hb.alg
+            {
+                return if ha.value == hb.value {
+                    CompareOutcome::Equal
+                } else {
+                    CompareOutcome::Different
+                };
             }
             if let Some(target_alg) = ctx.common_hash_alg {
                 CompareOutcome::NeedsCommonHash { target_alg }
@@ -301,14 +301,14 @@ fn compare_file_hashes_or_metadata(
         }
         CompareMethod::HashIfAvailable => {
             // 1. Both have hashes with the same algorithm -> authoritative comparison.
-            if let (Some(ha), Some(hb)) = (hash_a, hash_b) {
-                if ha.alg == hb.alg {
-                    return if ha.value == hb.value {
-                        CompareOutcome::Equal
-                    } else {
-                        CompareOutcome::Different
-                    };
-                }
+            if let (Some(ha), Some(hb)) = (hash_a, hash_b)
+                && ha.alg == hb.alg
+            {
+                return if ha.value == hb.value {
+                    CompareOutcome::Equal
+                } else {
+                    CompareOutcome::Different
+                };
             }
 
             // 2. A common hash algorithm exists -> request it rather than falling back to mtime.
@@ -343,14 +343,12 @@ fn compare_metadata_fallback(
     tol_ms: u64,
 ) -> CompareOutcome {
     // Missing `cTag` (`None`) NEVER implies `Equal`.
-    if same_side_ctag_allowed {
-        if let (Some(ca), Some(cb)) = (ctag_a, ctag_b) {
-            return if ca == cb {
-                CompareOutcome::Equal
-            } else {
-                CompareOutcome::Different
-            };
-        }
+    if same_side_ctag_allowed && let (Some(ca), Some(cb)) = (ctag_a, ctag_b) {
+        return if ca == cb {
+            CompareOutcome::Equal
+        } else {
+            CompareOutcome::Different
+        };
     }
 
     if mtime_a.abs_diff(mtime_b) <= tol_ms {

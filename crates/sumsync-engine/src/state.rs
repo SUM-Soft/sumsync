@@ -320,21 +320,18 @@ impl<'a> PlannerState<'a> {
     ) -> Option<(Side, bool)> {
         let res = self.conflict_resolution?;
         for anc in path.ancestors() {
-            if res.selected_roots.contains(&anc) {
-                if let Some(Conflict {
+            if res.selected_roots.contains(&anc)
+                && let Some(Conflict {
                     kind: sumsync_model::ConflictKind::DeleteModifySubtree { deleted_side },
                     ..
                 }) = res.detected_conflicts.get(&anc)
-                {
-                    let anc_resolved = self.effective_conflict_policy(path)
-                        != ConflictPolicy::PreferNewerMtime
-                        && self.records.get(&anc).is_some_and(|r| {
-                            r.conflict.is_none()
-                                && r.issue_indices.is_empty()
-                                && !r.op_ids.is_empty()
-                        });
-                    return Some((*deleted_side, anc_resolved));
-                }
+            {
+                let anc_resolved = self.effective_conflict_policy(path)
+                    != ConflictPolicy::PreferNewerMtime
+                    && self.records.get(&anc).is_some_and(|r| {
+                        r.conflict.is_none() && r.issue_indices.is_empty() && !r.op_ids.is_empty()
+                    });
+                return Some((*deleted_side, anc_resolved));
             }
         }
         None
@@ -424,12 +421,12 @@ impl<'a> PlannerState<'a> {
     pub(crate) fn remove_op(&mut self, op_id: OpId) -> Option<Action> {
         let removed = self.ops.remove(&op_id)?;
         self.synthesized_ancestor_dirs.remove(&op_id);
-        if let Some(gid) = removed.action_group_id() {
-            if let Some(members) = self.group_to_ops.get_mut(gid) {
-                members.remove(&op_id);
-                if members.is_empty() {
-                    self.group_to_ops.remove(gid);
-                }
+        if let Some(gid) = removed.action_group_id()
+            && let Some(members) = self.group_to_ops.get_mut(gid)
+        {
+            members.remove(&op_id);
+            if members.is_empty() {
+                self.group_to_ops.remove(gid);
             }
         }
         if let Some(paths) = self.op_to_paths.remove(&op_id) {
@@ -456,12 +453,12 @@ impl<'a> PlannerState<'a> {
         queue.push_back(op_id);
 
         while let Some(cur) = queue.pop_front() {
-            if let Some(gid) = self.ops.get(&cur).and_then(Action::action_group_id) {
-                if let Some(siblings) = self.group_to_ops.get(gid) {
-                    for &sib in siblings {
-                        if self.ops.contains_key(&sib) && doomed.insert(sib) {
-                            queue.push_back(sib);
-                        }
+            if let Some(gid) = self.ops.get(&cur).and_then(Action::action_group_id)
+                && let Some(siblings) = self.group_to_ops.get(gid)
+            {
+                for &sib in siblings {
+                    if self.ops.contains_key(&sib) && doomed.insert(sib) {
+                        queue.push_back(sib);
                     }
                 }
             }

@@ -179,12 +179,12 @@ impl StorageEndpoint for ConcurrencyObservingEndpoint {
                 "Stage 2 CreateDir '{path}' ran after Stage 3 Copy started"
             ));
         }
-        if let Some(parent) = path.parent() {
-            if !self.completed_create_dirs.lock().unwrap().contains(&parent) {
-                self.push_violation(format!(
-                    "Stage 2 CreateDir '{path}' started before parent '{parent}' completed"
-                ));
-            }
+        if let Some(parent) = path.parent()
+            && !self.completed_create_dirs.lock().unwrap().contains(&parent)
+        {
+            self.push_violation(format!(
+                "Stage 2 CreateDir '{path}' started before parent '{parent}' completed"
+            ));
         }
         Self::record_enter(&self.active_create_dir, &self.peak_create_dir);
         Self::record_enter(&self.active_total, &self.peak_total);

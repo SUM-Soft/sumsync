@@ -167,7 +167,7 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts/verify-vhd-case-soundness.ps1
 
   msrv:
-    name: MSRV (Rust 1.85.0)
+    name: MSRV (Rust 1.89.0)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -176,11 +176,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.85.0"
+          toolchain: "1.89.0"
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check & test on MSRV 1.85.0
+      - name: Check & test on MSRV 1.89.0
         run: cargo test --workspace --locked
 
   ci-gate:

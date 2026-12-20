@@ -1276,11 +1276,10 @@ fn partition_planned_ops(planned_ops: Vec<PlannedOp>) -> Vec<ExecBatch> {
                     kind: prev_kind,
                     ops,
                 }) = batches.last_mut()
+                    && *prev_kind == kind
                 {
-                    if *prev_kind == kind {
-                        ops.push(op);
-                        continue;
-                    }
+                    ops.push(op);
+                    continue;
                 }
                 batches.push(ExecBatch::Concurrent {
                     kind,
@@ -1580,65 +1579,53 @@ impl WorkerEnv {
                 (Some(old_src), Some(cur_src)) if old_src.exists && old_src == cur_src
             );
 
-            if old.run_id != self.run_id && same_direction && source_matches {
-                if let (Some(expires_ms), Some(old_enc), Some(protector)) = (
+            if old.run_id != self.run_id
+                && same_direction
+                && source_matches
+                && let (Some(expires_ms), Some(old_enc), Some(protector)) = (
                     unexpired,
                     old.upload_session_url_enc.as_deref(),
                     self.session_protector.as_ref(),
-                ) {
-                    if let Ok(session_url) =
-                        protector.unseal(&self.job_id, &old.run_id, &old.op_id, old_enc)
-                    {
-                        if let Ok(new_enc) =
-                            protector.seal(&self.job_id, &self.run_id, op_id, &session_url)
-                        {
-                            if new_enc != old_enc {
-                                let mut new_entry = template.clone();
-                                new_entry.status = JournalStatus::InProgress;
-                                new_entry.resumed_from_op_id = Some(old.op_id.clone());
-                                new_entry.source_pre_state.clone_from(&live_source_state);
-                                new_entry.upload_session_url_enc = Some(new_enc);
-                                new_entry.session_expires_ms = Some(expires_ms);
-                                new_entry.bytes_transferred = old.bytes_transferred;
+                )
+                && let Ok(session_url) =
+                    protector.unseal(&self.job_id, &old.run_id, &old.op_id, old_enc)
+                && let Ok(new_enc) = protector.seal(&self.job_id, &self.run_id, op_id, &session_url)
+                && new_enc != old_enc
+            {
+                let mut new_entry = template.clone();
+                new_entry.status = JournalStatus::InProgress;
+                new_entry.resumed_from_op_id = Some(old.op_id.clone());
+                new_entry.source_pre_state.clone_from(&live_source_state);
+                new_entry.upload_session_url_enc = Some(new_enc);
+                new_entry.session_expires_ms = Some(expires_ms);
+                new_entry.bytes_transferred = old.bytes_transferred;
 
-                                self.verify_lease_held()?;
-                                let adopt_res = {
-                                    let mut guard =
-                                        self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                                    guard.adopt_resumable_upload(
-                                        &self.lease,
-                                        &old.op_id,
-                                        &new_entry,
-                                        now_ms,
-                                    )
-                                };
-                                match adopt_res {
-                                    Ok(_) => {
-                                        adopted = Some((
-                                            old.op_id.clone(),
-                                            ResumeContext {
-                                                upload_session_url: session_url,
-                                                bytes_transferred: old.bytes_transferred,
-                                                session_expires_ms: expires_ms,
-                                            },
-                                        ));
-                                    }
-                                    Err(err @ StateError::LeaseLost { .. }) => {
-                                        return Err(self
-                                            .lease_monitor
-                                            .map_state_err(err, &self.emitter));
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            old_op_id = %old.op_id,
-                                            path = %path,
-                                            error = %err,
-                                            "failed adopting resumable upload; falling back to fresh copy"
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                self.verify_lease_held()?;
+                let adopt_res = {
+                    let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.adopt_resumable_upload(&self.lease, &old.op_id, &new_entry, now_ms)
+                };
+                match adopt_res {
+                    Ok(_) => {
+                        adopted = Some((
+                            old.op_id.clone(),
+                            ResumeContext {
+                                upload_session_url: session_url,
+                                bytes_transferred: old.bytes_transferred,
+                                session_expires_ms: expires_ms,
+                            },
+                        ));
+                    }
+                    Err(err @ StateError::LeaseLost { .. }) => {
+                        return Err(self.lease_monitor.map_state_err(err, &self.emitter));
+                    }
+                    Err(err) => {
+                        warn!(
+                            old_op_id = %old.op_id,
+                            path = %path,
+                            error = %err,
+                            "failed adopting resumable upload; falling back to fresh copy"
+                        );
                     }
                 }
             }
@@ -1730,29 +1717,27 @@ impl WorkerEnv {
         let mut effective_expected = refreshed_target.clone();
         let mut versioned_victim: Option<RelPath> = None;
 
-        if refreshed_target.exists {
-            if let Some(ref versioning) = self.versioning {
-                match self
-                    .move_to_version_folder_fenced(
-                        ep.as_ref(),
-                        versioning,
-                        op_id,
-                        path,
-                        refreshed_target,
-                    )
-                    .await
-                {
-                    Ok(vpath) => {
-                        versioned_victim = Some(vpath);
-                        effective_expected = ExpectedEntryState::absent();
-                    }
-                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        reason, ..
-                    })) => {
-                        return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
-                    }
-                    Err(err) => return Err(err),
+        if refreshed_target.exists
+            && let Some(ref versioning) = self.versioning
+        {
+            match self
+                .move_to_version_folder_fenced(
+                    ep.as_ref(),
+                    versioning,
+                    op_id,
+                    path,
+                    refreshed_target,
+                )
+                .await
+            {
+                Ok(vpath) => {
+                    versioned_victim = Some(vpath);
+                    effective_expected = ExpectedEntryState::absent();
                 }
+                Err(RunnerError::Storage(StorageError::PreconditionFailed { reason, .. })) => {
+                    return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
+                }
+                Err(err) => return Err(err),
             }
         }
 
@@ -1820,13 +1805,13 @@ impl WorkerEnv {
                 ),
             });
         }
-        if let Some(scanned_src) = scanned_source {
-            if !entry_matches_snapshot(&source_pre, scanned_src) {
-                return Ok(WorkerSuccess::SkippedConcurrent {
-                    side: from,
-                    reason: "source file modified between scan and transfer".to_owned(),
-                });
-            }
+        if let Some(scanned_src) = scanned_source
+            && !entry_matches_snapshot(&source_pre, scanned_src)
+        {
+            return Ok(WorkerSuccess::SkippedConcurrent {
+                side: from,
+                reason: "source file modified between scan and transfer".to_owned(),
+            });
         }
 
         // Verify lease & cancellation immediately before any target versioning/mutation (I12).
@@ -1835,29 +1820,27 @@ impl WorkerEnv {
         // Versioning before destructive overwrite (§8.4).
         let mut effective_expected_target = refreshed_target.clone();
         let mut versioned_victim: Option<RelPath> = None;
-        if refreshed_target.exists {
-            if let Some(ref versioning) = self.versioning {
-                match self
-                    .move_to_version_folder_fenced(
-                        target_ep.as_ref(),
-                        versioning,
-                        op_id,
-                        path,
-                        refreshed_target,
-                    )
-                    .await
-                {
-                    Ok(vpath) => {
-                        versioned_victim = Some(vpath);
-                        effective_expected_target = ExpectedEntryState::absent();
-                    }
-                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        reason, ..
-                    })) => {
-                        return Ok(WorkerSuccess::SkippedConcurrent { side: to, reason });
-                    }
-                    Err(err) => return Err(err),
+        if refreshed_target.exists
+            && let Some(ref versioning) = self.versioning
+        {
+            match self
+                .move_to_version_folder_fenced(
+                    target_ep.as_ref(),
+                    versioning,
+                    op_id,
+                    path,
+                    refreshed_target,
+                )
+                .await
+            {
+                Ok(vpath) => {
+                    versioned_victim = Some(vpath);
+                    effective_expected_target = ExpectedEntryState::absent();
                 }
+                Err(RunnerError::Storage(StorageError::PreconditionFailed { reason, .. })) => {
+                    return Ok(WorkerSuccess::SkippedConcurrent { side: to, reason });
+                }
+                Err(err) => return Err(err),
             }
         }
 
@@ -2179,14 +2162,13 @@ impl WorkerEnv {
                 if !is_source_mutated
                     && (matches!(err, StorageError::VerificationMismatch { .. })
                         || stream_state.bytes_read() != source_pre.size)
+                    && let Ok(post_opt) = source_ep.stat(path).await
                 {
-                    if let Ok(post_opt) = source_ep.stat(path).await {
-                        let stable = post_opt
-                            .as_ref()
-                            .is_some_and(|post| source_stable_across_read(&source_pre, post));
-                        if !stable {
-                            is_source_mutated = true;
-                        }
+                    let stable = post_opt
+                        .as_ref()
+                        .is_some_and(|post| source_stable_across_read(&source_pre, post));
+                    if !stable {
+                        is_source_mutated = true;
                     }
                 }
 
@@ -2322,25 +2304,25 @@ impl WorkerEnv {
                     }));
                 }
             }
-        } else if verify_policy == VerifyPolicy::StreamHash {
-            if let (Some(src_h), Some(tgt_h)) = (&source_hash, &target_verified_hash) {
-                if src_h.alg == tgt_h.alg && src_h.value != tgt_h.value {
-                    self.verify_lease_held()?;
-                    self.cleanup_unverified_target(
-                        target_ep.as_ref(),
-                        path,
-                        &receipt.entry,
-                        refreshed_target.exists,
-                        versioned_victim.as_ref(),
-                    )
-                    .await;
-                    return Err(RunnerError::Storage(StorageError::VerificationMismatch {
-                        path: path.clone(),
-                        expected: src_h.value.clone(),
-                        actual: tgt_h.value.clone(),
-                    }));
-                }
-            }
+        } else if verify_policy == VerifyPolicy::StreamHash
+            && let (Some(src_h), Some(tgt_h)) = (&source_hash, &target_verified_hash)
+            && src_h.alg == tgt_h.alg
+            && src_h.value != tgt_h.value
+        {
+            self.verify_lease_held()?;
+            self.cleanup_unverified_target(
+                target_ep.as_ref(),
+                path,
+                &receipt.entry,
+                refreshed_target.exists,
+                versioned_victim.as_ref(),
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: path.clone(),
+                expected: src_h.value.clone(),
+                actual: tgt_h.value.clone(),
+            }));
         }
 
         let verified_hash = target_verified_hash
@@ -2769,13 +2751,13 @@ impl ExecutionContext<'_> {
                     .insert(path.clone(), created.clone());
                 let now_ms = self.now_ms();
                 let mut mutations = Vec::new();
-                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path) {
-                    if other_entry.kind == EntryKind::Directory {
-                        let (left_e, right_e) = order_pair(side, &created, other_entry);
-                        mutations.push(BaselineMutation::Upsert(build_baseline_entry(
-                            &path, left_e, right_e, None, now_ms,
-                        )));
-                    }
+                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path)
+                    && other_entry.kind == EntryKind::Directory
+                {
+                    let (left_e, right_e) = order_pair(side, &created, other_entry);
+                    mutations.push(BaselineMutation::Upsert(build_baseline_entry(
+                        &path, left_e, right_e, None, now_ms,
+                    )));
                 }
                 self.complete_op_and_maybe_commit(op_id, action, mutations)?;
                 self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
@@ -2793,15 +2775,14 @@ impl ExecutionContext<'_> {
                 self.counters.files_copied += 1;
                 let now_ms = self.now_ms();
                 let mut mutations = Vec::new();
-                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path) {
-                    if other_entry.kind == EntryKind::Symlink
-                        && other_entry.symlink_target.as_deref() == Some(target.as_str())
-                    {
-                        let (left_e, right_e) = order_pair(side, &created, other_entry);
-                        mutations.push(BaselineMutation::Upsert(build_baseline_entry(
-                            &path, left_e, right_e, None, now_ms,
-                        )));
-                    }
+                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path)
+                    && other_entry.kind == EntryKind::Symlink
+                    && other_entry.symlink_target.as_deref() == Some(target.as_str())
+                {
+                    let (left_e, right_e) = order_pair(side, &created, other_entry);
+                    mutations.push(BaselineMutation::Upsert(build_baseline_entry(
+                        &path, left_e, right_e, None, now_ms,
+                    )));
                 }
                 self.complete_op_and_maybe_commit(op_id, action, mutations)?;
                 self.push_action_audit(op_index, action, AuditOutcome::Executed, None, now_ms);
@@ -2955,12 +2936,11 @@ impl ExecutionContext<'_> {
                     now_ms,
                     &self.options.emitter,
                 )?;
-                if !preserved_resumable {
-                    if let Action::Copy { to, .. } = action {
-                        if self.verify_lease_held().is_ok() {
-                            let _ = self.endpoint(*to).cleanup_temp_files(Some(op_id)).await;
-                        }
-                    }
+                if !preserved_resumable
+                    && let Action::Copy { to, .. } = action
+                    && self.verify_lease_held().is_ok()
+                {
+                    let _ = self.endpoint(*to).cleanup_temp_files(Some(op_id)).await;
                 }
                 let audit_msg = if preserved_resumable {
                     "cancelled during execution; valid resumable upload session preserved"
@@ -3056,17 +3036,17 @@ impl ExecutionContext<'_> {
             );
         }
 
-        if let Some(gid) = action.action_group_id() {
-            if self.failed_groups.contains(gid) {
-                return self.abort_unstarted_op(
-                    op_index,
-                    &op_id,
-                    &action,
-                    "skipped because an earlier step in action_group failed",
-                    Some("skipped due to failed action_group prerequisite"),
-                    deferred_resumable_ops,
-                );
-            }
+        if let Some(gid) = action.action_group_id()
+            && self.failed_groups.contains(gid)
+        {
+            return self.abort_unstarted_op(
+                op_index,
+                &op_id,
+                &action,
+                "skipped because an earlier step in action_group failed",
+                Some("skipped due to failed action_group prerequisite"),
+                deferred_resumable_ops,
+            );
         }
 
         // Verify lease before transitioning Pending -> InProgress (covers self-fenced heartbeat).
@@ -3260,11 +3240,10 @@ impl ExecutionContext<'_> {
                         .into_iter()
                         .rev()
                         .find_map(|anc| path_to_idx.get(&anc).copied())
+                        && parent_idx != i
                     {
-                        if parent_idx != i {
-                            dependents[parent_idx].push(i);
-                            in_degree[i] += 1;
-                        }
+                        dependents[parent_idx].push(i);
+                        in_degree[i] += 1;
                     }
                 }
             }
@@ -3281,11 +3260,10 @@ impl ExecutionContext<'_> {
                         .into_iter()
                         .rev()
                         .find_map(|anc| path_to_idx.get(&anc).copied())
+                        && parent_idx != i
                     {
-                        if parent_idx != i {
-                            dependents[i].push(parent_idx);
-                            in_degree[parent_idx] += 1;
-                        }
+                        dependents[i].push(parent_idx);
+                        in_degree[parent_idx] += 1;
                     }
                 }
             }
@@ -3347,27 +3325,27 @@ impl ExecutionContext<'_> {
                 let action = action.clone();
                 self.consume_pending_op(&action);
 
-                if let Some(ref gid) = group_key {
-                    if self.failed_groups.contains(gid) {
-                        if let Err(err) = self.abort_unstarted_op(
-                            op_index,
-                            &op_id,
-                            &action,
-                            "skipped because an earlier step in action_group failed",
-                            Some("skipped due to failed action_group prerequisite"),
-                            deferred_resumable_ops,
-                        ) {
-                            join_set.shutdown().await;
-                            return Err(err);
-                        }
-                        for &dep in &dependents[local_idx] {
-                            in_degree[dep] = in_degree[dep].saturating_sub(1);
-                            if in_degree[dep] == 0 {
-                                ready.insert(dep);
-                            }
-                        }
-                        continue;
+                if let Some(ref gid) = group_key
+                    && self.failed_groups.contains(gid)
+                {
+                    if let Err(err) = self.abort_unstarted_op(
+                        op_index,
+                        &op_id,
+                        &action,
+                        "skipped because an earlier step in action_group failed",
+                        Some("skipped due to failed action_group prerequisite"),
+                        deferred_resumable_ops,
+                    ) {
+                        join_set.shutdown().await;
+                        return Err(err);
                     }
+                    for &dep in &dependents[local_idx] {
+                        in_degree[dep] = in_degree[dep].saturating_sub(1);
+                        if in_degree[dep] == 0 {
+                            ready.insert(dep);
+                        }
+                    }
+                    continue;
                 }
 
                 if let Err(err) = self.verify_lease_held() {
@@ -3647,10 +3625,10 @@ impl ExecutionContext<'_> {
         expected: &ExpectedEntryState,
     ) -> ExpectedEntryState {
         let mut refreshed = expected.clone();
-        if let Some((orig_etag, latest_etag)) = self.refreshed_etags.get(&(side, path.clone())) {
-            if refreshed.etag == *orig_etag {
-                refreshed.etag.clone_from(latest_etag);
-            }
+        if let Some((orig_etag, latest_etag)) = self.refreshed_etags.get(&(side, path.clone()))
+            && refreshed.etag == *orig_etag
+        {
+            refreshed.etag.clone_from(latest_etag);
         }
         refreshed
     }
@@ -3807,12 +3785,12 @@ impl ExecutionContext<'_> {
                         .cloned()
                         .collect();
                     for old_p in desc_paths {
-                        if let Some(mut entry) = snap.entries.remove(&old_p) {
-                            if let Some(rel) = old_p.strip_prefix(swap_path) {
-                                let restored_p = orig_from.join_path(&rel);
-                                entry.path = restored_p.clone();
-                                snap.entries.insert(restored_p, entry);
-                            }
+                        if let Some(mut entry) = snap.entries.remove(&old_p)
+                            && let Some(rel) = old_p.strip_prefix(swap_path)
+                        {
+                            let restored_p = orig_from.join_path(&rel);
+                            entry.path = restored_p.clone();
+                            snap.entries.insert(restored_p, entry);
                         }
                     }
                 }
@@ -3863,29 +3841,27 @@ impl ExecutionContext<'_> {
         let mut effective_expected_target = refreshed_target.clone();
         let mut versioned_victim: Option<RelPath> = None;
 
-        if refreshed_target.exists {
-            if let Some(versioning) = self.versioning {
-                match self
-                    .move_to_version_folder_fenced(
-                        ep.as_ref(),
-                        versioning,
-                        op_id,
-                        to,
-                        &refreshed_target,
-                    )
-                    .await
-                {
-                    Ok(vpath) => {
-                        versioned_victim = Some(vpath);
-                        effective_expected_target = ExpectedEntryState::absent();
-                    }
-                    Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        reason, ..
-                    })) => {
-                        return Ok(OpOutcome::SkippedConcurrent { side, reason });
-                    }
-                    Err(err) => return Err(err),
+        if refreshed_target.exists
+            && let Some(versioning) = self.versioning
+        {
+            match self
+                .move_to_version_folder_fenced(
+                    ep.as_ref(),
+                    versioning,
+                    op_id,
+                    to,
+                    &refreshed_target,
+                )
+                .await
+            {
+                Ok(vpath) => {
+                    versioned_victim = Some(vpath);
+                    effective_expected_target = ExpectedEntryState::absent();
                 }
+                Err(RunnerError::Storage(StorageError::PreconditionFailed { reason, .. })) => {
+                    return Ok(OpOutcome::SkippedConcurrent { side, reason });
+                }
+                Err(err) => return Err(err),
             }
         }
 
@@ -4010,13 +3986,13 @@ impl ExecutionContext<'_> {
                     .cloned()
                     .collect();
                 for old_p in old_desc_paths {
-                    if let Some(mut entry) = snap.entries.remove(&old_p) {
-                        if let Some(rel) = old_p.strip_prefix(from) {
-                            let new_p = to.join_path(&rel);
-                            entry.path = new_p.clone();
-                            moved_descendants.push((old_p, new_p.clone(), entry.clone()));
-                            snap.entries.insert(new_p, entry);
-                        }
+                    if let Some(mut entry) = snap.entries.remove(&old_p)
+                        && let Some(rel) = old_p.strip_prefix(from)
+                    {
+                        let new_p = to.join_path(&rel);
+                        entry.path = new_p.clone();
+                        moved_descendants.push((old_p, new_p.clone(), entry.clone()));
+                        snap.entries.insert(new_p, entry);
                     }
                 }
             }
@@ -4080,22 +4056,22 @@ impl ExecutionContext<'_> {
                     if has_followup_at_to {
                         // For non-grouped moves with a follow-up op, preserve original v1 baseline
                         // metadata at `to`; grouped moves defer commit until the follow-up Copy.
-                        if action.action_group_id().is_none() {
-                            if let Some(orig_base) = orig_from.as_ref().and_then(|o| {
+                        if action.action_group_id().is_none()
+                            && let Some(orig_base) = orig_from.as_ref().and_then(|o| {
                                 self.swap_baseline_snapshot
                                     .get(o)
                                     .or_else(|| self.live_baseline.get(o))
-                            }) {
-                                mutations.push(BaselineMutation::Upsert(
-                                    remap_baseline_for_moved_side(
-                                        orig_base,
-                                        to,
-                                        side,
-                                        &moved_entry,
-                                        now_ms,
-                                    ),
-                                ));
-                            }
+                            })
+                        {
+                            mutations.push(BaselineMutation::Upsert(
+                                remap_baseline_for_moved_side(
+                                    orig_base,
+                                    to,
+                                    side,
+                                    &moved_entry,
+                                    now_ms,
+                                ),
+                            ));
                         }
                     } else {
                         let old_hash = orig_from
@@ -4175,17 +4151,16 @@ impl ExecutionContext<'_> {
                                 }
                             } else if let Some(other_child) =
                                 self.snapshot(side.other()).entries.get(new_p)
+                                && other_child.kind == moved_child.kind
                             {
-                                if other_child.kind == moved_child.kind {
-                                    let child_hash = orig_desc_base
-                                        .and_then(|b| b.hash.clone())
-                                        .or_else(|| other_child.hash.clone())
-                                        .or_else(|| moved_child.hash.clone());
-                                    let (lc, rc) = order_pair(side, moved_child, other_child);
-                                    mutations.push(BaselineMutation::Upsert(build_baseline_entry(
-                                        new_p, lc, rc, child_hash, now_ms,
-                                    )));
-                                }
+                                let child_hash = orig_desc_base
+                                    .and_then(|b| b.hash.clone())
+                                    .or_else(|| other_child.hash.clone())
+                                    .or_else(|| moved_child.hash.clone());
+                                let (lc, rc) = order_pair(side, moved_child, other_child);
+                                mutations.push(BaselineMutation::Upsert(build_baseline_entry(
+                                    new_p, lc, rc, child_hash, now_ms,
+                                )));
                             }
                         }
                     }
