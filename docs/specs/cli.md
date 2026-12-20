@@ -43,6 +43,14 @@ sumsync auth login onedrive --name server --device-code
 sumsync auth status [--name <name>] [--provider onedrive] [--json]
 sumsync auth logout onedrive --name home [--json]
 
+# Manage NAS/cloud remote profiles (v0.4 Step 8a; secrets via hidden prompt or piped stdin only)
+sumsync remote add sftp --name home-nas --host nas.local --user backup --key ~/.ssh/id_ed25519
+sumsync remote add smb --name home-nas --host nas.local --share data --user backup --password-stdin
+sumsync remote list [--protocol sftp|webdav|s3|smb] [--json]
+sumsync remote show home-nas [--json]
+sumsync remote test home-nas [--json]
+sumsync remote remove home-nas [--force] [--json]
+
 # Unattended scheduled runs (invoke via systemd timers, cron, launchd, or Windows Task Scheduler)
 sumsync sync "Home-Backup" --non-interactive --json
 ```
@@ -335,6 +343,30 @@ After `sumsync plan`, `sumsync sync`, and `sumsync sync --dry-run` (which delega
   - `sumsync plan --json` / `sumsync sync --dry-run --json` (`PlanReport`): adds `duration_ms: u64` and `timings` (`PhaseTimings` with `reconcile_ms`, `scan_ms`, `plan_ms`, `execute_ms` — each an optional `u64` omitted when the phase did not run), plus the additive `scan` object (issue #103) carrying the runner's per-side `PlanOutcome::{left,right}_scan_counts` verbatim: `"scan": { "left": { "entries_scanned": 421141, "entries_excluded": 420814 }, "right": { "entries_scanned": 325, "entries_excluded": 0 } }` (`entries_excluded <= entries_scanned` always; `docs/specs/runner.md` §8.6). All existing top-level keys (`job_id`, `job_name`, `mode`, `dry_run`, `summary`, `plan`) remain unchanged.
   - `sumsync sync --json` (`SyncReport`): wraps the runner's `SyncOutcome` verbatim via `#[serde(flatten)]` — preserving every existing top-level key (`run`, `plan`, `actions_executed`, `actions_skipped_concurrent`, `actions_failed`, `versions_pruned`, `history_runs_pruned`) — and appends `duration_ms` and `timings`.
   - In `--json` mode, `stdout` remains strictly valid JSON and `stderr` stays free of progress lines and timing footers (timing collection is still active so the additive fields are populated).
+
+### 11.8 Remote NAS/Cloud Profile Management (`sumsync remote`, v0.4 Step 8a)
+
+```bash
+# Configure non-secret profiles + store secrets via interactive hidden prompt or piped stdin
+sumsync remote add sftp   --name <name> --host <host> [--port 22] --user <user> [--base-path <path>] [--key <path> | --agent | --password-stdin] [--accept-new-host-key] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add webdav --name <name> --url <https://...> [--user <user>] [--base-path <path>] [--allow-insecure-http] [--password-stdin] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add s3     --name <name> --bucket <bucket> --region <region> [--endpoint <https://...>] [--base-prefix <prefix>] --access-key-id <id> [--path-style] [--allow-insecure-http] [--secret-stdin] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add smb    --name <name> --host <host> [--port 445] --share <share> --user <user> [--domain <domain>] [--base-path <path>] [--require-encryption] [--no-require-signing] [--password-stdin] [--vault <path>] [--keyfile <path>] [--json]
+
+# Inspect, verify metadata/secret availability, and delete profiles
+sumsync remote list   [--protocol <sftp|webdav|s3|smb>] [--json]
+sumsync remote show   <name> [--json]
+sumsync remote test   <name> [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote remove <name> [--force] [--vault <path>] [--keyfile <path>] [--json]
+```
+
+The normative contract (URI grammar, `remotes.json` wire format, per-protocol non-secret fields, versioned `SecretStore` keys `sumsync:remote:<proto>:<field>:v1:<name>`, and the `remote test` Step 8a interim behavior) lives in [`remote.md`](remote.md) §8.2; `sumsync-cli` implements it with these guarantees:
+
+- **Zero CLI-Argument Secrets:** plain `--password <value>` / `--secret <value>` arguments do not exist (clap rejects them). Secrets are read ONLY from an interactive hidden TTY prompt (`rpassword`, prompt written to `stderr` so `--json` stdout stays strictly valid JSON) or `--password-stdin` / `--secret-stdin` piped stdin (exactly one trailing newline stripped; empty secrets fail closed; piped input is zeroized end-to-end via `Zeroizing` before moving into `SecretString`). Required secrets (S3 secret access key, SMB password, and WebDAV password whenever `--user` is set — `--password-stdin` requires `--user` on `remote add webdav` so a stored password can never be orphaned) prompt hidden on an interactive TTY even without the flag, and fail closed with a usage hint in non-interactive runs — a secretless profile is never silently created. `sumsync remote add sftp` requires exactly one auth method (`--key` | `--agent` | `--password-stdin`); key/agent auth store no secret. `remote test` / `remote remove` fail closed when the resolved `SecretStore` backend mismatches the recorded one, and skip `SecretStore` access entirely for secretless auth modes (headless-safe).
+- **Owner-Only Registry Writes:** `remotes.json` is written atomically via the shared `create_new_owner_only_file_handle` + rename pattern (`0600` Unix / protected owner-only DACL Windows, `docs/specs/security.md` §9.4), refuses symlinked registries, and keeps `accounts.json` 100% backward-compatible (remote commands never touch it). Profile names are unique across protocols; duplicates fail closed.
+- **Job Wiring Validation:** `sumsync job create` parses `sftp://<profile>[/<root>]`, `webdav://...`, `s3://...`, and `smb://...` URIs (rejecting embedded `user:pass@` credentials, traversal segments, queries/fragments, and invalid profile names — never echoing credentials in errors) and validates BEFORE persisting the job row that `<profile>` exists in `remotes.json` AND its registered protocol matches the URI scheme. Only non-secret `{"kind":"sftp|webdav|s3|smb","profile":"...","root_path":"..."}` metadata is stored in `jobs.{left,right}_endpoint_json` — ZERO secrets in SQLite.
+- **Step 8a Fail-Closed Execution:** `sumsync plan` / `sync` / `conflicts resolve` on jobs with remote endpoints fail closed with an actionable message until the protocol backends land in Steps 8b–8e (`sumsync-remote`); `sumsync remote test` verifies profile + required-secret availability and reports `backend_implemented: false` (exit `0`) per `remote.md` §8.2.3.
+- **Safe Removal:** `sumsync remote remove <name>` deletes all protocol secrets for the profile from the active `SecretStore` FIRST (fail-closed: the registry is only touched after every secret is deleted), then atomically removes the profile record; it fails closed while any existing job references the profile unless `--force` is passed (the `--force` report lists the referencing jobs).
 
 
 

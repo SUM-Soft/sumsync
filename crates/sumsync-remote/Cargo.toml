@@ -1,0 +1,23 @@
+[package]
+name = "sumsync-remote"
+description = "Pure-Rust NAS & cloud backend foundation for SumSync: shared profile/URI validation, dynamic case-sensitivity probing, NFC collision helpers, and canonical remote error classification (SFTP/WebDAV/S3/SMB backends land in Steps 8b-8e)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+sumsync-model = { path = "../sumsync-model" }
+sumsync-storage = { path = "../sumsync-storage" }
+thiserror.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

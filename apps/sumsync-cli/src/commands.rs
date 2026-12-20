@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use secrecy::SecretString;
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
     EntryKind, FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode,
@@ -15,6 +16,11 @@ use sumsync_onedrive::{
     OneDriveEndpoint, OneDriveEndpointConfig, SCOPE_OFFLINE_ACCESS, is_headless_environment,
     refresh_token_secret_key, validate_account_name, validate_onedrive_path,
 };
+use sumsync_remote::RemoteProtocol;
+use sumsync_remote::common::{
+    RemoteConfigError, RemoteSecretField, remote_secret_key, validate_profile_name,
+    validate_remote_base_path, validate_remote_endpoint_url,
+};
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
     ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, UploadSessionCipher,
@@ -23,10 +29,11 @@ use sumsync_runner::{
     restore_job_version, sync_job_with_endpoints,
 };
 use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore};
-use sumsync_storage::{StorageEndpoint, StorageError};
+use sumsync_storage::{SecretStore, StorageEndpoint, StorageError};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::auth_store::{
     AuthAccountMetadata, PROVIDER_ONEDRIVE, load_accounts, remove_account, resolve_secret_store,
@@ -36,16 +43,25 @@ use crate::cli::{
     AuditArgs, AuthCommand, AuthLoginOnedriveArgs, AuthLoginProvider, AuthLogoutOnedriveArgs,
     AuthLogoutProvider, AuthStatusArgs, Command, ConflictsCommand, ConflictsListArgs,
     ConflictsResolveArgs, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
-    JobUpdateArgs, PlanArgs, SyncArgs, VersionsCommand, VersionsListArgs, VersionsRestoreArgs,
-    parse_versioning_spec,
+    JobUpdateArgs, PlanArgs, RemoteAddCommonArgs, RemoteAddProtocol, RemoteAddS3Args,
+    RemoteAddSftpArgs, RemoteAddSmbArgs, RemoteAddWebDavArgs, RemoteCommand, RemoteListArgs,
+    RemoteRemoveArgs, RemoteShowArgs, RemoteTestArgs, SyncArgs, VersionsCommand, VersionsListArgs,
+    VersionsRestoreArgs, parse_versioning_spec,
 };
 use crate::format::{
     AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
-    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, PlanScanReport, SyncReport,
-    endpoint_uri_display, format_audit_report, format_auth_login, format_auth_logout,
-    format_auth_status, format_conflict_list, format_conflict_resolve, format_execution_event,
-    format_job_delete, format_job_list, format_job_show, format_plan_report, format_sync_outcome,
-    format_version_list, format_version_restore, summarize_plan,
+    AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, PlanScanReport, RemoteAddReport,
+    RemoteRemoveReport, RemoteTestReport, SyncReport, endpoint_uri_display, format_audit_report,
+    format_auth_login, format_auth_logout, format_auth_status, format_conflict_list,
+    format_conflict_resolve, format_execution_event, format_job_delete, format_job_list,
+    format_job_show, format_plan_report, format_remote_add, format_remote_list,
+    format_remote_remove, format_remote_show, format_remote_test, format_sync_outcome,
+    format_version_list, format_version_restore, remote_config_summary, summarize_plan,
+};
+use crate::remote_store::{
+    KnownHostsPolicy, RemoteConfig, RemoteProfileRecord, S3RemoteConfig, SftpAuthMethod,
+    SftpRemoteConfig, SmbRemoteConfig, WebDavRemoteConfig, find_remote, insert_remote,
+    load_remotes, remove_remote,
 };
 use crate::timing::RunTimingObserver;
 
@@ -87,6 +103,9 @@ pub enum CliError {
 
     #[error(transparent)]
     Vault(#[from] VaultError),
+
+    #[error(transparent)]
+    RemoteConfig(#[from] RemoteConfigError),
 
     #[error("JSON formatting error: {0}")]
     Json(#[from] serde_json::Error),
@@ -137,6 +156,18 @@ pub async fn dispatch(
             },
             AuthCommand::Status(args) => cmd_auth_status(state_db_path, &args).await,
         },
+        Command::Remote { action } => match action {
+            RemoteCommand::Add { protocol } => match protocol {
+                RemoteAddProtocol::Sftp(args) => cmd_remote_add_sftp(state_db_path, args).await,
+                RemoteAddProtocol::WebDav(args) => cmd_remote_add_webdav(state_db_path, args).await,
+                RemoteAddProtocol::S3(args) => cmd_remote_add_s3(state_db_path, args).await,
+                RemoteAddProtocol::Smb(args) => cmd_remote_add_smb(state_db_path, args).await,
+            },
+            RemoteCommand::List(args) => cmd_remote_list(state_db_path, &args),
+            RemoteCommand::Show(args) => cmd_remote_show(state_db_path, &args),
+            RemoteCommand::Test(args) => cmd_remote_test(state_db_path, &args).await,
+            RemoteCommand::Remove(args) => cmd_remote_remove(state_db_path, &args).await,
+        },
     }
 }
 
@@ -145,8 +176,8 @@ fn cmd_job_create(state_db_path: &Path, args: JobCreateArgs) -> Result<String, C
 
     let left_cfg = EndpointConfig::parse_uri(&args.left)?;
     let right_cfg = EndpointConfig::parse_uri(&args.right)?;
-    validate_endpoint_config_for_job(&left_cfg)?;
-    validate_endpoint_config_for_job(&right_cfg)?;
+    validate_endpoint_config_for_job(state_db_path, &left_cfg)?;
+    validate_endpoint_config_for_job(state_db_path, &right_cfg)?;
 
     let versioning = parse_versioning_spec(&args.versioning).map_err(CliError::Usage)?;
 
@@ -1407,18 +1438,701 @@ async fn cmd_auth_status(state_db_path: &Path, args: &AuthStatusArgs) -> Result<
     }
 }
 
-fn validate_endpoint_config_for_job(cfg: &EndpointConfig) -> Result<(), CliError> {
-    if let EndpointConfig::OneDrive {
-        account,
-        root_path: Some(root_path),
-        ..
-    } = cfg
-    {
-        validate_account_name(account)?;
-        validate_onedrive_path(root_path, EntryKind::Directory, 0)
-            .map_err(|err| CliError::Usage(err.to_string()))?;
-    } else if let EndpointConfig::OneDrive { account, .. } = cfg {
-        validate_account_name(account)?;
+// ============================================================================
+// `sumsync remote` commands (v0.4 Step 8a; ZERO secrets in stdout/stderr/logs)
+// ============================================================================
+
+const REMOTE_REQUIRED_PASSWORD: &[RemoteSecretField] = &[RemoteSecretField::Password];
+const REMOTE_REQUIRED_SECRET_ACCESS_KEY: &[RemoteSecretField] =
+    &[RemoteSecretField::SecretAccessKey];
+const REMOTE_REQUIRED_NONE: &[RemoteSecretField] = &[];
+
+/// Builds the fail-closed "profile not found" error for `remote show/test/remove`.
+fn remote_not_found_error(name: &str) -> CliError {
+    CliError::Usage(format!(
+        "remote profile '{name}' not found; configure it with `sumsync remote add <sftp|webdav|s3|smb> --name {name}` or list profiles with `sumsync remote list`"
+    ))
+}
+
+/// Validates a non-empty plain-text field (host, share, user, key path) without echoing
+/// secret material.
+fn validate_plain_field(label: &str, value: &str) -> Result<(), CliError> {
+    if value.trim().is_empty() {
+        return Err(CliError::Usage(format!("{label} must not be empty")));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Usage(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails closed when a profile with the same name already exists (profile names are unique
+/// across protocols so `remote show/remove/test <name>` stays unambiguous).
+fn ensure_profile_name_available(state_db_path: &Path, name: &str) -> Result<(), CliError> {
+    validate_profile_name(name).map_err(CliError::RemoteConfig)?;
+    if find_remote(state_db_path, name)?.is_some() {
+        return Err(CliError::Usage(format!(
+            "remote profile '{name}' already exists; remove it first with `sumsync remote remove {name}` or choose a different --name"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads one remote secret from an interactive hidden TTY prompt or piped stdin
+/// (`docs/specs/remote.md` §8.2.3: plain `--password <value>` CLI arguments are forbidden).
+///
+/// The hidden prompt is written to `stderr` (never `stdout`, which must stay strictly JSON
+/// in `--json` mode) and read without echo via `rpassword::read_password`. Piped input is
+/// read into a `zeroize::Zeroizing<String>` buffer with exactly one trailing newline (LF or
+/// CRLF) stripped IN PLACE, so no unzeroized plaintext secret survives on the heap
+/// (`docs/specs/security.md` §9.5). Empty secrets fail closed.
+fn read_remote_secret(prompt: &str) -> Result<SecretString, CliError> {
+    if io::stdin().is_terminal() {
+        eprint!("{prompt}");
+        io::stderr().flush()?;
+        let secret = rpassword::read_password().map_err(CliError::Io)?;
+        if secret.is_empty() {
+            return Err(CliError::Usage(
+                "secret must not be empty; re-run and enter a non-empty value".to_owned(),
+            ));
+        }
+        Ok(SecretString::from(secret))
+    } else {
+        let mut buffer = Zeroizing::new(String::new());
+        io::stdin().lock().read_line(&mut buffer)?;
+        // Strip exactly one trailing newline (LF or CRLF) in place — no unzeroized copy.
+        if buffer.ends_with('\n') {
+            let mut end = buffer.len() - 1;
+            if end >= 1 && buffer.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            buffer.truncate(end);
+        }
+        if buffer.is_empty() {
+            return Err(CliError::Usage(
+                "secret must not be empty on stdin; pipe a non-empty value or run interactively for the hidden prompt".to_owned(),
+            ));
+        }
+        // Move the buffer's contents into `SecretString` (`SecretString::from(String)`
+        // takes ownership of the heap allocation and zeroizes it on drop); the intermediate
+        // `Zeroizing` buffer is zeroized on drop, so no unzeroized plaintext remains.
+        Ok(SecretString::from(String::from(buffer.as_str())))
+    }
+}
+
+/// Resolves a REQUIRED remote secret (`docs/specs/remote.md` §8.2.3): `--password-stdin` /
+/// `--secret-stdin` reads from an interactive hidden prompt (TTY) or piped stdin; without
+/// the flag, an interactive TTY still prompts hidden, while non-interactive runs fail closed
+/// with an actionable usage hint (never silently creating a secretless profile).
+fn read_required_remote_secret(
+    flag_given: bool,
+    flag_name: &str,
+    secret_label: &str,
+    prompt: &str,
+) -> Result<SecretString, CliError> {
+    if flag_given || io::stdin().is_terminal() {
+        read_remote_secret(prompt)
+    } else {
+        Err(CliError::Usage(format!(
+            "{secret_label} is required for this profile; pass {flag_name} with piped stdin or run interactively for the hidden prompt"
+        )))
+    }
+}
+
+/// Returns `true` when the profile's auth configuration can store secrets in the
+/// `SecretStore` (password auth, S3 secret access key, or WebDAV basic auth). Profiles using
+/// agent auth / key files / anonymous access never store secrets, so `remote test` and
+/// `remote remove` skip `SecretStore` access entirely for them (headless-safe: no keyring
+/// `NoStorageAccess` failures for secretless profiles).
+fn profile_stores_secrets(record: &RemoteProfileRecord) -> bool {
+    match &record.config {
+        RemoteConfig::Sftp(config) => config.auth_method == SftpAuthMethod::Password,
+        RemoteConfig::WebDav(config) => config.username.is_some(),
+        RemoteConfig::S3(_) | RemoteConfig::Smb(_) => true,
+    }
+}
+
+/// Fails closed when the resolved [`SecretStore`] backend does not match the backend recorded
+/// for the profile at add time (e.g. removing/verifying an `encrypted-vault` profile without
+/// `--keyfile` would silently query — and orphan secrets in — the OS keyring).
+fn ensure_secret_backend_matches(
+    record: &RemoteProfileRecord,
+    resolved_backend: &str,
+) -> Result<(), CliError> {
+    if record.secret_backend != resolved_backend {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' stores its secrets in '{}' but the resolved secret store is '{}'; pass --keyfile <PATH> / --vault <PATH> (or set $SUMSYNC_KEYFILE / systemd LoadCredential=sumsync-vault-key) to unlock the matching backend",
+            record.name, record.secret_backend, resolved_backend
+        )));
+    }
+    Ok(())
+}
+
+/// Shared finalization for every `sumsync remote add <protocol>` invocation: resolves the
+/// active [`SecretStore`], stores the secret (if any) FIRST (fail-closed: the registry is
+/// only written after the secret persists), then atomically inserts the non-secret
+/// `remotes.json` record.
+async fn finalize_remote_add(
+    state_db_path: &Path,
+    common: &RemoteAddCommonArgs,
+    protocol: RemoteProtocol,
+    config: RemoteConfig,
+    secret: Option<(RemoteSecretField, SecretString)>,
+) -> Result<String, CliError> {
+    // Callers pair each protocol enum with its matching config variant; catch mismatches in
+    // debug builds so the persisted record and secret keys can never diverge.
+    debug_assert_eq!(config.protocol_id(), protocol.as_str());
+
+    let resolved = resolve_secret_store(
+        state_db_path,
+        common.vault.as_deref(),
+        common.keyfile.as_deref(),
+    )?;
+
+    let secret_stored = secret.is_some();
+    if let Some((field, secret)) = secret {
+        let key =
+            remote_secret_key(protocol, field, &common.name).map_err(CliError::RemoteConfig)?;
+        resolved.store.set_secret(&key, secret).await?;
+    }
+
+    let record = RemoteProfileRecord {
+        name: common.name.clone(),
+        // Derive the persisted protocol identifier from the config itself so the record is
+        // always self-consistent with its `config` payload.
+        protocol: config.protocol_id().to_owned(),
+        secret_backend: resolved.backend_name.to_owned(),
+        created_at_ms: current_unix_ms(),
+        config,
+    };
+    insert_remote(state_db_path, record.clone())?;
+
+    let report = RemoteAddReport {
+        name: record.name.clone(),
+        protocol: record.protocol.clone(),
+        secret_backend: record.secret_backend.clone(),
+        secret_stored,
+        summary: remote_config_summary(&record.config),
+    };
+
+    if common.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_remote_add(&report))
+    }
+}
+
+/// `sumsync remote add sftp` (`docs/specs/remote.md` §8.2.3, §8.4.1 profile metadata).
+async fn cmd_remote_add_sftp(
+    state_db_path: &Path,
+    args: RemoteAddSftpArgs,
+) -> Result<String, CliError> {
+    ensure_profile_name_available(state_db_path, &args.common.name)?;
+    validate_plain_field("--host", &args.host)?;
+    validate_plain_field("--user", &args.user)?;
+    if args.port == 0 {
+        return Err(CliError::Usage(
+            "--port must be between 1 and 65535".to_owned(),
+        ));
+    }
+    if let Some(base_path) = &args.base_path {
+        validate_remote_base_path(base_path).map_err(CliError::RemoteConfig)?;
+    }
+
+    // Exactly one auth method (enforced by clap): --key, --agent, or --password-stdin.
+    let (auth_method, private_key_path, secret) = if let Some(key_path) = &args.key {
+        let key_str = key_path.to_string_lossy().into_owned();
+        validate_plain_field("--key", &key_str)?;
+        if !key_path.exists() {
+            return Err(CliError::Usage(format!(
+                "SFTP private key '{}' does not exist; pass an existing OpenSSH/PEM private key path",
+                key_path.display()
+            )));
+        }
+        (SftpAuthMethod::KeyFile, Some(key_str), None)
+    } else if args.agent {
+        (SftpAuthMethod::SshAgent, None, None)
+    } else {
+        let prompt = format!("Enter SFTP password for '{}': ", args.common.name);
+        let secret = read_remote_secret(&prompt)?;
+        (
+            SftpAuthMethod::Password,
+            None,
+            Some((RemoteSecretField::Password, secret)),
+        )
+    };
+
+    let config = SftpRemoteConfig {
+        host: args.host.clone(),
+        port: args.port,
+        username: args.user.clone(),
+        base_path: args.base_path.clone(),
+        auth_method,
+        private_key_path,
+        known_hosts_policy: if args.accept_new_host_key {
+            KnownHostsPolicy::AcceptNew
+        } else {
+            KnownHostsPolicy::Strict
+        },
+        known_hosts_path: None,
+    };
+
+    finalize_remote_add(
+        state_db_path,
+        &args.common,
+        RemoteProtocol::Sftp,
+        RemoteConfig::Sftp(config),
+        secret,
+    )
+    .await
+}
+
+/// `sumsync remote add webdav` (`docs/specs/remote.md` §8.2.3, §8.4.2 profile metadata).
+async fn cmd_remote_add_webdav(
+    state_db_path: &Path,
+    args: RemoteAddWebDavArgs,
+) -> Result<String, CliError> {
+    ensure_profile_name_available(state_db_path, &args.common.name)?;
+    validate_remote_endpoint_url(&args.url, args.allow_insecure_http)
+        .map_err(CliError::RemoteConfig)?;
+    if let Some(user) = &args.user {
+        validate_plain_field("--user", user)?;
+    }
+    if let Some(base_path) = &args.base_path {
+        validate_remote_base_path(base_path).map_err(CliError::RemoteConfig)?;
+    }
+
+    // WebDAV password: `--password-stdin` REQUIRES `--user` (clap-enforced), so a stored
+    // password always implies basic auth — keeping `profile_stores_secrets`
+    // (`config.username.is_some()`) exactly in sync with what `remote test` / `remote
+    // remove` delete from the `SecretStore` (no orphaned password possible). Basic auth
+    // requires a password: hidden TTY prompt when interactive, fail closed otherwise.
+    // Anonymous/tokenless endpoints (no `--user`, no flag) store no secret.
+    let secret = if args.password_stdin || args.user.is_some() {
+        let prompt = format!("Enter WebDAV password for '{}': ", args.common.name);
+        Some((
+            RemoteSecretField::Password,
+            read_required_remote_secret(
+                args.password_stdin,
+                "--password-stdin",
+                "WebDAV password",
+                &prompt,
+            )?,
+        ))
+    } else {
+        None
+    };
+
+    let config = WebDavRemoteConfig {
+        endpoint_url: args.url.clone(),
+        username: args.user.clone(),
+        base_path: args.base_path.clone(),
+        allow_insecure_http: args.allow_insecure_http,
+    };
+
+    finalize_remote_add(
+        state_db_path,
+        &args.common,
+        RemoteProtocol::WebDav,
+        RemoteConfig::WebDav(config),
+        secret,
+    )
+    .await
+}
+
+/// `sumsync remote add s3` (`docs/specs/remote.md` §8.2.3, §8.4.3 profile metadata).
+async fn cmd_remote_add_s3(
+    state_db_path: &Path,
+    args: RemoteAddS3Args,
+) -> Result<String, CliError> {
+    ensure_profile_name_available(state_db_path, &args.common.name)?;
+    validate_plain_field("--bucket", &args.bucket)?;
+    validate_plain_field("--region", &args.region)?;
+    validate_plain_field("--access-key-id", &args.access_key_id)?;
+    if let Some(endpoint) = &args.endpoint {
+        validate_remote_endpoint_url(endpoint, args.allow_insecure_http)
+            .map_err(CliError::RemoteConfig)?;
+    }
+    if let Some(prefix) = &args.base_prefix {
+        validate_remote_base_path(prefix).map_err(CliError::RemoteConfig)?;
+    }
+
+    // The S3 secret access key is ALWAYS required (§8.2.2): hidden TTY prompt when
+    // interactive, `--secret-stdin` piped input for automation, fail closed otherwise.
+    let s3_prompt = format!("Enter S3 secret access key for '{}': ", args.common.name);
+    let secret = Some((
+        RemoteSecretField::SecretAccessKey,
+        read_required_remote_secret(
+            args.secret_stdin,
+            "--secret-stdin",
+            "S3 secret access key",
+            &s3_prompt,
+        )?,
+    ));
+
+    let config = S3RemoteConfig {
+        endpoint_url: args.endpoint.clone(),
+        region: args.region.clone(),
+        bucket: args.bucket.clone(),
+        base_prefix: args.base_prefix.clone(),
+        access_key_id: args.access_key_id.clone(),
+        path_style: args.path_style,
+        allow_insecure_http: args.allow_insecure_http,
+    };
+
+    finalize_remote_add(
+        state_db_path,
+        &args.common,
+        RemoteProtocol::S3,
+        RemoteConfig::S3(config),
+        secret,
+    )
+    .await
+}
+
+/// `sumsync remote add smb` (`docs/specs/remote.md` §8.2.3, §8.4.4 profile metadata).
+async fn cmd_remote_add_smb(
+    state_db_path: &Path,
+    args: RemoteAddSmbArgs,
+) -> Result<String, CliError> {
+    ensure_profile_name_available(state_db_path, &args.common.name)?;
+    validate_plain_field("--host", &args.host)?;
+    validate_plain_field("--share", &args.share)?;
+    validate_plain_field("--user", &args.user)?;
+    if args.port == 0 {
+        return Err(CliError::Usage(
+            "--port must be between 1 and 65535".to_owned(),
+        ));
+    }
+    if let Some(domain) = &args.domain {
+        validate_plain_field("--domain", domain)?;
+    }
+    if let Some(base_path) = &args.base_path {
+        validate_remote_base_path(base_path).map_err(CliError::RemoteConfig)?;
+    }
+
+    // The SMB password is ALWAYS required (§8.2.2): hidden TTY prompt when interactive,
+    // `--password-stdin` piped input for automation, fail closed otherwise.
+    let smb_prompt = format!("Enter SMB password for '{}': ", args.common.name);
+    let secret = Some((
+        RemoteSecretField::Password,
+        read_required_remote_secret(
+            args.password_stdin,
+            "--password-stdin",
+            "SMB password",
+            &smb_prompt,
+        )?,
+    ));
+
+    let config = SmbRemoteConfig {
+        host: args.host.clone(),
+        port: args.port,
+        share: args.share.clone(),
+        domain: args.domain.clone(),
+        username: args.user.clone(),
+        base_path: args.base_path.clone(),
+        require_encryption: args.require_encryption,
+        require_signing: !args.no_require_signing,
+    };
+
+    finalize_remote_add(
+        state_db_path,
+        &args.common,
+        RemoteProtocol::Smb,
+        RemoteConfig::Smb(config),
+        secret,
+    )
+    .await
+}
+
+/// `sumsync remote list` — never displays secrets.
+fn cmd_remote_list(state_db_path: &Path, args: &RemoteListArgs) -> Result<String, CliError> {
+    let mut remotes = load_remotes(state_db_path)?;
+    if let Some(protocol) = args.protocol {
+        let protocol_id = RemoteProtocol::from(protocol).as_str();
+        remotes.retain(|record| record.protocol == protocol_id);
+    }
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&remotes)?))
+    } else {
+        Ok(format_remote_list(&remotes))
+    }
+}
+
+/// `sumsync remote show` — never displays secrets.
+fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String, CliError> {
+    let record = find_remote(state_db_path, &args.name)?
+        .ok_or_else(|| remote_not_found_error(&args.name))?;
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&record)?))
+    } else {
+        Ok(format_remote_show(&record))
+    }
+}
+
+/// `sumsync remote test <name>` — Step 8a behavior (`docs/specs/remote.md` §8.2.3):
+/// verifies profile existence, opens the active `SecretStore` (skipped entirely for
+/// secretless profiles like `sftp --agent` / anonymous WebDAV, which never store secrets),
+/// confirms the resolved backend matches the recorded one, and confirms every required
+/// secret for the profile is present (never echoing secret values). The connectivity
+/// `probe_root()` runs (probed `CaseFoldingMode`, `supports_atomic_rename`, `preserves_mtime`,
+/// `supports_server_side_move`, `supports_dir_move`, `supports_symlinks`) are reported once
+/// the protocol backend lands in Steps 8b–8e; until then the report carries
+/// `backend_implemented: false` and exits `0` when metadata + secrets verify.
+async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<String, CliError> {
+    let record = find_remote(state_db_path, &args.name)?
+        .ok_or_else(|| remote_not_found_error(&args.name))?;
+    let protocol = record.protocol_kind()?;
+
+    // Secretless profiles (agent auth / key files / anonymous access) never touch the
+    // `SecretStore`; verifying them headless-safe requires no keyring access.
+    let missing = if profile_stores_secrets(&record) {
+        let resolved = resolve_secret_store(
+            state_db_path,
+            args.vault.as_deref(),
+            args.keyfile.as_deref(),
+        )?;
+        ensure_secret_backend_matches(&record, resolved.backend_name)?;
+        missing_required_secret_fields(&record, resolved.store.as_ref()).await?
+    } else {
+        Vec::new()
+    };
+
+    if !missing.is_empty() {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' is missing required secret(s) in secret_backend '{}': {} — re-add the profile with `sumsync remote add {} --name {}` (secrets are accepted ONLY via hidden prompt or --password-stdin / --secret-stdin, never plain CLI arguments)",
+            record.name,
+            record.secret_backend,
+            missing.join(", "),
+            protocol.as_str(),
+            record.name
+        )));
+    }
+
+    let step = match protocol {
+        RemoteProtocol::Sftp => "8b",
+        RemoteProtocol::WebDav => "8c",
+        RemoteProtocol::S3 => "8d",
+        RemoteProtocol::Smb => "8e",
+    };
+    let report = RemoteTestReport {
+        name: record.name.clone(),
+        protocol: record.protocol.clone(),
+        secret_backend: record.secret_backend.clone(),
+        secret_status: "present".to_owned(),
+        missing_secret_fields: Vec::new(),
+        backend_implemented: false,
+        probe: None,
+        message: if profile_stores_secrets(&record) {
+            format!(
+                "profile metadata and secrets verified in '{}' — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
+                record.secret_backend,
+                protocol.as_str()
+            )
+        } else {
+            format!(
+                "profile metadata verified (this auth mode stores no secrets) — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
+                protocol.as_str()
+            )
+        },
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_remote_test(&report))
+    }
+}
+
+/// Returns the secret fields REQUIRED for `record` to be usable (presence-checked by
+/// `sumsync remote test`; optional secrets like the SFTP key passphrase are never required).
+fn required_secret_fields(record: &RemoteProfileRecord) -> &'static [RemoteSecretField] {
+    match &record.config {
+        RemoteConfig::Sftp(config) => match config.auth_method {
+            SftpAuthMethod::Password => REMOTE_REQUIRED_PASSWORD,
+            SftpAuthMethod::KeyFile | SftpAuthMethod::SshAgent => REMOTE_REQUIRED_NONE,
+        },
+        RemoteConfig::WebDav(config) => {
+            if config.username.is_some() {
+                REMOTE_REQUIRED_PASSWORD
+            } else {
+                REMOTE_REQUIRED_NONE
+            }
+        }
+        RemoteConfig::S3(_) => REMOTE_REQUIRED_SECRET_ACCESS_KEY,
+        RemoteConfig::Smb(_) => REMOTE_REQUIRED_PASSWORD,
+    }
+}
+
+/// Checks presence (never reads out or echoes values) of every required secret for `record`.
+async fn missing_required_secret_fields(
+    record: &RemoteProfileRecord,
+    store: &dyn SecretStore,
+) -> Result<Vec<String>, CliError> {
+    let protocol = record.protocol_kind()?;
+    let mut missing = Vec::new();
+    for field in required_secret_fields(record) {
+        let key =
+            remote_secret_key(protocol, *field, &record.name).map_err(CliError::RemoteConfig)?;
+        if store.get_secret(&key).await?.is_none() {
+            missing.push((*field).as_str().to_owned());
+        }
+    }
+    Ok(missing)
+}
+
+/// `sumsync remote remove <name>` — deletes secrets from the active `SecretStore` FIRST
+/// (fail-closed: the registry is only touched after every secret is deleted), then atomically
+/// removes the profile from `remotes.json`. Fails closed when referenced by an existing job
+/// unless `--force` is passed (`docs/specs/remote.md` §8.2.3).
+async fn cmd_remote_remove(
+    state_db_path: &Path,
+    args: &RemoteRemoveArgs,
+) -> Result<String, CliError> {
+    let record = find_remote(state_db_path, &args.name)?
+        .ok_or_else(|| remote_not_found_error(&args.name))?;
+    let protocol = record.protocol_kind()?;
+
+    // Job-reference guard: fail closed while any job still references this profile.
+    let store = StateStore::open(state_db_path)?;
+    let referencing_jobs: Vec<String> = store
+        .list_jobs()?
+        .into_iter()
+        .filter(|job| {
+            job_references_remote(&job.left_endpoint_json, &args.name)
+                || job_references_remote(&job.right_endpoint_json, &args.name)
+        })
+        .map(|job| job.name)
+        .collect();
+    if !referencing_jobs.is_empty() && !args.force {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' is still referenced by job(s): {} — delete or reconfigure those jobs first, or re-run with --force to delete the profile anyway",
+            args.name,
+            referencing_jobs.join(", ")
+        )));
+    }
+
+    // Delete secrets FIRST (fail-closed: the registry is only touched after every secret is
+    // deleted). Secretless profiles (agent auth / key files / anonymous access) never store
+    // secrets, so the `SecretStore` is skipped entirely — headless-safe (no keyring
+    // `NoStorageAccess` failure). Profiles that DO store secrets fail closed when the
+    // resolved backend does not match the recorded one (otherwise deleting
+    // `remotes.json` would orphan the secret in the wrong backend).
+    let secrets_removed = if profile_stores_secrets(&record) {
+        let resolved = resolve_secret_store(
+            state_db_path,
+            args.vault.as_deref(),
+            args.keyfile.as_deref(),
+        )?;
+        ensure_secret_backend_matches(&record, resolved.backend_name)?;
+        let mut removed = 0usize;
+        for field in protocol.secret_fields() {
+            let key =
+                remote_secret_key(protocol, *field, &args.name).map_err(CliError::RemoteConfig)?;
+            let present = resolved.store.get_secret(&key).await?.is_some();
+            resolved.store.delete_secret(&key).await?;
+            if present {
+                removed += 1;
+            }
+        }
+        removed
+    } else {
+        0
+    };
+
+    let metadata_removed = remove_remote(state_db_path, &args.name)?;
+
+    let report = RemoteRemoveReport {
+        name: args.name.clone(),
+        protocol: protocol.as_str().to_owned(),
+        secret_backend: record.secret_backend.clone(),
+        secrets_removed,
+        metadata_removed,
+        forced: args.force,
+        referencing_jobs,
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_remote_remove(&report))
+    }
+}
+
+/// Returns `true` when a persisted job endpoint JSON references remote profile `profile`
+/// (any remote scheme: `sftp://`, `webdav://`, `s3://`, `smb://`).
+fn job_references_remote(endpoint_json: &str, profile: &str) -> bool {
+    EndpointConfig::from_json(endpoint_json)
+        .is_ok_and(|cfg| cfg.is_remote() && cfg.remote_profile() == Some(profile))
+}
+
+fn validate_endpoint_config_for_job(
+    state_db_path: &Path,
+    cfg: &EndpointConfig,
+) -> Result<(), CliError> {
+    match cfg {
+        EndpointConfig::OneDrive {
+            account,
+            root_path: Some(root_path),
+            ..
+        } => {
+            validate_account_name(account)?;
+            validate_onedrive_path(root_path, EntryKind::Directory, 0)
+                .map_err(|err| CliError::Usage(err.to_string()))?;
+        }
+        EndpointConfig::OneDrive { account, .. } => {
+            validate_account_name(account)?;
+        }
+        EndpointConfig::Sftp { profile, .. } => {
+            validate_remote_profile_for_job(state_db_path, profile, RemoteProtocol::Sftp)?;
+        }
+        EndpointConfig::WebDav { profile, .. } => {
+            validate_remote_profile_for_job(state_db_path, profile, RemoteProtocol::WebDav)?;
+        }
+        EndpointConfig::S3 { profile, .. } => {
+            validate_remote_profile_for_job(state_db_path, profile, RemoteProtocol::S3)?;
+        }
+        EndpointConfig::Smb { profile, .. } => {
+            validate_remote_profile_for_job(state_db_path, profile, RemoteProtocol::Smb)?;
+        }
+        EndpointConfig::Local { .. } => {}
+    }
+    Ok(())
+}
+
+/// Validates a remote job endpoint against `<state_dir>/remotes.json` BEFORE the job row is
+/// persisted (`docs/specs/remote.md` §8.2.1): the profile name must satisfy the strict grammar,
+/// the profile must exist, and its registered protocol must match the job URI scheme. Fails
+/// closed with an actionable `sumsync remote add` hint otherwise.
+fn validate_remote_profile_for_job(
+    state_db_path: &Path,
+    profile: &str,
+    protocol: RemoteProtocol,
+) -> Result<(), CliError> {
+    validate_profile_name(profile).map_err(CliError::RemoteConfig)?;
+
+    let remotes = load_remotes(state_db_path)?;
+    let record = remotes
+        .iter()
+        .find(|record| record.name == profile)
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "remote profile '{profile}' not found; configure it first with `sumsync remote add {} --name {profile}`",
+                protocol.as_str()
+            ))
+        })?;
+
+    if record.protocol != protocol.as_str() {
+        return Err(CliError::Usage(format!(
+            "remote profile '{profile}' uses protocol '{}' but the job URI requires '{}' ('{}'); create the profile with the matching protocol or fix the endpoint URI",
+            record.protocol,
+            protocol.as_str(),
+            profile
+        )));
     }
     Ok(())
 }
@@ -1439,6 +2153,20 @@ async fn build_job_endpoints(
 ) -> Result<BuiltJobEndpoints, CliError> {
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+
+    // Step 8a: remote NAS/cloud endpoints parse and validate at `job create` time, but their
+    // protocol backends land in Steps 8b–8e (`sumsync-remote`). Fail closed with an actionable
+    // message BEFORE opening any secret store or endpoint connection.
+    if left_cfg.is_remote() || right_cfg.is_remote() {
+        let offending = if left_cfg.is_remote() {
+            left_cfg.display_uri()
+        } else {
+            right_cfg.display_uri()
+        };
+        return Err(CliError::Usage(format!(
+            "remote endpoint '{offending}' is not yet executable: the SFTP/WebDAV/S3/SMB protocol backends land in Steps 8b–8e of sumsync-remote. Manage profiles with `sumsync remote add/list/show/test/remove`; verify profile metadata + secret availability with `sumsync remote test <profile>`."
+        )));
+    }
 
     if !left_cfg.is_onedrive() && !right_cfg.is_onedrive() {
         let left = left_cfg.build_endpoint("left", &job.job_id, job.config.symlink_policy)?;
@@ -1561,6 +2289,12 @@ fn build_single_endpoint(
             let endpoint = OneDriveEndpoint::new(od_cfg, Arc::new(token_provider))?;
             Ok(Arc::new(endpoint))
         }
+        EndpointConfig::Sftp { .. }
+        | EndpointConfig::WebDav { .. }
+        | EndpointConfig::S3 { .. }
+        | EndpointConfig::Smb { .. } => Err(CliError::Usage(
+            "remote NAS/cloud endpoints are not yet executable: the protocol backends land in Steps 8b–8e of sumsync-remote".to_owned(),
+        )),
     }
 }
 

@@ -8,7 +8,10 @@ use sumsync_model::{
     AuditOutcome, CompareMethod, ConflictPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy,
     VersioningPolicy,
 };
+use sumsync_remote::RemoteProtocol;
 use sumsync_runner::{ConflictChoice, DEFAULT_MAX_CONCURRENCY};
+
+use crate::remote_store::{DEFAULT_SFTP_PORT, DEFAULT_SMB_PORT};
 
 /// SumSync — deterministic, zero-silent-data-loss file synchronization CLI.
 #[derive(Debug, Parser)]
@@ -50,6 +53,12 @@ pub enum Command {
     Auth {
         #[command(subcommand)]
         action: AuthCommand,
+    },
+    /// Manage non-secret NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3) and their
+    /// `SecretStore` secrets (v0.4 Step 8a; protocol backends land in Steps 8b–8e).
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommand,
     },
 }
 
@@ -185,6 +194,329 @@ pub enum VersionsCommand {
     List(VersionsListArgs),
     /// Atomically restore a preserved file snapshot with read-back verification.
     Restore(VersionsRestoreArgs),
+}
+
+/// `sumsync remote <subcommand>` actions (`docs/specs/remote.md` §8.2.3).
+///
+/// Secrets are NEVER accepted as plain CLI value arguments (`--password <value>` leaks via
+/// `ps` / shell history): they are read ONLY from an interactive hidden TTY prompt or
+/// `--password-stdin` / `--secret-stdin` piped stdin, and stored exclusively in the active
+/// `SecretStore` under versioned keys.
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommand {
+    /// Configure a non-secret remote profile and store its secret securely.
+    Add {
+        #[command(subcommand)]
+        protocol: RemoteAddProtocol,
+    },
+    /// List configured remote profiles (never displays secrets).
+    List(RemoteListArgs),
+    /// Show full non-secret metadata for one remote profile.
+    Show(RemoteShowArgs),
+    /// Verify remote profile metadata and secret availability (connectivity `probe_root()`
+    /// runs once the protocol backend lands in Steps 8b–8e).
+    Test(RemoteTestArgs),
+    /// Delete a remote profile's secrets and non-secret metadata (fails closed when
+    /// referenced by an existing job unless `--force`).
+    Remove(RemoteRemoveArgs),
+}
+
+/// Protocols supported by `sumsync remote add <protocol>`.
+#[derive(Debug, Subcommand)]
+pub enum RemoteAddProtocol {
+    /// Configure an SFTP profile (`russh` + `russh-sftp` backend lands in Step 8b).
+    Sftp(RemoteAddSftpArgs),
+    /// Configure a WebDAV profile (`opendal` `services-webdav` backend lands in Step 8c).
+    #[command(name = "webdav")]
+    WebDav(RemoteAddWebDavArgs),
+    /// Configure an S3-compatible profile (`opendal` `services-s3` backend lands in Step 8d).
+    S3(RemoteAddS3Args),
+    /// Configure an SMB2/3 profile (`smb2` backend lands in Step 8e).
+    Smb(RemoteAddSmbArgs),
+}
+
+/// Arguments shared by every `sumsync remote add <protocol>` invocation.
+#[derive(Debug, Args)]
+pub struct RemoteAddCommonArgs {
+    /// Logical remote profile name (`[A-Za-z0-9._-]{1,64}`, unique across protocols).
+    #[arg(long, value_name = "NAME")]
+    pub name: String,
+
+    /// Path to an encrypted local secret vault file (used with `--keyfile`, `$SUMSYNC_KEYFILE`, or systemd `LoadCredential=`).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output (never contains secrets).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync remote add sftp`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RemoteAddSftpArgs {
+    /// Shared `remote add` arguments (`--name`, `--vault`, `--keyfile`, `--json`).
+    #[command(flatten)]
+    pub common: RemoteAddCommonArgs,
+
+    /// Remote host name or address.
+    #[arg(long, value_name = "HOST")]
+    pub host: String,
+
+    /// SSH port (default: 22).
+    #[arg(long, default_value_t = DEFAULT_SFTP_PORT, value_name = "PORT")]
+    pub port: u16,
+
+    /// SSH username.
+    #[arg(long, value_name = "USER")]
+    pub user: String,
+
+    /// Base path on the remote host (POSIX path; no `..` traversal segments).
+    #[arg(long, value_name = "PATH")]
+    pub base_path: Option<String>,
+
+    /// Authenticate with an OpenSSH/PEM private key file (path only; never key material).
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present_any = ["agent", "password_stdin"],
+        conflicts_with_all = ["agent", "password_stdin"]
+    )]
+    pub key: Option<PathBuf>,
+
+    /// Authenticate via the local OpenSSH agent (`SSH_AUTH_SOCK`, named pipe, or Pageant).
+    #[arg(
+        long,
+        required_unless_present_any = ["key", "password_stdin"],
+        conflicts_with_all = ["key", "password_stdin"]
+    )]
+    pub agent: bool,
+
+    /// Authenticate with a password read from an interactive hidden prompt or piped stdin.
+    #[arg(
+        long = "password-stdin",
+        required_unless_present_any = ["key", "agent"],
+        conflicts_with_all = ["key", "agent"]
+    )]
+    pub password_stdin: bool,
+
+    /// Accept and pin previously unseen SSH host keys (TOFU) instead of strict `known_hosts` verification.
+    #[arg(long)]
+    pub accept_new_host_key: bool,
+}
+
+/// Arguments for `sumsync remote add webdav`.
+#[derive(Debug, Args)]
+pub struct RemoteAddWebDavArgs {
+    /// Shared `remote add` arguments (`--name`, `--vault`, `--keyfile`, `--json`).
+    #[command(flatten)]
+    pub common: RemoteAddCommonArgs,
+
+    /// WebDAV endpoint URL (`https://` required; loopback `http://` or explicit `--allow-insecure-http` for LAN/CI).
+    #[arg(long, value_name = "URL")]
+    pub url: String,
+
+    /// Optional username for basic auth (omit for anonymous/tokenless endpoints).
+    #[arg(long, value_name = "USER")]
+    pub user: Option<String>,
+
+    /// Base path inside the WebDAV endpoint (no `..` traversal segments).
+    #[arg(long, value_name = "PATH")]
+    pub base_path: Option<String>,
+
+    /// Allow plain `http://` for loopback/LAN test endpoints (otherwise `https://` is required).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+
+    /// Read the password from an interactive hidden prompt or piped stdin. Requires
+    /// `--user` (a password without a username would orphan the secret — `remote
+    /// test/remove` classify secretless WebDAV profiles by the absence of `--user`);
+    /// omit both for anonymous/tokenless endpoints.
+    #[arg(long = "password-stdin", requires = "user")]
+    pub password_stdin: bool,
+}
+
+/// Arguments for `sumsync remote add s3`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RemoteAddS3Args {
+    /// Shared `remote add` arguments (`--name`, `--vault`, `--keyfile`, `--json`).
+    #[command(flatten)]
+    pub common: RemoteAddCommonArgs,
+
+    /// Bucket name.
+    #[arg(long, value_name = "BUCKET")]
+    pub bucket: String,
+
+    /// AWS region (or S3-compatible region label).
+    #[arg(long, value_name = "REGION")]
+    pub region: String,
+
+    /// S3-compatible endpoint URL (required for MinIO/R2/B2/Garage/Hetzner; omit for AWS).
+    #[arg(long, value_name = "URL")]
+    pub endpoint: Option<String>,
+
+    /// Key prefix inside the bucket (no `..` traversal segments).
+    #[arg(long, value_name = "PREFIX")]
+    pub base_prefix: Option<String>,
+
+    /// S3 access key ID (non-secret identifier).
+    #[arg(long, value_name = "ID")]
+    pub access_key_id: String,
+
+    /// Use path-style addressing (`https://host/bucket/key`) instead of virtual-host style.
+    #[arg(long)]
+    pub path_style: bool,
+
+    /// Allow plain `http://` for loopback/LAN test endpoints (otherwise `https://` is required).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+
+    /// Read the secret access key from an interactive hidden prompt or piped stdin.
+    #[arg(long = "secret-stdin")]
+    pub secret_stdin: bool,
+}
+
+/// Arguments for `sumsync remote add smb`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RemoteAddSmbArgs {
+    /// Shared `remote add` arguments (`--name`, `--vault`, `--keyfile`, `--json`).
+    #[command(flatten)]
+    pub common: RemoteAddCommonArgs,
+
+    /// SMB host name or address.
+    #[arg(long, value_name = "HOST")]
+    pub host: String,
+
+    /// SMB port (default: 445).
+    #[arg(long, default_value_t = DEFAULT_SMB_PORT, value_name = "PORT")]
+    pub port: u16,
+
+    /// Share name.
+    #[arg(long, value_name = "SHARE")]
+    pub share: String,
+
+    /// SMB username.
+    #[arg(long, value_name = "USER")]
+    pub user: String,
+
+    /// Optional domain (NT domain or workgroup).
+    #[arg(long, value_name = "DOMAIN")]
+    pub domain: Option<String>,
+
+    /// Base path inside the share (no `..` traversal segments).
+    #[arg(long, value_name = "PATH")]
+    pub base_path: Option<String>,
+
+    /// Require SMB3 transport encryption (for untrusted networks).
+    #[arg(long)]
+    pub require_encryption: bool,
+
+    /// Disable SMB3 message signing (not recommended; signing is required by default).
+    #[arg(long)]
+    pub no_require_signing: bool,
+
+    /// Read the password from an interactive hidden prompt or piped stdin.
+    #[arg(long = "password-stdin")]
+    pub password_stdin: bool,
+}
+
+/// Arguments for `sumsync remote list`.
+#[derive(Debug, Args)]
+pub struct RemoteListArgs {
+    /// Restrict the listing to one protocol.
+    #[arg(long, value_enum)]
+    pub protocol: Option<RemoteProtocolArg>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync remote show`.
+#[derive(Debug, Args)]
+pub struct RemoteShowArgs {
+    /// Remote profile name.
+    pub name: String,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync remote test`.
+#[derive(Debug, Args)]
+pub struct RemoteTestArgs {
+    /// Remote profile name.
+    pub name: String,
+
+    /// Path to an encrypted local secret vault file.
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output (never contains secrets).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync remote remove`.
+#[derive(Debug, Args)]
+pub struct RemoteRemoveArgs {
+    /// Remote profile name.
+    pub name: String,
+
+    /// Delete the profile even when existing jobs reference it (secrets are deleted first).
+    #[arg(long)]
+    pub force: bool,
+
+    /// Path to an encrypted local secret vault file.
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Protocol filter values for `sumsync remote list --protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RemoteProtocolArg {
+    /// SFTP.
+    #[value(name = "sftp")]
+    Sftp,
+    /// WebDAV.
+    #[value(name = "webdav")]
+    WebDav,
+    /// S3-compatible object storage.
+    #[value(name = "s3")]
+    S3,
+    /// SMB2/3.
+    #[value(name = "smb")]
+    Smb,
+}
+
+impl From<RemoteProtocolArg> for RemoteProtocol {
+    fn from(value: RemoteProtocolArg) -> Self {
+        match value {
+            RemoteProtocolArg::Sftp => Self::Sftp,
+            RemoteProtocolArg::WebDav => Self::WebDav,
+            RemoteProtocolArg::S3 => Self::S3,
+            RemoteProtocolArg::Smb => Self::Smb,
+        }
+    }
 }
 
 /// `sumsync conflicts <subcommand>` actions.
@@ -1250,6 +1582,259 @@ mod tests {
                 "expected parse error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_remote_add_protocols_and_rejects_plain_secret_args() {
+        // sftp: exactly one auth method; --key requires a path.
+        let sftp_key = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "add",
+            "sftp",
+            "--name",
+            "home-nas",
+            "--host",
+            "nas.local",
+            "--user",
+            "backup",
+            "--key",
+            "/home/user/.ssh/id_ed25519",
+            "--base-path",
+            "/volume1/sync",
+            "--accept-new-host-key",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action:
+                RemoteCommand::Add {
+                    protocol: RemoteAddProtocol::Sftp(args),
+                },
+        } = sftp_key.command
+        else {
+            panic!("expected remote add sftp");
+        };
+        assert_eq!(args.common.name, "home-nas");
+        assert_eq!(args.host, "nas.local");
+        assert_eq!(args.port, DEFAULT_SFTP_PORT);
+        assert_eq!(args.user, "backup");
+        assert!(args.key.is_some());
+        assert!(!args.agent);
+        assert!(!args.password_stdin);
+        assert!(args.accept_new_host_key);
+        assert!(args.common.json);
+
+        // Default SMB port is 445.
+        let smb = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "add",
+            "smb",
+            "--name",
+            "nas",
+            "--host",
+            "nas.local",
+            "--share",
+            "data",
+            "--user",
+            "backup",
+            "--password-stdin",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action:
+                RemoteCommand::Add {
+                    protocol: RemoteAddProtocol::Smb(args),
+                },
+        } = smb.command
+        else {
+            panic!("expected remote add smb");
+        };
+        assert_eq!(args.port, DEFAULT_SMB_PORT);
+        assert!(args.password_stdin);
+        // SMB signing is required by default unless --no-require-signing is passed.
+        assert!(!args.no_require_signing);
+        assert!(!args.require_encryption);
+
+        // s3 requires bucket/region/access-key-id and accepts --secret-stdin.
+        let s3 = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "add",
+            "s3",
+            "--name",
+            "minio",
+            "--bucket",
+            "backups",
+            "--region",
+            "us-east-1",
+            "--endpoint",
+            "http://127.0.0.1:9000",
+            "--access-key-id",
+            "minioadmin",
+            "--path-style",
+            "--allow-insecure-http",
+            "--secret-stdin",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action:
+                RemoteCommand::Add {
+                    protocol: RemoteAddProtocol::S3(args),
+                },
+        } = s3.command
+        else {
+            panic!("expected remote add s3");
+        };
+        assert_eq!(args.bucket, "backups");
+        assert_eq!(args.region, "us-east-1");
+        assert_eq!(args.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+        assert_eq!(args.access_key_id, "minioadmin");
+        assert!(args.path_style);
+        assert!(args.allow_insecure_http);
+        assert!(args.secret_stdin);
+
+        // webdav requires --url.
+        let webdav = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "add",
+            "webdav",
+            "--name",
+            "cloud",
+            "--url",
+            "https://dav.example.com",
+            "--user",
+            "alice",
+            "--password-stdin",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action:
+                RemoteCommand::Add {
+                    protocol: RemoteAddProtocol::WebDav(args),
+                },
+        } = webdav.command
+        else {
+            panic!("expected remote add webdav");
+        };
+        assert_eq!(args.url, "https://dav.example.com");
+        assert_eq!(args.user.as_deref(), Some("alice"));
+
+        // Plain `--password <value>` CLI arguments MUST NOT exist (secret-argument ban).
+        assert!(
+            Cli::try_parse_from([
+                "sumsync",
+                "remote",
+                "add",
+                "smb",
+                "--name",
+                "nas",
+                "--host",
+                "h",
+                "--share",
+                "s",
+                "--user",
+                "u",
+                "--password",
+                "hunter2",
+            ])
+            .is_err()
+        );
+
+        // sftp requires exactly one auth method.
+        assert!(
+            Cli::try_parse_from([
+                "sumsync", "remote", "add", "sftp", "--name", "nas", "--host", "h", "--user", "u",
+            ])
+            .is_err(),
+            "sftp add without an auth method must fail"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sumsync", "remote", "add", "sftp", "--name", "nas", "--host", "h", "--user", "u",
+                "--key", "/k", "--agent",
+            ])
+            .is_err(),
+            "combining --key and --agent must fail"
+        );
+    }
+
+    #[test]
+    fn parses_remote_list_show_test_remove() {
+        let list = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "list",
+            "--protocol",
+            "webdav",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action: RemoteCommand::List(args),
+        } = list.command
+        else {
+            panic!("expected remote list");
+        };
+        assert_eq!(args.protocol, Some(RemoteProtocolArg::WebDav));
+        assert!(args.json);
+
+        let show =
+            Cli::try_parse_from(["sumsync", "remote", "show", "home-nas", "--json"]).unwrap();
+        let Command::Remote {
+            action: RemoteCommand::Show(args),
+        } = show.command
+        else {
+            panic!("expected remote show");
+        };
+        assert_eq!(args.name, "home-nas");
+
+        let test = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "test",
+            "home-nas",
+            "--keyfile",
+            "vault.key",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action: RemoteCommand::Test(args),
+        } = test.command
+        else {
+            panic!("expected remote test");
+        };
+        assert_eq!(args.name, "home-nas");
+        assert_eq!(
+            args.keyfile.as_deref(),
+            Some(std::path::Path::new("vault.key"))
+        );
+
+        let remove = Cli::try_parse_from([
+            "sumsync", "remote", "remove", "home-nas", "--force", "--json",
+        ])
+        .unwrap();
+        let Command::Remote {
+            action: RemoteCommand::Remove(args),
+        } = remove.command
+        else {
+            panic!("expected remote remove");
+        };
+        assert_eq!(args.name, "home-nas");
+        assert!(args.force);
+
+        // `remote list --protocol bogus` is rejected by clap.
+        assert!(Cli::try_parse_from(["sumsync", "remote", "list", "--protocol", "ftp"]).is_err());
+        // Protocol filter maps onto the shared crate enum.
+        assert_eq!(
+            RemoteProtocol::from(RemoteProtocolArg::S3),
+            RemoteProtocol::S3
+        );
     }
 
     #[test]

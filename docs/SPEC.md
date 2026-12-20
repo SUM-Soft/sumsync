@@ -77,7 +77,7 @@ sumsync/                             # Public repository (MIT OR Apache-2.0)
 - `sumsync-state` depends on: `sumsync-model`, `rusqlite` (`bundled`), `serde_json`.
 - `sumsync-runner` depends on: `sumsync-model`, `sumsync-engine`, `sumsync-state`, `sumsync-storage`, `tokio`, `tokio-util` (`CancellationToken`), `blake3`, `uuid`, `tracing`, `fs4` (actively maintained fork of `fs2`, or `std::fs::File::try_lock` if MSRV is bumped to 1.89), `chacha20poly1305`, `secrecy`, `rand` / `getrandom` (12-byte CSPRNG AEAD nonces).
 - `sumsync-onedrive` depends on: `sumsync-model`, `sumsync-storage`, `reqwest` (`rustls-tls`), `secrecy`, `keyring`. *(Does **NOT** depend on `sumsync-state`! Uses the shared `SecretStore` trait.)*
-- `sumsync-remote` depends on: `sumsync-model`, `sumsync-storage`, `russh`, `russh-sftp`, `smb2`, `opendal`, `rustls` (`ring`), `secrecy`. *(Uses the shared `SecretStore` trait; zero OpenSSL/`native-tls`/`aws-lc-sys`.)*
+- `sumsync-remote` depends on: `sumsync-model`, `sumsync-storage`, `russh`, `russh-sftp`, `smb2`, `opendal`, `rustls` (`ring`), `secrecy`. *(Step 8a itself depends ONLY on `sumsync-model` + `sumsync-storage` (+ `thiserror`); the shared dynamic case probe is driven through `sumsync-storage`'s raw `CaseProbeOps` trait. Uses the shared `SecretStore` trait; zero OpenSSL/`native-tls`/`aws-lc-sys`.)*
 
 ---
 

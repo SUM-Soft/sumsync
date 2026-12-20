@@ -46,6 +46,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::endpoint::StorageEndpoint;
 use crate::error::StorageError;
 use crate::hash::ContentHasher;
+use crate::probe::{CASE_PROBE_MAX_BYTES, CaseProbeOps};
 use crate::temp::{is_matching_temp_file, job_prefix, temp_file_name};
 use crate::types::{
     BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions, ScanResult,
@@ -971,6 +972,96 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|err| StorageError::Transient(format!("blocking filesystem task failed: {err}")))?
+}
+
+// ============================================================================
+// CaseProbeOps Implementation (raw, non-staging probe operations)
+// ============================================================================
+
+/// Resolves the absolute path of a reserved probe file under `root` for a probe `RelPath`.
+/// `RelPath` forbids `..` / leading `/`, so the joined path is always root-contained; the
+/// canonical root is already in extended-length form on Windows.
+fn resolve_probe_path(root: &Path, path: &RelPath) -> PathBuf {
+    let mut full = root.to_path_buf();
+    for segment in path.segments() {
+        full.push(segment);
+    }
+    full
+}
+
+#[async_trait]
+impl CaseProbeOps for LocalEndpoint {
+    async fn probe_write(&self, path: &RelPath, content: &[u8]) -> Result<(), StorageError> {
+        let root = self.canonical_root.clone();
+        let path = path.clone();
+        let content = content.to_vec();
+        run_blocking(move || {
+            let full = resolve_probe_path(&root, &path);
+            // Direct create/overwrite at the probe path (NO temp staging, NO case-folding
+            // preconditions): the probe itself is the case-behavior detector (§8.3.1).
+            fs::write(&full, &content).map_err(|err| os::map_io_error(&err, full.display()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn probe_read(&self, path: &RelPath) -> Result<Vec<u8>, StorageError> {
+        let root = self.canonical_root.clone();
+        let path = path.clone();
+        run_blocking(move || {
+            let full = resolve_probe_path(&root, &path);
+            let meta = fs::symlink_metadata(&full)
+                .map_err(|err| os::map_io_error(&err, full.display()))?;
+            if !meta.is_file() {
+                return Err(StorageError::Permanent(format!(
+                    "probe path '{}' is not a regular file",
+                    full.display()
+                )));
+            }
+            if meta.len() > CASE_PROBE_MAX_BYTES {
+                return Err(StorageError::Permanent(format!(
+                    "probe file '{}' exceeds the {CASE_PROBE_MAX_BYTES}-byte probe budget",
+                    full.display()
+                )));
+            }
+            let mut file =
+                std::fs::File::open(&full).map_err(|err| os::map_io_error(&err, full.display()))?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|err| os::map_io_error(&err, full.display()))?;
+            Ok(buf)
+        })
+        .await
+    }
+
+    async fn probe_exists(&self, path: &RelPath) -> Result<bool, StorageError> {
+        let root = self.canonical_root.clone();
+        let path = path.clone();
+        run_blocking(move || {
+            let full = resolve_probe_path(&root, &path);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) => Ok(meta.is_file()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(os::map_io_error(&err, full.display())),
+            }
+        })
+        .await
+    }
+
+    async fn probe_remove(&self, path: &RelPath) -> Result<(), StorageError> {
+        let root = self.canonical_root.clone();
+        let path = path.clone();
+        run_blocking(move || {
+            let full = resolve_probe_path(&root, &path);
+            // O(1) direct remove (idempotent); NEVER a recursive cleanup_temp_files scan.
+            match fs::remove_file(&full) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(os::map_io_error(&err, full.display())),
+            }
+        })
+        .await
+    }
 }
 
 // ============================================================================
