@@ -1,0 +1,749 @@
+//! Pure-Rust WebDAV backend (`WebDavEndpoint`) — SumSync Step 8c (`docs/specs/remote.md` §8.1,
+//! §8.3, §8.4.2).
+//!
+//! Implements [`sumsync_storage::StorageEndpoint`] + [`sumsync_storage::CaseProbeOps`] over
+//! RFC 4918 WebDAV using `opendal 0.57` (`services-webdav`, `reqwest-rustls-no-provider-tls`,
+//! `executors-tokio`) paired with `rustls 0.23` (`ring` provider — zero OpenSSL / `native-tls` /
+//! `aws-lc-sys`):
+//!
+//! - **TLS enforcement (§8.4.2):** accepts `https://` always; plain `http://` is permitted ONLY
+//!   for loopback hosts (`127.0.0.1` / `localhost` / `::1`) or when `allow_insecure_http = true`.
+//! - **Secret hygiene (§8.2.2):** fetches optional basic-auth password from [`SecretStore`] under
+//!   `sumsync:remote:webdav:password:v1:<profile>`, wrapped in `secrecy::SecretString` and never
+//!   logged or echoed in errors. Anonymous/tokenless profiles (no `username`) never touch
+//!   `SecretStore`.
+//! - **Dynamic capability probing (§8.3.1, §8.3.2):** starts from
+//!   [`EndpointCapabilities::non_atomic_webdav()`] (`CaseFoldingMode::UnicodeFull`,
+//!   `supports_atomic_rename = false`, `preserves_mtime = false`) and dynamically probes both
+//!   case sensitivity (shared [`crate::common::probe_case_sensitivity`]) and atomic `PUT` temp +
+//!   `MOVE Overwrite: T` during `probe_root()`, setting `supports_atomic_rename = true` ONLY when
+//!   verified (`201 Created`/`204 No Content` and destination contains the source marker).
+//! - **Strong vs. weak `ETag`s (§8.4.2):** persists server `ETag` verbatim in `FileEntry.etag`
+//!   (NEVER as a `ContentHash`). Sends `If-Match` only for strong `ETag`s (not prefixed with `W/`);
+//!   weak or absent `ETag`s fall back to pre-operation `stat()` verification.
+//! - **Canonical error mapping (§8.3.5):** maps `423 Locked` -> `TargetLocked`, `412` ->
+//!   `PreconditionFailed`, `429`/`503` -> `Throttled` (honoring `Retry-After`), `401`/`403` ->
+//!   `PermissionDenied`, unreachable/missing root -> `RootUnavailable`, `500`/`502`/`504`/network
+//!   errors -> `Transient`, `400`/`405`/`413` -> `Permanent`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use opendal::Operator;
+use opendal::layers::HttpClientLayer;
+use opendal::raw::HttpClient;
+use opendal::services::Webdav;
+use secrecy::ExposeSecret;
+use sumsync_model::{
+    CaseFoldingMode, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry, RelPath,
+};
+use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
+
+use crate::common::{
+    RemoteFailureKind, RemoteProtocol, RemoteSecretField, classify_remote_failure,
+    remote_secret_key, validate_remote_base_path, validate_remote_endpoint_url,
+};
+
+mod http;
+mod ops;
+mod probe_ops;
+
+use self::http::{CapturedHttpResponse, WebDavHttpFetch};
+
+/// Default maximum number of concurrent WebDAV operations.
+pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+
+/// Non-secret WebDAV connection metadata plus the [`SecretStore`] resolving an optional password
+/// (`docs/specs/remote.md` §8.2.2, §8.4.2).
+///
+/// Passwords are NEVER stored here — when `username` is `Some(_)`, the password is fetched on
+/// demand from `secret_store` under `sumsync:remote:webdav:password:v1:<profile_name>`. Anonymous
+/// profiles (`username == None`) never query `secret_store`.
+#[derive(Clone)]
+pub struct WebDavEndpointConfig {
+    /// Remote profile name (`[A-Za-z0-9._-]{1,64}`), used to derive the secret-store key.
+    pub profile_name: String,
+    /// WebDAV endpoint URL (`https://` required; loopback `http://` or explicit
+    /// `allow_insecure_http = true`).
+    pub endpoint_url: String,
+    /// Optional HTTP Basic Auth username (`None` = anonymous/tokenless endpoint).
+    pub username: Option<String>,
+    /// Optional base path inside the WebDAV endpoint (validated, no `..` traversal).
+    pub base_path: Option<String>,
+    /// Optional subfolder root inside the base path (from `webdav://<profile>/<root_path>`).
+    pub root_path: Option<RelPath>,
+    /// Explicit opt-in for non-loopback plain `http://` endpoints.
+    pub allow_insecure_http: bool,
+    /// Active secret store resolving the profile's password when `username` is set.
+    pub secret_store: Arc<dyn SecretStore>,
+}
+
+impl fmt::Debug for WebDavEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebDavEndpointConfig")
+            .field("profile_name", &self.profile_name)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("username", &self.username)
+            .field("base_path", &self.base_path)
+            .field("root_path", &self.root_path)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("secret_store", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Dynamic runtime state mutated by `probe_root()` and `scan()`.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeState {
+    pub capabilities: EndpointCapabilities,
+    pub root_fingerprint: Option<String>,
+    /// Sparse NFC `RelPath` -> raw on-wire relative path overrides for entries whose server name
+    /// differs from its NFC form (§8.3.3).
+    pub raw_rel: HashMap<RelPath, String>,
+}
+
+/// Pure-Rust WebDAV [`sumsync_storage::StorageEndpoint`] over `opendal 0.57` + `rustls` (`ring`).
+pub struct WebDavEndpoint {
+    pub(crate) id: String,
+    pub(crate) config: WebDavEndpointConfig,
+    pub(crate) job_id: String,
+    pub(crate) job8: String,
+    pub(crate) version_folder: String,
+    pub(crate) max_concurrency: usize,
+    pub(crate) normalized_root: String,
+    pub(crate) operator: tokio::sync::OnceCell<Operator>,
+    pub(crate) state: RwLock<RuntimeState>,
+}
+
+impl fmt::Debug for WebDavEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let caps = self.capabilities_snapshot();
+        f.debug_struct("WebDavEndpoint")
+            .field("id", &self.id)
+            .field("config", &self.config)
+            .field("job_id", &self.job_id)
+            .field("version_folder", &self.version_folder)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("normalized_root", &self.normalized_root)
+            .field("capabilities", &caps)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebDavEndpoint {
+    /// Constructs a new [`WebDavEndpoint`] after validating the URL/TLS policy and base path.
+    ///
+    /// Starts conservatively from [`EndpointCapabilities::non_atomic_webdav()`]
+    /// (`CaseFoldingMode::UnicodeFull`, `supports_atomic_rename = false`,
+    /// `preserves_mtime = false`). Call `probe_root()` to dynamically probe case sensitivity and
+    /// atomic `MOVE Overwrite: T`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Permanent`] when the endpoint URL violates TLS/credential rules or
+    /// the base path contains traversal segments.
+    pub fn new(id: impl Into<String>, config: WebDavEndpointConfig) -> Result<Self, StorageError> {
+        validate_remote_endpoint_url(&config.endpoint_url, config.allow_insecure_http)
+            .map_err(|err| StorageError::Permanent(err.to_string()))?;
+        if let Some(ref base) = config.base_path {
+            validate_remote_base_path(base)
+                .map_err(|err| StorageError::Permanent(err.to_string()))?;
+        }
+        let normalized_root = combine_remote_root(
+            &config.endpoint_url,
+            config.base_path.as_deref(),
+            config.root_path.as_ref(),
+        );
+        let job_id = "default".to_owned();
+        let job8 = job_prefix(&job_id);
+        Ok(Self {
+            id: id.into(),
+            config,
+            job_id,
+            job8,
+            version_folder: sumsync_model::policy::DEFAULT_VERSIONS_FOLDER.to_owned(),
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            normalized_root,
+            operator: tokio::sync::OnceCell::new(),
+            state: RwLock::new(RuntimeState {
+                capabilities: EndpointCapabilities::non_atomic_webdav(),
+                root_fingerprint: None,
+                raw_rel: HashMap::new(),
+            }),
+        })
+    }
+
+    /// Sets the job identifier used to scope `.sumsync.tmp.<job8>.*` temp and probe files.
+    #[must_use]
+    pub fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
+        let job_id = job_id.into();
+        self.job8 = job_prefix(&job_id);
+        self.job_id = job_id;
+        self
+    }
+
+    /// Sets the maximum concurrency hint for this endpoint (minimum `1`).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Sets the version folder name skipped during `scan()` (defaults to `.sumsync-versions`).
+    #[must_use]
+    pub fn with_version_folder(mut self, folder: impl Into<String>) -> Self {
+        let folder = folder.into();
+        if !folder.is_empty() {
+            self.version_folder = folder;
+        }
+        self
+    }
+
+    pub(crate) fn read_state(&self) -> RwLockReadGuard<'_, RuntimeState> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn write_state(&self) -> RwLockWriteGuard<'_, RuntimeState> {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn capabilities_snapshot(&self) -> EndpointCapabilities {
+        self.read_state().capabilities.clone()
+    }
+
+    /// Lazily initializes the `opendal::Operator` over `services-webdav` with `rustls` (`ring`).
+    ///
+    /// Fetches the password from `SecretStore` ONLY when `config.username` is `Some(_)`.
+    pub(crate) async fn operator(&self) -> Result<&Operator, StorageError> {
+        self.operator
+            .get_or_try_init(|| async {
+                let (origin, _) = split_url_origin_and_path(&self.config.endpoint_url);
+                let mut builder = Webdav::default()
+                    .endpoint(&origin)
+                    .root(&self.normalized_root)
+                    .disable_create_dir(true);
+
+                if let Some(ref username) = self.config.username {
+                    let key = remote_secret_key(
+                        RemoteProtocol::WebDav,
+                        RemoteSecretField::Password,
+                        &self.config.profile_name,
+                    )
+                    .map_err(|err| StorageError::Permanent(err.to_string()))?;
+                    let password = self
+                        .config
+                        .secret_store
+                        .get_secret(&key)
+                        .await
+                        .map_err(|err| {
+                            StorageError::PermissionDenied(format!(
+                                "failed to read WebDAV password from secret store for profile '{}': {err}",
+                                self.config.profile_name
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            StorageError::PermissionDenied(format!(
+                                "WebDAV password not found in secret store for profile '{}' (expected key '{key}')",
+                                self.config.profile_name
+                            ))
+                        })?;
+                    builder = builder.username(username).password(password.expose_secret());
+                }
+
+                let fetch = WebDavHttpFetch::new().map_err(|err| {
+                    StorageError::Transient(format!(
+                        "failed to initialize pure-Rust HTTP/TLS client for WebDAV: {err}"
+                    ))
+                })?;
+                let op = Operator::new(builder)
+                    .map_err(|err| StorageError::Permanent(format!("invalid WebDAV config: {err}")))?
+                    .layer(HttpClientLayer::new(HttpClient::with(fetch)))
+                    .finish();
+                Ok(op)
+            })
+            .await
+    }
+
+    /// Resolves a normalized [`RelPath`] to its on-wire relative path inside the WebDAV root,
+    /// walking `path` and its `parent()` ancestors deepest-first so the longest mapped `raw_rel`
+    /// prefix wins (§8.3.3 — avoids creating a duplicate NFC sibling directory alongside an
+    /// existing NFD directory).
+    pub(crate) fn wire_path(&self, path: &RelPath) -> String {
+        let state = self.read_state();
+        if let Some(raw) = state.raw_rel.get(path) {
+            return raw.clone();
+        }
+        let mut cursor = path.parent();
+        while let Some(ancestor) = cursor {
+            if let Some(raw_prefix) = state.raw_rel.get(&ancestor) {
+                if let Some(rest) = path.strip_prefix(&ancestor) {
+                    return format!("{}/{}", raw_prefix.trim_end_matches('/'), rest.as_str());
+                }
+                return raw_prefix.clone();
+            }
+            cursor = ancestor.parent();
+        }
+        path.as_str().to_owned()
+    }
+
+    /// Returns the job-scoped temp file path `.sumsync.tmp.<job8>.<op_id>` (relative to root).
+    pub(crate) fn temp_rel_path(&self, op_id: &str) -> Result<RelPath, StorageError> {
+        let name = temp_file_name(&self.job8, op_id);
+        RelPath::new(name).map_err(|err| {
+            StorageError::Permanent(format!("invalid temp file name for op '{op_id}': {err}"))
+        })
+    }
+
+    pub(crate) fn forget_raw_rel(&self, path: &RelPath) {
+        let prefix = format!("{}/", path.as_str());
+        self.write_state()
+            .raw_rel
+            .retain(|k, _| k != path && !k.as_str().starts_with(&prefix));
+    }
+
+    pub(crate) fn set_case_folding(&self, mode: CaseFoldingMode) {
+        let mut st = self.write_state();
+        st.capabilities.case_folding = mode;
+        st.capabilities.supports_case_only_rename = matches!(mode, CaseFoldingMode::None);
+    }
+
+    pub(crate) fn set_atomic_rename(&self, atomic: bool) {
+        self.write_state().capabilities.supports_atomic_rename = atomic;
+    }
+
+    pub(crate) fn set_root_fingerprint(&self, fingerprint: String) {
+        self.write_state().root_fingerprint = Some(fingerprint);
+    }
+}
+
+// ============================================================================
+// URL & root path helpers
+// ============================================================================
+
+/// Splits an absolute `http(s)://host[:port][/path]` URL into `(origin, path)`.
+pub(crate) fn split_url_origin_and_path(url: &str) -> (String, String) {
+    let trimmed = url.trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((authority, path)) = rest.split_once('/') {
+            return (format!("{scheme}://{authority}"), format!("/{path}"));
+        }
+        return (trimmed.to_owned(), "/".to_owned());
+    }
+    (trimmed.to_owned(), "/".to_owned())
+}
+
+/// Combines endpoint URL path, optional `base_path`, and optional `root_path` into a single
+/// leading-slash normalized WebDAV root path (e.g. `"/dav/sync/photos"`).
+fn combine_remote_root(
+    endpoint_url: &str,
+    base_path: Option<&str>,
+    root_path: Option<&RelPath>,
+) -> String {
+    let (_, url_path) = split_url_origin_and_path(endpoint_url);
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in url_path.split('/') {
+        if !seg.is_empty() {
+            segments.push(seg);
+        }
+    }
+    if let Some(base) = base_path {
+        for seg in base.split('/') {
+            if !seg.is_empty() {
+                segments.push(seg);
+            }
+        }
+    }
+    if let Some(root) = root_path {
+        for seg in root.segments() {
+            if !seg.is_empty() {
+                segments.push(seg);
+            }
+        }
+    }
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+// ============================================================================
+// Strong vs. weak ETag classification (§8.4.2)
+// ============================================================================
+
+/// Returns `true` when `etag` is a strong HTTP `ETag` (non-empty and NOT prefixed with `W/` or
+/// `w/`). Weak `ETag`s MUST NOT be sent in `If-Match` preconditions (RFC 9110 §8.8.3).
+#[must_use]
+pub fn is_strong_etag(etag: &str) -> bool {
+    let trimmed = etag.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/")
+}
+
+/// Returns `Some(etag)` suitable for an `If-Match` header if and only if `etag` is a strong `ETag`.
+#[must_use]
+pub fn strong_if_match_value(etag: Option<&str>) -> Option<String> {
+    etag.map(str::trim)
+        .filter(|e| is_strong_etag(e))
+        .map(str::to_owned)
+}
+
+/// Compares two `ETag`s for equality (exact trimmed match; weak `ETag`s are compared verbatim for
+/// `ExpectedEntryState` / baseline fast-path checks, never as content hashes).
+fn etags_match(expected: &str, actual: &str) -> bool {
+    expected.trim() == actual.trim()
+}
+
+// ============================================================================
+// HTTP error & Retry-After mapping (§8.3.5)
+// ============================================================================
+
+/// Parses an HTTP `Retry-After` header value in delta-seconds form into `u64` seconds.
+///
+/// Non-numeric values (such as HTTP-date strings) return `None`, falling back to
+/// [`crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS`].
+#[must_use]
+pub fn parse_retry_after_secs(header_value: &str) -> Option<u64> {
+    header_value.trim().parse::<u64>().ok()
+}
+
+/// Maps an `opendal::Error` plus optional captured raw HTTP response metadata into the canonical
+/// [`StorageError`] variant (`docs/specs/remote.md` §8.3.5).
+pub(crate) fn map_webdav_error(
+    err: &opendal::Error,
+    captured: &CapturedHttpResponse,
+    path: Option<&RelPath>,
+    is_root_op: bool,
+) -> StorageError {
+    let detail = err.to_string();
+
+    if let Some(status) = captured.last_status {
+        if status == 404 && is_root_op {
+            return StorageError::RootUnavailable(format!(
+                "WebDAV root is missing or unreachable (HTTP 404): {detail}"
+            ));
+        }
+        if status == 404 && !is_root_op {
+            return StorageError::Transient(format!(
+                "WebDAV resource not found (HTTP 404): {detail}"
+            ));
+        }
+        if status >= 400 {
+            let kind = RemoteFailureKind::from_http_status(status);
+            return classify_remote_failure(
+                kind,
+                format!("HTTP {status}: {detail}"),
+                path.cloned(),
+                captured.last_retry_after_secs,
+            );
+        }
+    }
+
+    // Fallback when no HTTP response was received (DNS/TCP/TLS connect failure, timeout, reset).
+    match err.kind() {
+        opendal::ErrorKind::PermissionDenied => StorageError::PermissionDenied(detail),
+        opendal::ErrorKind::RateLimited => StorageError::Throttled {
+            retry_after_secs: captured
+                .last_retry_after_secs
+                .unwrap_or(crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS),
+        },
+        opendal::ErrorKind::Unsupported => StorageError::Unsupported {
+            endpoint: "webdav".to_owned(),
+            op: detail,
+        },
+        opendal::ErrorKind::ConfigInvalid => StorageError::Permanent(detail),
+        _ if is_root_op => StorageError::RootUnavailable(detail),
+        _ => StorageError::Transient(detail),
+    }
+}
+
+/// Converts `opendal::Metadata` into a [`FileEntry`] without ever populating `FileEntry.hash`
+/// from the WebDAV `ETag` (§8.4.2).
+pub(crate) fn entry_from_metadata(
+    path: &RelPath,
+    meta: &opendal::Metadata,
+    override_etag: Option<&str>,
+) -> FileEntry {
+    let kind = if meta.is_dir() {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    };
+    let size = if kind == EntryKind::Directory {
+        0
+    } else {
+        meta.content_length()
+    };
+    let mtime_ms = meta.last_modified().map_or(0, opendal_timestamp_to_ms);
+    let etag = meta
+        .etag()
+        .map(str::to_owned)
+        .or_else(|| override_etag.map(str::to_owned));
+
+    FileEntry {
+        path: path.clone(),
+        kind,
+        size,
+        mtime_ms,
+        file_id: None,
+        etag,
+        ctag: None,
+        hash: None,
+        symlink_target: None,
+        unix_mode: None,
+    }
+}
+
+fn opendal_timestamp_to_ms(ts: opendal::raw::Timestamp) -> i64 {
+    let system: SystemTime = ts.into_inner().into();
+    match system.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+/// Verifies an entry's current metadata against `expected`, returning
+/// [`StorageError::PreconditionFailed`] on any mismatch.
+///
+/// For `EntryKind::Directory`, `size` and `mtime_ms` are NOT compared (adding/removing children
+/// mutates parent directory metadata). `ETag` is checked verbatim when both are present.
+pub(crate) fn verify_expected_state(
+    path: &RelPath,
+    expected: &ExpectedEntryState,
+    actual: Option<&FileEntry>,
+    caps: &EndpointCapabilities,
+) -> Result<(), StorageError> {
+    match (expected.exists, actual) {
+        (false, None) => Ok(()),
+        (false, Some(entry)) => Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: format!("expected entry to be absent, found {:?}", entry.kind),
+        }),
+        (true, None) => Err(StorageError::PreconditionFailed {
+            path: path.clone(),
+            reason: "expected entry to exist, but it is absent".to_owned(),
+        }),
+        (true, Some(entry)) => {
+            if let Some(expected_kind) = expected.kind
+                && entry.kind != expected_kind
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!("expected kind {expected_kind:?}, found {:?}", entry.kind),
+                });
+            }
+            if entry.kind == EntryKind::Directory {
+                return Ok(());
+            }
+            if let Some(ref expected_etag) = expected.etag
+                && let Some(ref actual_etag) = entry.etag
+                && !etags_match(expected_etag, actual_etag)
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!(
+                        "ETag mismatch (expected {expected_etag}, found {actual_etag})"
+                    ),
+                });
+            }
+            if let Some(expected_size) = expected.size
+                && entry.size != expected_size
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!(
+                        "size mismatch (expected {expected_size}, found {})",
+                        entry.size
+                    ),
+                });
+            }
+            if let Some(expected_mtime) = expected.mtime_ms {
+                let tol = i64::try_from(caps.mtime_granularity_ms).unwrap_or(1_000);
+                if (entry.mtime_ms - expected_mtime).abs() > tol {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "mtime mismatch (expected {expected_mtime}ms, found {}ms, tolerance {tol}ms)",
+                            entry.mtime_ms
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumsync_storage::MemorySecretStore;
+
+    #[test]
+    fn strong_vs_weak_etag_classification() {
+        assert!(is_strong_etag("\"abc123\""));
+        assert!(is_strong_etag("abc123"));
+        assert!(!is_strong_etag("W/\"abc123\""));
+        assert!(!is_strong_etag("w/\"abc123\""));
+        assert!(!is_strong_etag(""));
+        assert!(!is_strong_etag("   "));
+
+        assert_eq!(
+            strong_if_match_value(Some("\"abc\"")),
+            Some("\"abc\"".to_owned())
+        );
+        assert_eq!(strong_if_match_value(Some("W/\"abc\"")), None);
+        assert_eq!(strong_if_match_value(None), None);
+    }
+
+    #[test]
+    fn retry_after_parsing() {
+        assert_eq!(parse_retry_after_secs("120"), Some(120));
+        assert_eq!(parse_retry_after_secs(" 5 "), Some(5));
+        assert_eq!(parse_retry_after_secs("0"), Some(0));
+        assert_eq!(
+            parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"),
+            None
+        );
+        assert_eq!(parse_retry_after_secs(""), None);
+    }
+
+    #[test]
+    fn http_status_error_mapping_matrix() {
+        let p = RelPath::new("dir/file.txt").unwrap();
+        let op_err = opendal::Error::new(opendal::ErrorKind::Unexpected, "boom");
+
+        let cases = [
+            (423, None, "TargetLocked"),
+            (412, None, "PreconditionFailed"),
+            (429, Some(17), "Throttled"),
+            (503, None, "Throttled"),
+            (401, None, "PermissionDenied"),
+            (403, None, "PermissionDenied"),
+            (500, None, "Transient"),
+            (502, None, "Transient"),
+            (504, None, "Transient"),
+            (400, None, "Permanent"),
+            (405, None, "Permanent"),
+            (413, None, "Permanent"),
+        ];
+
+        for (status, retry_after, expected) in cases {
+            let cap = CapturedHttpResponse {
+                last_status: Some(status),
+                last_retry_after_secs: retry_after,
+                ..Default::default()
+            };
+            let mapped = map_webdav_error(&op_err, &cap, Some(&p), false);
+            match (expected, mapped) {
+                ("TargetLocked", StorageError::TargetLocked(got)) => assert_eq!(got, p),
+                ("PreconditionFailed", StorageError::PreconditionFailed { path, .. }) => {
+                    assert_eq!(path, p);
+                }
+                ("Throttled", StorageError::Throttled { retry_after_secs }) => {
+                    let want =
+                        retry_after.unwrap_or(crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS);
+                    assert_eq!(retry_after_secs, want);
+                }
+                ("PermissionDenied", StorageError::PermissionDenied(_))
+                | ("Transient", StorageError::Transient(_))
+                | ("Permanent", StorageError::Permanent(_)) => {}
+                (want, got) => panic!("status {status}: expected {want}, got {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tls_and_loopback_validation() {
+        let store = Arc::new(MemorySecretStore::new());
+        let mk = |url: &str, allow: bool| {
+            WebDavEndpoint::new(
+                "dav",
+                WebDavEndpointConfig {
+                    profile_name: "test".to_owned(),
+                    endpoint_url: url.to_owned(),
+                    username: None,
+                    base_path: None,
+                    root_path: None,
+                    allow_insecure_http: allow,
+                    secret_store: store.clone(),
+                },
+            )
+        };
+
+        assert!(mk("https://nas.example.com/dav", false).is_ok());
+        assert!(mk("http://127.0.0.1:8080/dav", false).is_ok());
+        assert!(mk("http://localhost:8080/dav", false).is_ok());
+        assert!(mk("http://[::1]:8080/dav", false).is_ok());
+        assert!(mk("http://nas.example.com/dav", false).is_err());
+        assert!(mk("http://nas.example.com/dav", true).is_ok());
+        assert!(mk("https://user:secret@nas.example.com/dav", false).is_err());
+    }
+
+    #[test]
+    fn split_and_combine_root_paths() {
+        assert_eq!(
+            split_url_origin_and_path("https://nas.local:8443/remote.php/webdav/"),
+            (
+                "https://nas.local:8443".to_owned(),
+                "/remote.php/webdav".to_owned()
+            )
+        );
+        let root = RelPath::new("team/docs").unwrap();
+        assert_eq!(
+            combine_remote_root("https://nas.local/dav", Some("/base"), Some(&root)),
+            "/dav/base/team/docs"
+        );
+        assert_eq!(combine_remote_root("https://nas.local", None, None), "/");
+    }
+
+    #[test]
+    fn wire_path_substitutes_longest_nfd_ancestor_prefix() {
+        let ep = WebDavEndpoint::new(
+            "dav",
+            WebDavEndpointConfig {
+                profile_name: "test".to_owned(),
+                endpoint_url: "https://nas.example.com/dav".to_owned(),
+                username: None,
+                base_path: None,
+                root_path: None,
+                allow_insecure_http: false,
+                secret_store: Arc::new(MemorySecretStore::new()),
+            },
+        )
+        .unwrap();
+
+        let nfc_dir = RelPath::new("caf\u{00E9}").unwrap();
+        let raw_dir = "cafe\u{0301}".to_owned();
+        let nfc_nested_dir = RelPath::new("caf\u{00E9}/doss\u{00E9}").unwrap();
+        let raw_nested_dir = "cafe\u{0301}/dosse\u{0301}".to_owned();
+        {
+            let mut st = ep.write_state();
+            st.raw_rel.insert(nfc_dir.clone(), raw_dir.clone());
+            st.raw_rel
+                .insert(nfc_nested_dir.clone(), raw_nested_dir.clone());
+        }
+
+        // Exact match.
+        assert_eq!(ep.wire_path(&nfc_dir), raw_dir);
+        // Child inside single NFD ancestor.
+        assert_eq!(
+            ep.wire_path(&RelPath::new("caf\u{00E9}/new.txt").unwrap()),
+            "cafe\u{0301}/new.txt"
+        );
+        // Longest ancestor prefix wins for nested NFD directories.
+        assert_eq!(
+            ep.wire_path(&RelPath::new("caf\u{00E9}/doss\u{00E9}/sub/note.md").unwrap()),
+            "cafe\u{0301}/dosse\u{0301}/sub/note.md"
+        );
+        // Unmapped sibling falls back to NFC verbatim.
+        assert_eq!(
+            ep.wire_path(&RelPath::new("plain/file.txt").unwrap()),
+            "plain/file.txt"
+        );
+    }
+}

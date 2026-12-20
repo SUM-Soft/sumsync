@@ -1214,3 +1214,94 @@ async fn live_sftp_cli_add_test_plan_sync_and_conflict_resolve() {
 
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webdav_cli_remote_test_sync_and_replan_idempotent() {
+    use sumsync_remote::webdav_mock::{MockWebDavConfig, TestWebDavServer};
+
+    let server = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        ..Default::default()
+    })
+    .await;
+    server.seed_file("from-server.txt", b"hello from dav").await;
+
+    let env = RemoteCliTestEnv::new("live-webdav");
+    let local_dir = env.root.join("local");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(local_dir.join("from-local.txt"), b"hello from local").unwrap();
+
+    // 1. Add anonymous loopback WebDAV profile (zero SecretStore access required).
+    let add = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "dav-live",
+        "--url",
+        &server.endpoint_url(),
+        "--json",
+    ]);
+    assert!(
+        add.status.success(),
+        "remote add webdav failed: {}",
+        stderr_of(&add)
+    );
+
+    // 2. `remote test` returns backend_implemented: true and live probe payload.
+    let test_out = env.run(&["remote", "test", "dav-live", "--json"]);
+    assert!(
+        test_out.status.success(),
+        "remote test webdav failed: {}",
+        stderr_of(&test_out)
+    );
+    let report: Value = serde_json::from_str(stdout_of(&test_out).trim()).unwrap();
+    assert_eq!(report["backend_implemented"], true);
+    assert_eq!(report["probe"]["reachable"], true);
+    assert_eq!(report["probe"]["case_folding"], "none");
+    assert_eq!(report["probe"]["supports_atomic_rename"], true);
+    assert_eq!(report["probe"]["preserves_mtime"], false);
+
+    // 3. Create Local <-> WebDAV job, sync, and verify immediate re-plan produces 0 actions (I1).
+    let create = env.run(&[
+        "job",
+        "create",
+        "Live-WebDav",
+        "--left",
+        local_dir.to_str().unwrap(),
+        "--right",
+        "webdav://dav-live",
+        "--mode",
+        "two-way",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        stderr_of(&create)
+    );
+
+    let sync = env.run(&["sync", "Live-WebDav", "--non-interactive", "--json"]);
+    assert!(sync.status.success(), "sync failed: {}", stderr_of(&sync));
+    assert_eq!(
+        fs::read(local_dir.join("from-server.txt")).unwrap(),
+        b"hello from dav"
+    );
+    assert_eq!(
+        server.read_file("from-local.txt").await.as_deref(),
+        Some(&b"hello from local"[..])
+    );
+
+    let replan = env.run(&["plan", "Live-WebDav", "--json"]);
+    assert!(
+        replan.status.success(),
+        "replan failed: {}",
+        stderr_of(&replan)
+    );
+    let replan_json: Value = serde_json::from_str(stdout_of(&replan).trim()).unwrap();
+    assert_eq!(
+        replan_json["plan"]["actions"].as_array().unwrap().len(),
+        0,
+        "expected 0 actions on immediate re-plan (I1): {replan_json}"
+    );
+}

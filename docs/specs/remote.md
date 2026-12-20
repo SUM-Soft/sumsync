@@ -156,7 +156,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 
 ### 8.3.4 Two-Sided TOCTOU, Verification & Temp Hygiene
 
-- **Streaming & Memory Budget:** Stream uploads and downloads in bounded chunks (`<= 10 MiB` per worker); NEVER buffer whole files in RAM (except S3 single-part threshold `<= 5 MiB` / multipart part buffer `8 MiB`).
+- **Streaming & Memory Budget:** Stream uploads and downloads in bounded chunks (`<= 10 MiB` per worker); NEVER buffer whole files in RAM (except S3 single-part threshold `<= 5 MiB` / multipart part buffer `8 MiB`, and WebDAV `PUT` via `opendal 0.57` `services-webdav`'s `OneShotWriter`, which buffers a single `PUT` body while `read_stream` streams in `64 KiB` chunks).
 - **`PreCommitHook` (`before_commit`):** Every `write_stream` computes streaming `Blake3` while reading `stream`, invokes `before_commit` strictly **after source EOF and BEFORE final target commit** (`posix-rename` / `MOVE` / `FileRenameInformation` / `CompleteMultipartUpload` or `PutObject`). On `before_commit` error (`SkippedConcurrentModification`), delete temp file or abort multipart upload and leave target untouched (**I12**).
 - **`VerifyPolicy` Semantics:**
   - `supported_hashes` defaults to `Vec::new()` (empty) on SFTP, WebDAV, S3, and SMB2/3 because none provide a standardized server-side cryptographic hash over metadata listing — avoiding O(N) full-file downloads on every `HashIfAvailable` scan.
