@@ -7,6 +7,7 @@ members = [
     "crates/sumsync-state",
     "crates/sumsync-runner",
     "crates/sumsync-onedrive",
+    "crates/sumsync-remote",
     "apps/sumsync-cli",
 ]
 
@@ -34,6 +35,7 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 libc = "0.2"
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "json"] }
+rpassword = "7.5"
 rusqlite = { version = "0.40", features = ["bundled", "backup"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }

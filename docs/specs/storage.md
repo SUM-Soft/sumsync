@@ -317,3 +317,14 @@ Traversing subtrees the planner excludes wholesale (`**/node_modules/**`, `**/.g
    - a symlink outside any excluded directory that points *into* one (e.g. `src/dep -> ../node_modules`) has a non-excluded `RelPath` and is traversed normally.
 5. **Raw-name exception cache.** `LocalEndpoint` rebuilds its sparse `RelPath -> raw` exception map from each scan, so non-NFC names inside pruned subtrees are not cached. Direct operations on such paths still resolve correctly through the parent-directory NFC-equivalent fallback (§4.1.2).
 6. **Delta feeds are not pruned by the endpoint.** `ScanResult::Delta` batches stay complete so `remote_item_index` remains faithful to the delta cursor; `sumsync-runner` applies the same pruning while reconstructing the `EndpointSnapshot` (`docs/specs/runner.md` §8.7). Endpoints that do not override `scan_with_options` simply return unpruned results, which is always safe.
+
+### 4.4 Raw Probe Operations (`CaseProbeOps`, issue #107 / `docs/specs/remote.md` §8.3.1)
+
+Dynamic capability probing (the shared two-file case-sensitivity probe in `sumsync_remote::common::probe_case_sensitivity`, Invariant **I6**) is driven through a thin raw probe-operation trait `CaseProbeOps` (`sumsync_storage::CaseProbeOps`) instead of `StorageEndpoint::write_stream` / `cleanup_temp_files`:
+
+1. **`probe_write(path, content)`** creates/overwrites the reserved probe file DIRECTLY at `path` — no `.sumsync.tmp.<job8>.<op_id>` staging rename (a staged temp whose op-id equals the probe filename is created AT the target path and is then detected as an "existing" entry by the no-clobber commit precondition, self-colliding the probe), and **no case-folding preconditions** (the probe IS the case-behavior detector; applying `ExpectedEntryState` / case-collision checks would pin every not-yet-probed endpoint — all start at `CaseFoldingMode::UnicodeFull` per `docs/specs/remote.md` §8.3.1 — to the fallback even on case-sensitive roots).
+2. **`probe_read(path)`** reads the full probe file content, bounded by `CASE_PROBE_MAX_BYTES` (probe markers are single bytes; anything larger indicates interference/corruption — fail closed).
+3. **`probe_exists(path)`** returns `true` iff a regular file exists at `path` (`Ok(false)` when absent; other access errors propagate so the probe fails closed).
+4. **`probe_remove(path)`** deletes the single reserved probe file in O(1) (idempotent; `Ok(())` when absent) — recursive `cleanup_temp_files` scans must never run per `probe_root()`.
+
+Implementations: `LocalEndpoint` (direct filesystem ops on the canonical root; `RelPath` forbids `..` / leading `/`, so probe paths are always root-contained) and the `sumsync-remote` protocol backends (SFTP/WebDAV/SMB/S3 raw object ops, Steps 8b–8e). The probe driver itself lives in `sumsync-remote` and is generic over the trait; `LocalEndpoint::probe_root` keeps its own native APFS/mount-dependent probe mechanism.

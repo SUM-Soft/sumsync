@@ -14,6 +14,8 @@ use sumsync_runner::{
 };
 use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
 
+use crate::remote_store::{KnownHostsPolicy, RemoteConfig, RemoteProfileRecord, SftpAuthMethod};
+
 /// Structured JSON payload for `sumsync job show --json`, `job create --json`, and `job update --json`.
 #[derive(Debug, Serialize)]
 pub struct JobShowReport {
@@ -1093,6 +1095,283 @@ pub fn format_auth_status(report: &AuthStatusReport) -> String {
         );
     }
     out
+}
+
+// ============================================================================
+// `sumsync remote` reports (v0.4 Step 8a; ZERO secrets in any output)
+// ============================================================================
+
+/// Structured JSON payload for `sumsync remote add <protocol> --json` (contains ZERO secrets).
+#[derive(Debug, Serialize)]
+pub struct RemoteAddReport {
+    pub name: String,
+    pub protocol: String,
+    pub secret_backend: String,
+    pub secret_stored: bool,
+    /// One-line human-readable summary of the non-secret configuration.
+    pub summary: String,
+}
+
+/// Structured JSON payload for `sumsync remote test --json` (contains ZERO secrets).
+#[derive(Debug, Serialize)]
+pub struct RemoteTestReport {
+    pub name: String,
+    pub protocol: String,
+    pub secret_backend: String,
+    /// `"present"` when all required secrets for the profile exist in the `SecretStore`,
+    /// otherwise `"missing"` (with the offending field names in `missing_secret_fields`).
+    pub secret_status: String,
+    pub missing_secret_fields: Vec<String>,
+    /// `false` in Step 8a: protocol backends (`probe_root()` connectivity probing) land in
+    /// Steps 8b–8e.
+    pub backend_implemented: bool,
+    /// Connectivity/capability probe payload for `sumsync remote test --json`
+    /// (`docs/specs/remote.md` §8.2.3). Always serialized — `null` in Step 8a until the
+    /// protocol backend lands in Steps 8b–8e (stable JSON schema for consumers).
+    pub probe: Option<RemoteProbeReport>,
+    pub message: String,
+}
+
+/// Connectivity/capability probe payload for `sumsync remote test --json`
+/// (`docs/specs/remote.md` §8.2.3). Populated by protocol backends in Steps 8b–8e.
+#[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RemoteProbeReport {
+    pub reachable: bool,
+    pub case_folding: String,
+    pub supports_atomic_rename: bool,
+    pub preserves_mtime: bool,
+    pub supports_server_side_move: bool,
+    pub supports_dir_move: bool,
+    pub supports_symlinks: bool,
+}
+
+/// Structured JSON payload for `sumsync remote remove --json`.
+#[derive(Debug, Serialize)]
+pub struct RemoteRemoveReport {
+    pub name: String,
+    pub protocol: String,
+    pub secret_backend: String,
+    pub secrets_removed: usize,
+    pub metadata_removed: bool,
+    pub forced: bool,
+    /// Jobs referencing this profile at removal time (empty unless `--force` was needed).
+    pub referencing_jobs: Vec<String>,
+}
+
+/// Formats human-readable output for `sumsync remote add <protocol>`.
+pub fn format_remote_add(report: &RemoteAddReport) -> String {
+    format!(
+        "Added {protocol} remote profile '{name}' (secret_backend={backend}, secret_stored={stored}).\n  {summary}\n",
+        protocol = report.protocol,
+        name = report.name,
+        backend = report.secret_backend,
+        stored = report.secret_stored,
+        summary = report.summary,
+    )
+}
+
+/// Formats human-readable output for `sumsync remote list`.
+pub fn format_remote_list(remotes: &[RemoteProfileRecord]) -> String {
+    if remotes.is_empty() {
+        return "No remote profiles configured.\n".to_owned();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<20} {:<8} {:<16} SUMMARY",
+        "NAME", "PROTOCOL", "SECRETS"
+    );
+    for record in remotes {
+        let _ = writeln!(
+            out,
+            "{:<20} {:<8} {:<16} {}",
+            record.name,
+            record.protocol,
+            record.secret_backend,
+            remote_config_summary(&record.config),
+        );
+    }
+    out
+}
+
+/// Formats human-readable output for `sumsync remote show`.
+pub fn format_remote_show(record: &RemoteProfileRecord) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Remote profile '{}' ({}):",
+        record.name, record.protocol
+    );
+    let _ = writeln!(out, "  Name:            {}", record.name);
+    let _ = writeln!(out, "  Protocol:        {}", record.protocol);
+    let _ = writeln!(out, "  Secret backend:  {}", record.secret_backend);
+    let _ = writeln!(out, "  Created at (ms): {}", record.created_at_ms);
+    match &record.config {
+        RemoteConfig::Sftp(c) => {
+            let _ = writeln!(out, "  Host:            {}:{}", c.host, c.port);
+            let _ = writeln!(out, "  Username:        {}", c.username);
+            let _ = writeln!(
+                out,
+                "  Auth method:     {}",
+                sftp_auth_method_label(c.auth_method)
+            );
+            if let Some(path) = &c.private_key_path {
+                let _ = writeln!(out, "  Private key:     {path}");
+            }
+            let _ = writeln!(
+                out,
+                "  Base path:       {}",
+                c.base_path.as_deref().unwrap_or("(root)")
+            );
+            let _ = writeln!(
+                out,
+                "  Known hosts:     {} ({})",
+                known_hosts_policy_label(c.known_hosts_policy),
+                c.known_hosts_path
+                    .as_deref()
+                    .unwrap_or("<state_dir>/known_hosts")
+            );
+        }
+        RemoteConfig::WebDav(c) => {
+            let _ = writeln!(out, "  Endpoint URL:    {}", c.endpoint_url);
+            let _ = writeln!(
+                out,
+                "  Username:        {}",
+                c.username.as_deref().unwrap_or("(anonymous)")
+            );
+            let _ = writeln!(
+                out,
+                "  Base path:       {}",
+                c.base_path.as_deref().unwrap_or("(root)")
+            );
+            let _ = writeln!(out, "  Insecure HTTP:   {}", c.allow_insecure_http);
+        }
+        RemoteConfig::S3(c) => {
+            let _ = writeln!(out, "  Bucket:          {}", c.bucket);
+            let _ = writeln!(out, "  Region:          {}", c.region);
+            let _ = writeln!(
+                out,
+                "  Endpoint URL:    {}",
+                c.endpoint_url.as_deref().unwrap_or("(AWS default)")
+            );
+            let _ = writeln!(
+                out,
+                "  Base prefix:     {}",
+                c.base_prefix.as_deref().unwrap_or("(root)")
+            );
+            let _ = writeln!(out, "  Access key ID:   {}", c.access_key_id);
+            let _ = writeln!(out, "  Path style:      {}", c.path_style);
+            let _ = writeln!(out, "  Insecure HTTP:   {}", c.allow_insecure_http);
+        }
+        RemoteConfig::Smb(c) => {
+            let _ = writeln!(out, "  Host:            {}:{}", c.host, c.port);
+            let _ = writeln!(out, "  Share:           {}", c.share);
+            let _ = writeln!(out, "  Username:        {}", c.username);
+            let _ = writeln!(
+                out,
+                "  Domain:          {}",
+                c.domain.as_deref().unwrap_or("(none)")
+            );
+            let _ = writeln!(
+                out,
+                "  Base path:       {}",
+                c.base_path.as_deref().unwrap_or("(root)")
+            );
+            let _ = writeln!(out, "  Encryption:      {}", c.require_encryption);
+            let _ = writeln!(out, "  Signing:         {}", c.require_signing);
+        }
+    }
+    out
+}
+
+/// Formats human-readable output for `sumsync remote test`.
+pub fn format_remote_test(report: &RemoteTestReport) -> String {
+    format!(
+        "Remote profile '{}' ({}): secret_backend={backend}, secrets={status}.\n  {message}\n",
+        report.name,
+        report.protocol,
+        backend = report.secret_backend,
+        status = report.secret_status,
+        message = report.message,
+    )
+}
+
+/// Formats human-readable output for `sumsync remote remove`.
+pub fn format_remote_remove(report: &RemoteRemoveReport) -> String {
+    let mut out = format!(
+        "Removed {} remote profile '{}' (secret_backend={backend}, secrets_removed={secrets}, metadata_removed={metadata}).\n",
+        report.protocol,
+        report.name,
+        backend = report.secret_backend,
+        secrets = report.secrets_removed,
+        metadata = report.metadata_removed,
+    );
+    if report.forced && !report.referencing_jobs.is_empty() {
+        let _ = writeln!(
+            out,
+            "  WARNING: --force deleted a profile still referenced by job(s): {}.",
+            report.referencing_jobs.join(", ")
+        );
+    }
+    out
+}
+
+/// Returns a one-line human-readable summary of non-secret remote configuration.
+pub fn remote_config_summary(config: &RemoteConfig) -> String {
+    match config {
+        RemoteConfig::Sftp(c) => format!(
+            "{}:{} user={} auth={} base_path={}",
+            c.host,
+            c.port,
+            c.username,
+            sftp_auth_method_label(c.auth_method),
+            c.base_path.as_deref().unwrap_or("(root)"),
+        ),
+        RemoteConfig::WebDav(c) => format!(
+            "{} user={} base_path={} insecure_http={}",
+            c.endpoint_url,
+            c.username.as_deref().unwrap_or("(anonymous)"),
+            c.base_path.as_deref().unwrap_or("(root)"),
+            c.allow_insecure_http,
+        ),
+        RemoteConfig::S3(c) => format!(
+            "bucket={} region={} endpoint={} prefix={} access_key_id={} path_style={} insecure_http={}",
+            c.bucket,
+            c.region,
+            c.endpoint_url.as_deref().unwrap_or("(AWS default)"),
+            c.base_prefix.as_deref().unwrap_or("(root)"),
+            c.access_key_id,
+            c.path_style,
+            c.allow_insecure_http,
+        ),
+        RemoteConfig::Smb(c) => format!(
+            "{}:{} share={} user={} domain={} base_path={} encryption={} signing={}",
+            c.host,
+            c.port,
+            c.share,
+            c.username,
+            c.domain.as_deref().unwrap_or("(none)"),
+            c.base_path.as_deref().unwrap_or("(root)"),
+            c.require_encryption,
+            c.require_signing,
+        ),
+    }
+}
+
+fn sftp_auth_method_label(method: SftpAuthMethod) -> &'static str {
+    match method {
+        SftpAuthMethod::KeyFile => "key_file",
+        SftpAuthMethod::SshAgent => "ssh_agent",
+        SftpAuthMethod::Password => "password",
+    }
+}
+
+fn known_hosts_policy_label(policy: KnownHostsPolicy) -> &'static str {
+    match policy {
+        KnownHostsPolicy::Strict => "strict",
+        KnownHostsPolicy::AcceptNew => "accept_new",
+    }
 }
 
 #[cfg(test)]
