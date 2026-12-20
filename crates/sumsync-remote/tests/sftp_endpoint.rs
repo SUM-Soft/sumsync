@@ -144,10 +144,14 @@ impl TestEnv {
             known_hosts_path: self.known_hosts_path.clone(),
             secret_store: self.store.clone(),
         };
-        let endpoint = SftpEndpoint::new("test", config).expect("build SftpEndpoint");
-        f(endpoint)
+        // Baseline job id + symlink policy are applied BEFORE the caller's `f`, so a
+        // test-specific override inside `f` (e.g. `with_symlink_policy(SymlinkPolicy::Follow)`)
+        // is never silently overwritten back to the default (issue #108 CI fix).
+        let endpoint = SftpEndpoint::new("test", config)
+            .expect("build SftpEndpoint")
             .with_job_id(JOB_ID)
-            .with_symlink_policy(SymlinkPolicy::Skip)
+            .with_symlink_policy(SymlinkPolicy::Skip);
+        f(endpoint)
     }
 
     /// Writes a file directly into the served root (bypassing SFTP) for test setup/assertions.
@@ -1695,10 +1699,15 @@ async fn follow_dangling_symlink_and_vanished_paths_fail_closed() {
         .expect("stat on a dangling symlink must record the raw entry, not error")
         .expect("dangling entry present");
     assert_eq!(stat.kind, EntryKind::Symlink);
-    assert_eq!(
-        stat.symlink_target.as_deref(),
-        Some("no_such_dir/file.txt"),
-        "the raw link must keep its target string"
+    // Windows `CreateSymbolicLinkW` may normalize the stored target separators (`\` vs `/`),
+    // so accept BOTH forms to keep `windows-latest` green (issue #108 CI fix).
+    assert!(
+        matches!(
+            stat.symlink_target.as_deref(),
+            Some("no_such_dir/file.txt" | "no_such_dir\\file.txt")
+        ),
+        "the raw link must keep its target string, got {:?}",
+        stat.symlink_target
     );
 
     // `read_stream` fails closed — it must NEVER stream or open an uncanonicalized path.

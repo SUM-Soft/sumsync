@@ -571,13 +571,17 @@ impl StorageEndpoint for SftpEndpoint {
                             continue;
                         }
                         SymlinkPolicy::Follow => {
-                            let Some(target) = entry.symlink_target.clone() else {
-                                snapshot.entries.insert(child_rel.clone(), entry);
-                                continue;
-                            };
-                            let resolved = resolve_symlink_target(&child_remote, &target);
+                            // Canonicalize the link's OWN SFTP path via `REALPATH`: the
+                            // server dereferences the link natively (relative, absolute,
+                            // multi-hop, Windows `C:\...` drive-letter) and answers with
+                            // the canonical target — inside root (passes `follow_contained`
+                            // below), outside root (fails `follow_contained` -> raw entry),
+                            // or `NoSuchFile` for a dangling/looping link. Client-side
+                            // READLINK + target resolution broke on Windows targets and on
+                            // chrooted servers clamping escaping absolute targets (issue
+                            // #108 CI fix).
                             let Ok(canonical_target) =
-                                canonicalize_path(&mut guard, &resolved).await
+                                canonicalize_path(&mut guard, &child_remote).await
                             else {
                                 // Broken / dangling / looping symlink: record raw entry.
                                 snapshot.entries.insert(child_rel.clone(), entry);
@@ -736,12 +740,14 @@ impl StorageEndpoint for SftpEndpoint {
                         )));
                     }
                 }
-                // Dereference the link itself to its root-contained target metadata.
-                let Some(target) = entry.symlink_target.clone() else {
-                    return Ok(Some(entry));
-                };
-                let resolved = resolve_symlink_target(&remote, &target);
-                let Ok(canonical_target) = canonicalize_path(&mut guard, &resolved).await else {
+                // Dereference the link itself to its root-contained target metadata:
+                // `REALPATH` on the link's OWN SFTP path natively follows the link
+                // (relative, absolute, multi-hop, Windows `C:\...` drive-letter) and
+                // answers with the canonical target — or `NoSuchFile` for a
+                // dangling/looping link, which records the raw entry. Client-side
+                // READLINK + target resolution broke on Windows targets and on chrooted
+                // servers clamping escaping absolute targets (issue #108 CI fix).
+                let Ok(canonical_target) = canonicalize_path(&mut guard, &remote).await else {
                     return Ok(Some(entry));
                 };
                 if !follow_contained(&canonical_root, &canonical_target) {
@@ -1562,35 +1568,6 @@ fn is_already_exists(err: &StorageError) -> bool {
     text.contains("File exists") || text.contains("already exists")
 }
 
-/// Resolves a (possibly relative) symlink `target` against the symlink's own directory `link_remote`.
-///
-/// A root-level ABSOLUTE link (`base_path == "/"`, `link_remote == "/link.txt"`) resolves a
-/// relative target against `/` — NOT against the server's `$HOME` / effective CWD: dropping
-/// the leading `/` would make real non-chrooted OpenSSH servers resolve the target against
-/// `$HOME`, silently reading the wrong file through a `follow_contained("/", ...)` pass
-/// (issue #108).
-fn resolve_symlink_target(link_remote: &str, target: &str) -> String {
-    if target.starts_with('/') {
-        return target.to_owned();
-    }
-    let parent = match link_remote.rsplit_once('/') {
-        Some((parent, _)) => parent,
-        None => "",
-    };
-    if parent.is_empty() {
-        if link_remote.starts_with('/') {
-            // Root-level absolute link: keep the target anchored at `/`.
-            format!("/{target}")
-        } else {
-            // Root-level RELATIVE link (no `base_path`): keep the target relative so the
-            // server resolves it against its own effective root, exactly like the link.
-            target.to_owned()
-        }
-    } else {
-        format!("{parent}/{target}")
-    }
-}
-
 /// Returns `true` when `canonical_target` is the canonical root itself or nested inside it.
 ///
 /// FAILS CLOSED on empty/whitespace inputs (issue #108): a blank canonical root or target
@@ -1622,17 +1599,18 @@ fn follow_contained(canonical_root: &str, canonical_target: &str) -> bool {
 }
 
 /// Resolves a symlink `remote` to its root-contained canonical regular-file target under
-/// [`SymlinkPolicy::Follow`] (issue #108): READLINK -> resolve against the link's own
-/// directory -> canonicalize (REALPATH) -> root-containment guard (fail closed when the
-/// target escapes the root) -> `stat` the resolved target (confirming a regular file).
+/// [`SymlinkPolicy::Follow`] (issue #108): `REALPATH` on the link's OWN SFTP path (the server
+/// dereferences the link natively — relative, absolute, multi-hop, Windows `C:\...`
+/// drive-letter) -> root-containment guard (fail closed when the target escapes the root) ->
+/// `stat` the resolved target (confirming a regular file). Client-side READLINK + target
+/// resolution broke on Windows targets and on chrooted servers clamping escaping absolute
+/// targets (issue #108 CI fix).
 async fn resolve_follow_read_target(
     guard: &mut SessionGuard,
     endpoint: &SftpEndpoint,
     path: &RelPath,
     remote: &str,
 ) -> Result<String, StorageError> {
-    let target = read_link(guard, remote).await?;
-    let resolved = resolve_symlink_target(remote, &target);
     let canonical_root = canonicalize_path(guard, &endpoint.remote_root()).await?;
     // Ancestor containment for the LINK ITSELF (issue #108): never stream through a symlink
     // beneath an escaping symlink directory (`escape_dir/dangle`) or one pointing back into
@@ -1646,7 +1624,11 @@ async fn resolve_follow_read_target(
             )));
         }
     }
-    let canonical_target = canonicalize_path(guard, &resolved).await?;
+    // `REALPATH` on the link's own path: the server answers with the canonical target inside
+    // root (passes the guard below), the canonical target OUTSIDE root (fails the guard ->
+    // fail closed), or `NoSuchFile` for a dangling/looping link (propagated as an error —
+    // `read_stream` never streams or opens an uncanonicalized path).
+    let canonical_target = canonicalize_path(guard, remote).await?;
     if !follow_contained(&canonical_root, &canonical_target) {
         // Escape guard: never dereference outside the canonical root.
         return Err(StorageError::PermissionDenied(format!(
@@ -1828,7 +1810,7 @@ fn join_child(parent: &str, child: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{follow_contained, resolve_symlink_target};
+    use super::follow_contained;
 
     /// Issue #108 (Cycle 4): `follow_contained` must FAIL CLOSED on empty/whitespace
     /// inputs and treat the filesystem root `"/"` explicitly (only absolute targets are
@@ -1868,39 +1850,5 @@ mod tests {
         assert!(follow_contained(r"\\?\C:\root", r"\\?\C:\root"));
         assert!(!follow_contained(r"\\?\C:\root", r"\\?\C:\other\x.txt"));
         assert!(follow_contained(r"\\?\C:\", r"\\?\C:\foo"));
-    }
-
-    /// Issue #108 (Cycle 4): a root-level ABSOLUTE link resolves a relative target against
-    /// `/` (never the server's `$HOME`), while relative/nested cases stay unchanged.
-    #[test]
-    fn resolve_symlink_target_anchors_root_level_absolute_links_at_slash() {
-        // Root-level absolute link (`base_path == "/"`, link at `/link.txt`): the relative
-        // target MUST stay anchored at `/`.
-        assert_eq!(resolve_symlink_target("/link.txt", "real.txt"), "/real.txt");
-        assert_eq!(
-            resolve_symlink_target("/link.txt", "sub/real.txt"),
-            "/sub/real.txt"
-        );
-        // Nested absolute link: unchanged.
-        assert_eq!(
-            resolve_symlink_target("/sub/link.txt", "real.txt"),
-            "/sub/real.txt"
-        );
-        // Root-level RELATIVE link (no `base_path`): stays relative.
-        assert_eq!(resolve_symlink_target("link.txt", "real.txt"), "real.txt");
-        // Nested relative link: unchanged.
-        assert_eq!(
-            resolve_symlink_target("sub/link.txt", "real.txt"),
-            "sub/real.txt"
-        );
-        // Absolute targets pass through verbatim.
-        assert_eq!(
-            resolve_symlink_target("/link.txt", "/abs/real.txt"),
-            "/abs/real.txt"
-        );
-        assert_eq!(
-            resolve_symlink_target("link.txt", "/abs/real.txt"),
-            "/abs/real.txt"
-        );
     }
 }

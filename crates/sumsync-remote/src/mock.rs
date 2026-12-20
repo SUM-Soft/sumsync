@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -176,10 +176,19 @@ impl ServerShared {
 
     /// Translates an SFTP path to a local path under the served root (chroot-clamped),
     /// optionally resolving segments case-insensitively against existing siblings.
+    ///
+    /// A client echoing back the server's OWN `REALPATH` reply (a canonical host path —
+    /// `fs::canonicalize` form on this host, e.g. `\\?\C:\...` verbatim backslash paths on
+    /// Windows or `/private/var/...` when the served root is reached through a macOS
+    /// `/var -> /private/var` symlink) is mapped back under the served root instead of being
+    /// joined onto it (`<root>/tmp/...` / `<root>\\?\C:\...` would fail with `NoSuchFile`);
+    /// see [`strip_canonical_root_prefix`] (issue #108 CI fix).
     fn translate(&self, root: &Path, sftp_path: &str) -> PathBuf {
         let case_insensitive = self.case_insensitive.load(Ordering::SeqCst);
+        let effective =
+            strip_canonical_root_prefix(root, sftp_path).unwrap_or_else(|| sftp_path.to_owned());
         let mut path = root.to_path_buf();
-        for segment in sftp_path.split('/') {
+        for segment in effective.split(SFTP_PATH_SEPARATORS) {
             match segment {
                 "" | "." => {}
                 ".." => {
@@ -189,6 +198,20 @@ impl ServerShared {
                     }
                 }
                 other => {
+                    // A segment that itself carries a Windows path prefix or root (e.g.
+                    // `C:` / `\\?\...` leftovers of a FOREIGN canonical echo) would REPLACE
+                    // the whole path via `Path::push` — clamp it like `..` so the foreign
+                    // echo resolves to a non-existent path UNDER the served root
+                    // (`NoSuchFile`) instead of escaping the chroot or resolving to the
+                    // root's own metadata (issue #108 CI fix). On Unix no segment can carry
+                    // a prefix/root after the `/`-split, so POSIX filenames with colons
+                    // (`C:foo.txt`) keep resolving as literal names.
+                    let segment_path = Path::new(other);
+                    if segment_path.has_root()
+                        || matches!(segment_path.components().next(), Some(Component::Prefix(_)))
+                    {
+                        continue;
+                    }
                     if case_insensitive {
                         let resolved = resolve_case_insensitive_sibling(&path, other);
                         path.push(resolved);
@@ -197,6 +220,12 @@ impl ServerShared {
                     }
                 }
             }
+        }
+        // Chroot safety net: `Path::push` REPLACES the whole path when the argument is
+        // absolute — clamp anything that escaped back to the root so the chroot contract
+        // holds for every caller (issue #108 CI fix).
+        if !path.starts_with(root) {
+            return root.to_path_buf();
         }
         path
     }
@@ -236,6 +265,53 @@ fn resolve_case_insensitive_sibling(dir: &Path, name: &str) -> String {
         }
     }
     name.to_owned()
+}
+
+/// Strips the canonical-root prefix from `sftp_path` when the client echoes back a canonical
+/// host path under the served root (the server's own `REALPATH` reply — OpenSSH answers
+/// `SSH_FXP_REALPATH` with the canonicalized path, and this mock answers with
+/// [`fs::canonicalize`] output). Handles the Windows verbatim `\\?\` prefix and `\`
+/// separators (Windows canonical replies) alongside `/`-separated Unix forms, including the
+/// macOS `/var -> /private/var` alias where `fs::canonicalize(root)` differs from the served
+/// path.
+///
+/// Returns `Some(relative)` when `sftp_path` IS the canonical root or nested strictly inside
+/// it (separator-bounded prefix match — a `<root>lookalike` sibling NEVER matches), and
+/// `None` otherwise, leaving the ordinary chroot-clamped segment walk untouched: a canonical
+/// path under a DIFFERENT root is never stripped, so the chroot stays intact.
+fn strip_canonical_root_prefix(root: &Path, sftp_path: &str) -> Option<String> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let root_key = normalize_for_prefix_match(canonical_root.to_string_lossy().as_ref());
+    let candidate_key = normalize_for_prefix_match(sftp_path);
+    let rest = candidate_key.strip_prefix(root_key.as_str())?;
+    if !rest.is_empty() && !rest.starts_with('/') {
+        // Lookalike prefix (e.g. `/rootlookalike/x.txt`): not contained — fail closed.
+        return None;
+    }
+    Some(rest.trim_start_matches('/').to_owned())
+}
+
+/// Separator set for walking SFTP paths: `/` everywhere (the SFTP wire separator); Windows
+/// additionally splits on `\` because Windows canonical replies use backslashes and a
+/// backslash is never a valid Windows filename character — this keeps a foreign verbatim
+/// `\\?\C:\...` echo (which otherwise arrives as a single separator-less segment) from
+/// escaping the served root via `Path::push`'s absolute-replacement semantics (issue #108
+/// CI fix).
+#[cfg(windows)]
+const SFTP_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
+#[cfg(not(windows))]
+const SFTP_PATH_SEPARATORS: [char; 1] = ['/'];
+
+/// Normalizes a path string for canonical-root prefix comparison ONLY: converts `\` to `/`
+/// (Windows canonical replies use backslashes) and strips the `\\?\` verbatim device prefix.
+/// The original `sftp_path` is never rewritten — backslashes are legal filename characters
+/// on Unix, and both sides are normalized consistently, so a Unix root directory whose name
+/// contains `\` still strips correctly.
+fn normalize_for_prefix_match(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized
+        .strip_prefix("//?/")
+        .map_or_else(|| normalized.clone(), str::to_owned)
 }
 
 /// A running in-process SFTP server bound to an ephemeral loopback port, serving `root`.
@@ -602,6 +678,44 @@ fn realpath_name_reply(id: u32, canonical: &Path) -> Name {
     }
 }
 
+/// Fail-closed `REALPATH` resolution of `local` (mirrors OpenSSH's `realpath(3)`-backed
+/// `process_realpath`, which answers `SSH2_FX_NO_SUCH_FILE` when the path cannot be
+/// canonicalized): an uncanonicalized reply must NEVER be echoed, because the client's
+/// containment guards (`follow_contained`) would then observe a non-canonical path that can
+/// falsely pass containment (issue #108).
+///
+/// When the final component is missing but its parent canonicalizes, the resolved parent +
+/// the final name is returned (the newer OpenSSH `sftp_realpath()` behavior) — ONLY when
+/// `local` itself is ABSENT. A dangling symlink canonicalizes to NOTHING: it must fail
+/// closed with `NotFound` (mapped to `StatusCode::NoSuchFile`) instead of claiming the link
+/// itself resolved inside the root, which would let the client's containment guard pass a
+/// never-existing path through (issue #108 CI fix).
+fn realpath_local(local: &Path) -> io::Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(local) {
+        return Ok(canonical);
+    }
+    if local
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        // Dangling symlink: canonicalize failed because the TARGET is missing — fail closed,
+        // never fall back to `parent + leaf` for an existing (but dangling) link.
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "dangling symlink cannot be canonicalized",
+        ));
+    }
+    match (local.parent(), local.file_name()) {
+        (Some(parent), Some(leaf)) => {
+            fs::canonicalize(parent).map(|canonical_parent| canonical_parent.join(leaf))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "path cannot be canonicalized",
+        )),
+    }
+}
+
 /// Builds [`FileAttributes`] from local metadata (type bits + size + 1s-granularity mtime/atime).
 fn attrs_from_metadata(local: &Path, meta: &fs::Metadata, is_symlink: bool) -> FileAttributes {
     let mtime = meta.modified().ok().and_then(unix_secs);
@@ -889,25 +1003,9 @@ impl russh_sftp::server::Handler for SftpFileHandler {
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
         let local = self.translate(&path);
-        // Fail-closed REALPATH (mirrors OpenSSH's `realpath(3)`-backed `process_realpath`,
-        // which answers `SSH2_FX_NO_SUCH_FILE` when the path cannot be canonicalized): an
-        // uncanonicalized reply must NEVER be echoed, because the client's containment
-        // guards (`follow_contained`) would then observe a non-canonical path that can
-        // falsely pass containment (issue #108). When the final component is missing but
-        // its parent canonicalizes, the resolved parent + the final name is returned (the
-        // newer OpenSSH `sftp_realpath()` behavior); otherwise `SSH2_FX_NO_SUCH_FILE`.
-        match fs::canonicalize(&local) {
-            Ok(canonical) => Ok(realpath_name_reply(id, &canonical)),
-            Err(_) => match (local.parent(), local.file_name()) {
-                (Some(parent), Some(leaf)) => match fs::canonicalize(parent) {
-                    Ok(canonical_parent) => {
-                        Ok(realpath_name_reply(id, &canonical_parent.join(leaf)))
-                    }
-                    Err(_) => Err(StatusCode::NoSuchFile),
-                },
-                _ => Err(StatusCode::NoSuchFile),
-            },
-        }
+        realpath_local(&local)
+            .map_err(|err| map_io_to_status(&err))
+            .map(|canonical| realpath_name_reply(id, &canonical))
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
@@ -1054,4 +1152,262 @@ fn read_ssh_string(data: &[u8], pos: &mut usize) -> Option<String> {
     let s = String::from_utf8(data[*pos..*pos + len].to_vec()).ok()?;
     *pos += len;
     Some(s)
+}
+
+// ============================================================================
+// Unit tests: canonical-root translate round-trip + fail-closed REALPATH
+// (issue #108 CI fix — regression guards that run WITHOUT OS symlink privileges)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{ServerShared, create_symlink, realpath_local, strip_canonical_root_prefix};
+
+    /// Unique served-root directory for the unit tests below (removed on drop). The unique
+    /// name mirrors the integration-test `TempDir` pattern (pid + nanos + sequence) so
+    /// parallel unit tests never collide.
+    struct TestRoot(std::path::PathBuf);
+
+    impl TestRoot {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "sumsync_mock_unit_{tag}_{}_{nanos}_{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create mock unit-test root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A client echoing back the server's own `REALPATH` reply (a canonical host path) must
+    /// resolve under the served root again — on Windows these echoes are verbatim `\\?\`
+    /// backslash paths, on macOS the served root may be reached through the `/var ->
+    /// /private/var` alias, and on Linux they are plain `/tmp/...` paths (issue #108 CI fix).
+    #[test]
+    fn translate_resolves_canonical_root_echoes_back_under_root() {
+        let root = TestRoot::new("echo");
+        fs::write(root.0.join("real.txt"), b"content").expect("seed real.txt");
+        fs::create_dir(root.0.join("sub")).expect("create sub");
+        fs::write(root.0.join("sub").join("nested.txt"), b"nested").expect("seed nested.txt");
+        let shared = ServerShared::new(true);
+        let canonical_root = fs::canonicalize(&root.0).expect("canonicalize root");
+
+        // Single-segment canonical echo (the `REALPATH` reply for `real.txt`).
+        let echoed = canonical_root.join("real.txt");
+        assert_eq!(
+            shared.translate(&root.0, &echoed.to_string_lossy()),
+            root.0.join("real.txt"),
+            "a canonical REALPATH echo must resolve under the served root"
+        );
+
+        // Echo of the canonical root itself resolves to the served root.
+        assert_eq!(
+            shared.translate(&root.0, &canonical_root.to_string_lossy()),
+            root.0
+        );
+
+        // Multi-segment canonical echo.
+        let echoed_nested = canonical_root.join("sub").join("nested.txt");
+        assert_eq!(
+            shared.translate(&root.0, &echoed_nested.to_string_lossy()),
+            root.0.join("sub").join("nested.txt")
+        );
+
+        // Ordinary client-built SFTP paths stay untouched by the canonical strip.
+        assert_eq!(
+            shared.translate(&root.0, "/real.txt"),
+            root.0.join("real.txt")
+        );
+        assert_eq!(
+            shared.translate(&root.0, "/sub/nested.txt"),
+            root.0.join("sub").join("nested.txt")
+        );
+
+        // `..` traversal still clamps at the root (chroot intact): `/../../etc/passwd`
+        // resolves to `<root>/etc/passwd`, never above the served directory.
+        assert_eq!(
+            shared.translate(&root.0, "/../../etc/passwd"),
+            root.0.join("etc").join("passwd")
+        );
+    }
+
+    /// A canonical path under a DIFFERENT root must NEVER be stripped: the chroot stays
+    /// intact and the echoed path resolves to a non-existent path under the served root.
+    #[test]
+    fn translate_never_strips_a_canonical_prefix_under_a_different_root() {
+        let root = TestRoot::new("chroot");
+        let other = TestRoot::new("other");
+        fs::write(other.0.join("secret.txt"), b"secret").expect("seed outside secret");
+        let shared = ServerShared::new(true);
+        let other_canonical = fs::canonicalize(&other.0).expect("canonicalize other root");
+
+        let echoed = other_canonical.join("secret.txt");
+        let translated = shared.translate(&root.0, &echoed.to_string_lossy());
+        assert!(
+            translated.starts_with(&root.0),
+            "a foreign canonical path must stay chrooted under the served root, got {translated:?}"
+        );
+        assert!(
+            !translated.exists(),
+            "a foreign canonical path must never resolve to the outside file"
+        );
+    }
+
+    /// Separator-bounded prefix matching: the exact canonical root, nested canonical paths,
+    /// and lookalike prefixes behave correctly on every host OS.
+    #[test]
+    fn strip_canonical_root_prefix_matches_separator_bounded() {
+        let root = TestRoot::new("strip");
+        let canonical = fs::canonicalize(&root.0).expect("canonicalize root");
+
+        // Exact root echo -> empty relative path.
+        assert_eq!(
+            strip_canonical_root_prefix(&root.0, &canonical.to_string_lossy()),
+            Some(String::new())
+        );
+        // Nested canonical echo -> `/`-joined relative path (Windows `\` separators are
+        // normalized on every platform).
+        assert_eq!(
+            strip_canonical_root_prefix(
+                &root.0,
+                &canonical.join("a").join("b.txt").to_string_lossy()
+            ),
+            Some("a/b.txt".to_owned())
+        );
+        // Lookalike prefix (`<root>lookalike/...`) NEVER matches.
+        let lookalike = format!("{}lookalike/x.txt", canonical.to_string_lossy());
+        assert_eq!(strip_canonical_root_prefix(&root.0, &lookalike), None);
+        // Ordinary client-built SFTP paths never match.
+        assert_eq!(strip_canonical_root_prefix(&root.0, "/a/b.txt"), None);
+        assert_eq!(strip_canonical_root_prefix(&root.0, "relative"), None);
+    }
+
+    /// Windows-only: the mock's `REALPATH` replies are verbatim `\\?\` backslash paths; the
+    /// strip must handle them (the generic echo test above exercises this on `windows-latest`
+    /// CI, this test pins the verbatim premise explicitly).
+    #[cfg(windows)]
+    #[test]
+    fn translate_strips_windows_verbatim_canonical_echoes() {
+        let root = TestRoot::new("verbatim");
+        fs::create_dir(root.0.join("sub")).expect("create sub");
+        fs::write(root.0.join("sub").join("real.txt"), b"x").expect("seed nested");
+        let shared = ServerShared::new(true);
+        let canonical = fs::canonicalize(&root.0).expect("canonicalize root");
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "test premise: Windows canonicalize must answer verbatim `\\?\\` paths"
+        );
+        let echoed = format!("{}\\sub\\real.txt", canonical.to_string_lossy());
+        assert_eq!(
+            shared.translate(&root.0, &echoed),
+            root.0.join("sub").join("real.txt")
+        );
+    }
+
+    /// Unix-only: serves the root through a symlinked parent (the macOS `/var ->
+    /// /private/var` alias): `fs::canonicalize(root)` differs from the served path, and a
+    /// canonical echo must still strip cleanly back onto the served path. Symlink creation
+    /// needs no privileges on Unix, so this runs on every Linux/macOS CI job.
+    #[cfg(unix)]
+    #[test]
+    fn translate_strips_prefix_when_canonicalize_changes_it() {
+        let outer = TestRoot::new("alias-outer");
+        let real_parent = outer.0.join("real");
+        fs::create_dir(&real_parent).expect("create real parent");
+        std::os::unix::fs::symlink(&real_parent, outer.0.join("alias"))
+            .expect("create alias symlink");
+        let served = outer.0.join("alias").join("child");
+        fs::create_dir(&served).expect("create served root through alias");
+        fs::write(served.join("real.txt"), b"x").expect("seed real.txt");
+
+        let shared = ServerShared::new(true);
+        let canonical = fs::canonicalize(&served).expect("canonicalize served root");
+        assert_ne!(
+            canonical, served,
+            "test premise: canonicalize must change the served path (alias)"
+        );
+        let echoed = canonical.join("real.txt");
+        assert_eq!(
+            shared.translate(&served, &echoed.to_string_lossy()),
+            served.join("real.txt"),
+            "a canonical echo under an alias-reached root must strip back onto the served path"
+        );
+    }
+
+    /// `realpath_local` canonicalizes existing files/directories exactly like
+    /// `fs::canonicalize` (no symlink privileges needed).
+    #[test]
+    fn realpath_local_canonicalizes_existing_paths() {
+        let root = TestRoot::new("realpath");
+        fs::write(root.0.join("real.txt"), b"x").expect("seed real.txt");
+        fs::create_dir(root.0.join("sub")).expect("create sub");
+
+        assert_eq!(
+            realpath_local(&root.0.join("real.txt")).expect("canonicalize file"),
+            fs::canonicalize(root.0.join("real.txt")).expect("fs::canonicalize file")
+        );
+        assert_eq!(
+            realpath_local(&root.0.join("sub")).expect("canonicalize dir"),
+            fs::canonicalize(root.0.join("sub")).expect("fs::canonicalize dir")
+        );
+    }
+
+    /// `realpath_local` applies the missing-final-component fallback ONLY when `local` itself
+    /// is absent (the newer OpenSSH `sftp_realpath()` behavior), and fails closed when the
+    /// parent chain cannot canonicalize (no symlink privileges needed).
+    #[test]
+    fn realpath_local_falls_back_to_parent_plus_leaf_only_for_absent_paths() {
+        let root = TestRoot::new("realpath-missing");
+
+        // Missing final component with a canonicalizable parent: resolved parent + leaf.
+        let missing = root.0.join("gone.txt");
+        assert_eq!(
+            realpath_local(&missing).expect("fallback reply"),
+            fs::canonicalize(&root.0)
+                .expect("canonicalize parent")
+                .join("gone.txt")
+        );
+
+        // Missing parent chain: fail closed.
+        let missing_deep = root.0.join("no_dir").join("gone.txt");
+        assert!(
+            realpath_local(&missing_deep).is_err(),
+            "an uncanonicalizable path must fail closed"
+        );
+    }
+
+    /// A dangling symlink (`dangle -> no_such_dir/file.txt`, whose parent chain is missing
+    /// too) canonicalizes to NOTHING: `realpath_local` MUST fail closed with `NotFound`
+    /// instead of claiming the link itself resolved inside the root (issue #108 CI fix).
+    /// Skips cleanly when the OS refuses symlink creation (non-elevated Windows) — the
+    /// integration suite covers the dangling branch on the privileged CI runners.
+    #[test]
+    fn realpath_local_fails_closed_on_dangling_symlink() {
+        let root = TestRoot::new("realpath-dangle");
+        let link = root.0.join("dangle");
+        if create_symlink(std::path::Path::new("no_such_dir/file.txt"), &link).is_err() {
+            eprintln!("skipping dangling-symlink realpath test: OS refuses symlink creation");
+            return;
+        }
+        let err = realpath_local(&link).expect_err("a dangling symlink must fail closed");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "the dangling link must map to SSH2_FX_NO_SUCH_FILE, got {err:?}"
+        );
+    }
 }
