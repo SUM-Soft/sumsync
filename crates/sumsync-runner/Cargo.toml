@@ -37,6 +37,7 @@ proptest.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 sumsync-onedrive = { path = "../sumsync-onedrive" }
+sumsync-remote = { path = "../sumsync-remote" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

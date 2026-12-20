@@ -12,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 
 use secrecy::ExposeSecret;
 use serde_json::Value;
+use sumsync_remote::mock::TestSftpServer;
 use sumsync_runner::{DaemonUnlockSource, EncryptedFileSecretStore};
 use sumsync_state::permissions::{create_new_owner_only_file_handle, ensure_owner_only_dir};
 use sumsync_storage::SecretStore;
@@ -542,7 +543,8 @@ async fn remote_test_reports_missing_required_secrets() {
     assert!(!smb_test.status.success());
     assert!(stderr_of(&smb_test).contains("password"));
 
-    // SFTP via --agent needs no secret -> test succeeds (backend pending).
+    // SFTP via --agent needs no secret (secret check passes), but Step 8b now probes the live
+    // server: against a closed local port the probe fails closed with an actionable error.
     let sftp = env.run_secret(&[
         "remote",
         "add",
@@ -550,7 +552,9 @@ async fn remote_test_reports_missing_required_secrets() {
         "--name",
         "nas-agent",
         "--host",
-        "nas.local",
+        "127.0.0.1",
+        "--port",
+        "22222",
         "--user",
         "backup",
         "--agent",
@@ -562,14 +566,12 @@ async fn remote_test_reports_missing_required_secrets() {
     );
     let sftp_test = env.run_secret(&["remote", "test", "nas-agent", "--json"]);
     assert!(
-        sftp_test.status.success(),
-        "sftp agent test failed: {}",
-        stderr_of(&sftp_test)
+        !sftp_test.status.success(),
+        "sftp probe against a closed port should fail closed"
     );
-    let report: Value = serde_json::from_str(stdout_of(&sftp_test).trim()).unwrap();
-    assert_eq!(report["secret_status"], "present");
-    assert_eq!(report["backend_implemented"], false);
-    assert!(report["message"].as_str().unwrap().contains("Step 8b"));
+    // Fail-closed probe surfaces a connectivity error (host unreachable) rather than a
+    // "backend pending" stub; the agent auth mode still required no stored secret.
+    assert!(stderr_of(&sftp_test).contains("unreachable"));
 
     // Non-interactive `remote add` WITHOUT the required-secret flags fails closed with an
     // actionable usage hint (never silently creating a secretless profile).
@@ -789,7 +791,8 @@ async fn job_create_validates_remote_profiles_and_reference_guard() {
     assert!(!embedded.status.success());
     assert!(!stderr_of(&embedded).contains("pass@host"));
 
-    // Configure an SFTP profile (agent auth; no secret needed).
+    // Configure an SFTP profile (agent auth; no secret needed). Point it at a closed local
+    // port so the Step-8b connectivity probe fails fast and deterministically.
     let add = env.run_secret(&[
         "remote",
         "add",
@@ -797,7 +800,9 @@ async fn job_create_validates_remote_profiles_and_reference_guard() {
         "--name",
         "nas-1",
         "--host",
-        "nas.local",
+        "127.0.0.1",
+        "--port",
+        "22222",
         "--user",
         "backup",
         "--agent",
@@ -839,10 +844,15 @@ async fn job_create_validates_remote_profiles_and_reference_guard() {
     assert!(left_json.contains("nas-1"));
     assert!(!left_json.contains("backup"));
 
-    // plan/sync fail closed for remote endpoints until Steps 8b-8e land.
+    // Step 8b: `plan` is now executable for SFTP — it builds the endpoint and attempts a real
+    // connection. Against the closed local port it fails closed with a connectivity error (never
+    // a partial plan). WebDAV/S3/SMB still fail closed with "not yet executable" (Steps 8c-8e).
     let plan = env.run(&["plan", "Remote-Job"]);
-    assert!(!plan.status.success());
-    assert!(stderr_of(&plan).contains("Steps 8b"));
+    assert!(
+        !plan.status.success(),
+        "plan against an unreachable SFTP root must fail closed"
+    );
+    assert!(stderr_of(&plan).contains("unreachable"));
 
     // remove fails closed while the job references the profile...
     let blocked = env.run_secret(&["remote", "remove", "nas-1"]);
@@ -971,4 +981,236 @@ async fn s3_and_sftp_secret_roundtrips_use_versioned_keys() {
             .expose_secret(),
         "nAs-P4ss!"
     );
+}
+
+// ============================================================================
+// Live-server CLI E2E: a real in-process SFTP server driven through the actual
+// `sumsync` binary — `remote add` (password vault AND headless secretless --key),
+// `remote test --json`, `job create`, `plan`, `sync`, and `conflicts resolve`.
+// ============================================================================
+
+/// Throwaway UNENCRYPTED ed25519 client private key (OpenSSH PEM, cipher `none`) generated ONLY
+/// for this test — not a real credential. Used with `remote add sftp --key` so the CLI exercises
+/// the headless secretless `key_file` path end-to-end (no OS keyring / vault access at all).
+const PLAIN_CLIENT_KEY_OPENSSH_PEM: &str = r"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACBPursygVFeGP2fmeZ9iwRKuq87tQPeidGRNtSI8TGkcAAAAKAOJ1NmDidT
+ZgAAAAtzc2gtZWQyNTUxOQAAACBPursygVFeGP2fmeZ9iwRKuq87tQPeidGRNtSI8TGkcA
+AAAEBMLm+aDMxRk1fTfDqAGR3S+eRKmEmNeisYKV3zxnR1ik+6uzKBUV4Y/Z+Z5n2LBEq6
+rzu1A96J0ZE21IjxMaRwAAAAGnN1bXN5bmMtdGVzdC1wbGFpbkBleGFtcGxlAQID
+-----END OPENSSH PRIVATE KEY-----
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn live_sftp_cli_add_test_plan_sync_and_conflict_resolve() {
+    const SFTP_PASSWORD: &str = "Live-Sftp-P4ss!";
+    let env = RemoteCliTestEnv::new("live-sftp");
+
+    // Start the live in-process SFTP server + pre-pin its host key for strict verification.
+    let server_root = env.root.join("served");
+    fs::create_dir_all(&server_root).expect("create served root");
+    let server = TestSftpServer::start(server_root.clone(), true)
+        .await
+        .expect("start live SFTP server");
+    // The sftp profile defaults `known_hosts_path` to `<state_dir>/known_hosts`; pin the server
+    // host key there so strict verification passes for every CLI invocation.
+    fs::write(
+        env.state_dir.join("known_hosts"),
+        format!(
+            "[127.0.0.1]:{} {}\n",
+            server.port(),
+            server.host_key_public_openssh().trim()
+        ),
+    )
+    .expect("pin server host key");
+
+    // Local (left) directory + its `local://` URI.
+    let local_dir = env.root.join("local");
+    fs::create_dir_all(&local_dir).expect("create local dir");
+    let local_uri = {
+        let p = local_dir.to_string_lossy().replace('\\', "/");
+        if p.starts_with('/') {
+            format!("local://{p}")
+        } else {
+            format!("local:///{p}")
+        }
+    };
+
+    let port_arg = server.port().to_string();
+
+    // --- remote add sftp (password via the encrypted vault). ---
+    let add_pw = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "sftp",
+            "--name",
+            "sftp-pw",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_arg,
+            "--user",
+            "testuser",
+            "--password-stdin",
+            "--json",
+        ],
+        &format!("{SFTP_PASSWORD}\n"),
+    );
+    assert!(
+        add_pw.status.success(),
+        "remote add sftp (pw) failed: {}",
+        stderr_of(&add_pw)
+    );
+    assert_no_secret_leak(&add_pw, SFTP_PASSWORD);
+
+    // --- remote add sftp (--key unencrypted, headless secretless; NO keyfile/vault). ---
+    let key_path = env.state_dir.join("client_key");
+    fs::write(&key_path, PLAIN_CLIENT_KEY_OPENSSH_PEM).expect("write client key");
+    let add_key = env.run(&[
+        "remote",
+        "add",
+        "sftp",
+        "--name",
+        "sftp-key",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port_arg,
+        "--user",
+        "testuser",
+        "--key",
+        key_path.to_str().expect("utf8 key path"),
+    ]);
+    assert!(
+        add_key.status.success(),
+        "remote add sftp (--key) failed: {}",
+        stderr_of(&add_key)
+    );
+
+    // --- remote test (password profile, via the vault): live probe populated. ---
+    let test_pw = env.run_secret(&["remote", "test", "sftp-pw", "--json"]);
+    assert!(
+        test_pw.status.success(),
+        "remote test sftp-pw failed: {}",
+        stderr_of(&test_pw)
+    );
+    assert_no_secret_leak(&test_pw, SFTP_PASSWORD);
+    let test_report: Value = serde_json::from_str(stdout_of(&test_pw).trim()).unwrap();
+    assert_eq!(
+        test_report["backend_implemented"], true,
+        "Step 8b: the SFTP backend is implemented"
+    );
+    let probe = &test_report["probe"];
+    assert!(!probe.is_null(), "the live probe payload must be populated");
+    assert!(
+        probe["reachable"].as_bool().unwrap_or(false),
+        "the live root must be reachable: {probe}"
+    );
+    assert!(
+        probe.get("case_folding").is_some(),
+        "probe must report case_folding"
+    );
+    assert!(
+        probe.get("supports_atomic_rename").is_some(),
+        "probe must report supports_atomic_rename"
+    );
+
+    // --- remote test (--key secretless profile, NO keyfile — headless-safe). ---
+    let test_key = env.run(&["remote", "test", "sftp-key", "--json"]);
+    assert!(
+        test_key.status.success(),
+        "remote test sftp-key (--key secretless) failed: {}",
+        stderr_of(&test_key)
+    );
+    let key_report: Value = serde_json::from_str(stdout_of(&test_key).trim()).unwrap();
+    assert_eq!(key_report["backend_implemented"], true);
+    assert!(
+        !key_report["probe"].is_null(),
+        "the secretless --key probe must populate"
+    );
+
+    // --- job create (Local <-> sftp://sftp-key, headless secretless). ---
+    let create = env.run(&[
+        "job",
+        "create",
+        "Live-Sftp",
+        "--mode",
+        "two-way",
+        "--left",
+        &local_uri,
+        "--right",
+        "sftp://sftp-key",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        stderr_of(&create)
+    );
+
+    // --- plan + sync (NO --keyfile: the headless secretless --key path). ---
+    fs::write(local_dir.join("hello.txt"), b"hello from cli").expect("write local file");
+    let plan = env.run(&["plan", "Live-Sftp", "--json"]);
+    assert!(plan.status.success(), "plan failed: {}", stderr_of(&plan));
+
+    let sync = env.run(&["sync", "Live-Sftp", "--json"]);
+    assert!(sync.status.success(), "sync failed: {}", stderr_of(&sync));
+    assert_no_secret_leak(&sync, SFTP_PASSWORD);
+    // The file actually synced Local -> SFTP (the server root is a local FS dir).
+    assert_eq!(
+        fs::read(server_root.join("hello.txt")).ok().as_deref(),
+        Some(&b"hello from cli"[..]),
+        "sync must propagate Local -> SFTP end-to-end"
+    );
+
+    // --- I1 idempotency: a second plan yields 0 actions. ---
+    let plan2 = env.run(&["plan", "Live-Sftp", "--json"]);
+    assert!(plan2.status.success());
+    let plan2_json: Value = serde_json::from_str(stdout_of(&plan2).trim()).unwrap();
+    assert_eq!(
+        plan2_json["summary"]["actions"].as_u64().unwrap_or(1),
+        0,
+        "the second plan must be idempotent (I1)"
+    );
+
+    // --- Conflict: edit `hello.txt` on BOTH sides, sync (held), resolve --choose left. ---
+    fs::write(local_dir.join("hello.txt"), b"local-wins").expect("edit local");
+    fs::write(server_root.join("hello.txt"), b"remote-loses").expect("edit served");
+    let sync_conflict = env.run(&["sync", "Live-Sftp", "--json"]);
+    assert!(
+        sync_conflict.status.success(),
+        "conflict sync failed: {}",
+        stderr_of(&sync_conflict)
+    );
+    let conflict_json: Value = serde_json::from_str(stdout_of(&sync_conflict).trim()).unwrap();
+    assert!(
+        conflict_json["plan"]["conflicts"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "the both-edited file must surface a conflict: {conflict_json}"
+    );
+
+    let resolve = env.run(&[
+        "conflicts",
+        "resolve",
+        "Live-Sftp",
+        "hello.txt",
+        "--choose",
+        "left",
+        "--json",
+    ]);
+    assert!(
+        resolve.status.success(),
+        "conflicts resolve failed: {}",
+        stderr_of(&resolve)
+    );
+    // The chosen (left) bytes won on the SFTP side.
+    assert_eq!(
+        fs::read(server_root.join("hello.txt")).ok().as_deref(),
+        Some(&b"local-wins"[..]),
+        "conflicts resolve --choose left must propagate the left bytes to SFTP"
+    );
+
+    server.shutdown();
 }

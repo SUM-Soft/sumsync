@@ -1,15 +1,15 @@
 //! Command handlers for `sumsync-cli`.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use secrecy::SecretString;
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
-    EntryKind, FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode,
-    VersioningPolicy,
+    CaseFoldingMode, EntryKind, FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy,
+    SymlinkPolicy, SyncMode, VersioningPolicy,
 };
 use sumsync_onedrive::{
     GraphClientConfig, OAuthClient, OAuthConfig, OAuthTokenProvider, OneDriveAuthError,
@@ -20,6 +20,10 @@ use sumsync_remote::RemoteProtocol;
 use sumsync_remote::common::{
     RemoteConfigError, RemoteSecretField, remote_secret_key, validate_profile_name,
     validate_remote_base_path, validate_remote_endpoint_url,
+};
+use sumsync_remote::sftp::{
+    KnownHostsPolicy as RemoteKnownHostsPolicy, SftpAuthMethod as RemoteSftpAuthMethod,
+    SftpEndpoint, SftpEndpointConfig, private_key_is_encrypted,
 };
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
@@ -36,8 +40,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::auth_store::{
-    AuthAccountMetadata, PROVIDER_ONEDRIVE, load_accounts, remove_account, resolve_secret_store,
-    try_open_browser, upsert_account,
+    AuthAccountMetadata, PROVIDER_ONEDRIVE, ResolvedSecretStore, load_accounts, remove_account,
+    resolve_secret_store, state_dir_for_db, try_open_browser, upsert_account,
 };
 use crate::cli::{
     AuditArgs, AuthCommand, AuthLoginOnedriveArgs, AuthLoginProvider, AuthLogoutOnedriveArgs,
@@ -51,10 +55,10 @@ use crate::cli::{
 use crate::format::{
     AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
     AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, PlanScanReport, RemoteAddReport,
-    RemoteRemoveReport, RemoteTestReport, SyncReport, endpoint_uri_display, format_audit_report,
-    format_auth_login, format_auth_logout, format_auth_status, format_conflict_list,
-    format_conflict_resolve, format_execution_event, format_job_delete, format_job_list,
-    format_job_show, format_plan_report, format_remote_add, format_remote_list,
+    RemoteProbeReport, RemoteRemoveReport, RemoteTestReport, SyncReport, endpoint_uri_display,
+    format_audit_report, format_auth_login, format_auth_logout, format_auth_status,
+    format_conflict_list, format_conflict_resolve, format_execution_event, format_job_delete,
+    format_job_list, format_job_show, format_plan_report, format_remote_add, format_remote_list,
     format_remote_remove, format_remote_show, format_remote_test, format_sync_outcome,
     format_version_list, format_version_restore, remote_config_summary, summarize_plan,
 };
@@ -1913,21 +1917,45 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
         )));
     }
 
-    let step = match protocol {
-        RemoteProtocol::Sftp => "8b",
-        RemoteProtocol::WebDav => "8c",
-        RemoteProtocol::S3 => "8d",
-        RemoteProtocol::Smb => "8e",
-    };
-    let report = RemoteTestReport {
-        name: record.name.clone(),
-        protocol: record.protocol.clone(),
-        secret_backend: record.secret_backend.clone(),
-        secret_status: "present".to_owned(),
-        missing_secret_fields: Vec::new(),
-        backend_implemented: false,
-        probe: None,
-        message: if profile_stores_secrets(&record) {
+    let (backend_implemented, probe, message) = if protocol == RemoteProtocol::Sftp {
+        // Step 8b: open the SFTP endpoint, run `probe_root()`, and report live connectivity +
+        // probed capabilities. ZERO secrets appear in the report (host keys are public; the
+        // probe payload carries only capability booleans).
+        let resolved = resolve_secret_store(
+            state_db_path,
+            args.vault.as_deref(),
+            args.keyfile.as_deref(),
+        )?;
+        let endpoint = build_sftp_endpoint(state_db_path, &record, None, None, &resolved, None)?;
+        // Fails closed (non-zero exit) with the canonical storage error when the root is
+        // unreachable, host-key verification fails, or the root is missing.
+        endpoint.probe_root().await?;
+        let caps = endpoint.capabilities();
+        let probe = RemoteProbeReport {
+            reachable: true,
+            case_folding: case_folding_label(caps.case_folding).to_owned(),
+            supports_atomic_rename: caps.supports_atomic_rename,
+            preserves_mtime: caps.preserves_mtime,
+            supports_server_side_move: caps.supports_server_side_move,
+            supports_dir_move: caps.supports_dir_move,
+            supports_symlinks: caps.supports_symlinks,
+        };
+        (
+            true,
+            Some(probe),
+            "SFTP backend probed successfully — strict known_hosts verified and capabilities \
+             probed (see the probe payload for case folding, atomic rename, mtime, move, and \
+             symlink support)"
+                .to_owned(),
+        )
+    } else {
+        let step = match protocol {
+            RemoteProtocol::WebDav => "8c",
+            RemoteProtocol::S3 => "8d",
+            RemoteProtocol::Smb => "8e",
+            RemoteProtocol::Sftp => "8b", // unreachable: SFTP is probed above
+        };
+        let message = if profile_stores_secrets(&record) {
             format!(
                 "profile metadata and secrets verified in '{}' — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
                 record.secret_backend,
@@ -1938,7 +1966,18 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 "profile metadata verified (this auth mode stores no secrets) — the {} connectivity probe (probe_root(), capability probing) lands in Step {step} of sumsync-remote",
                 protocol.as_str()
             )
-        },
+        };
+        (false, None, message)
+    };
+    let report = RemoteTestReport {
+        name: record.name.clone(),
+        protocol: record.protocol.clone(),
+        secret_backend: record.secret_backend.clone(),
+        secret_status: "present".to_owned(),
+        missing_secret_fields: Vec::new(),
+        backend_implemented,
+        probe,
+        message,
     };
 
     if args.json {
@@ -2154,21 +2193,26 @@ async fn build_job_endpoints(
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
 
-    // Step 8a: remote NAS/cloud endpoints parse and validate at `job create` time, but their
-    // protocol backends land in Steps 8b–8e (`sumsync-remote`). Fail closed with an actionable
-    // message BEFORE opening any secret store or endpoint connection.
-    if left_cfg.is_remote() || right_cfg.is_remote() {
-        let offending = if left_cfg.is_remote() {
-            left_cfg.display_uri()
-        } else {
-            right_cfg.display_uri()
-        };
-        return Err(CliError::Usage(format!(
-            "remote endpoint '{offending}' is not yet executable: the SFTP/WebDAV/S3/SMB protocol backends land in Steps 8b–8e of sumsync-remote. Manage profiles with `sumsync remote add/list/show/test/remove`; verify profile metadata + secret availability with `sumsync remote test <profile>`."
-        )));
+    // WebDAV / S3 / SMB backends land in Steps 8c–8e. Fail closed with an actionable message
+    // BEFORE opening any secret store or endpoint connection.
+    for cfg in [&left_cfg, &right_cfg] {
+        if matches!(
+            cfg,
+            EndpointConfig::WebDav { .. } | EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. }
+        ) {
+            return Err(CliError::Usage(format!(
+                "remote endpoint '{}' is not yet executable: the WebDAV/S3/SMB protocol backends land in Steps 8c–8e of sumsync-remote. Manage profiles with `sumsync remote add/list/show/test/remove`.",
+                cfg.display_uri()
+            )));
+        }
     }
 
-    if !left_cfg.is_onedrive() && !right_cfg.is_onedrive() {
+    // Pure Local <-> Local jobs need no secret store or account/remote registries.
+    if !left_cfg.is_onedrive()
+        && !right_cfg.is_onedrive()
+        && !left_cfg.is_remote()
+        && !right_cfg.is_remote()
+    {
         let left = left_cfg.build_endpoint("left", &job.job_id, job.config.symlink_policy)?;
         let right = right_cfg.build_endpoint("right", &job.job_id, job.config.symlink_policy)?;
         return Ok(BuiltJobEndpoints {
@@ -2178,40 +2222,48 @@ async fn build_job_endpoints(
         });
     }
 
+    // OneDrive (account + Graph OAuth) or SFTP (remote profile) side(s): resolve the shared
+    // secret store once and build each endpoint.
     let resolved_store = resolve_secret_store(state_db_path, vault_override, keyfile_override)?;
     let accounts = load_accounts(state_db_path)?;
 
     let left = build_single_endpoint(
+        state_db_path,
         "left",
         &left_cfg,
         job,
         &accounts,
-        &resolved_store.store,
+        &resolved_store,
         max_concurrency,
     )?;
     let right = build_single_endpoint(
+        state_db_path,
         "right",
         &right_cfg,
         job,
         &accounts,
-        &resolved_store.store,
+        &resolved_store,
         max_concurrency,
     )?;
 
-    let session_protector = if need_session_protector {
-        let cipher = if let Some(existing) =
-            UploadSessionCipher::load_from_store(resolved_store.store.as_ref()).await?
-        {
-            existing
+    // The upload-session cipher protects OneDrive Graph upload sessions ONLY: Local <-> SFTP
+    // jobs must NEVER touch the `SecretStore` for it (headless Linux without a D-Bus keyring
+    // would fail closed on cipher load/save, issue #108). Gate on a OneDrive side being present.
+    let session_protector =
+        if need_session_protector && (left_cfg.is_onedrive() || right_cfg.is_onedrive()) {
+            let cipher = if let Some(existing) =
+                UploadSessionCipher::load_from_store(resolved_store.store.as_ref()).await?
+            {
+                existing
+            } else {
+                let fresh = UploadSessionCipher::generate().map_err(RunnerError::from)?;
+                fresh.save_to_store(resolved_store.store.as_ref()).await?;
+                fresh
+            };
+            Some(Arc::new(cipher) as Arc<dyn UploadSessionProtector>)
         } else {
-            let fresh = UploadSessionCipher::generate().map_err(RunnerError::from)?;
-            fresh.save_to_store(resolved_store.store.as_ref()).await?;
-            fresh
+            None
         };
-        Some(Arc::new(cipher) as Arc<dyn UploadSessionProtector>)
-    } else {
-        None
-    };
 
     Ok(BuiltJobEndpoints {
         left,
@@ -2221,11 +2273,12 @@ async fn build_job_endpoints(
 }
 
 fn build_single_endpoint(
+    state_db_path: &Path,
     endpoint_id: &str,
     cfg: &EndpointConfig,
     job: &JobRecord,
     accounts: &[AuthAccountMetadata],
-    secret_store: &Arc<dyn sumsync_storage::SecretStore>,
+    resolved_store: &ResolvedSecretStore,
     max_concurrency: Option<usize>,
 ) -> Result<Arc<dyn StorageEndpoint>, CliError> {
     match cfg {
@@ -2267,7 +2320,8 @@ fn build_single_endpoint(
             oauth_cfg.validate()?;
 
             let oauth = OAuthClient::new(oauth_cfg)?;
-            let token_provider = OAuthTokenProvider::new(account, oauth, Arc::clone(secret_store))?;
+            let token_provider =
+                OAuthTokenProvider::new(account, oauth, resolved_store.store.clone())?;
 
             let mut graph_cfg = match std::env::var("SUMSYNC_ONEDRIVE_GRAPH_URL") {
                 Ok(url) if !url.trim().is_empty() => GraphClientConfig::with_base_url(url.trim()),
@@ -2289,12 +2343,118 @@ fn build_single_endpoint(
             let endpoint = OneDriveEndpoint::new(od_cfg, Arc::new(token_provider))?;
             Ok(Arc::new(endpoint))
         }
-        EndpointConfig::Sftp { .. }
-        | EndpointConfig::WebDav { .. }
-        | EndpointConfig::S3 { .. }
-        | EndpointConfig::Smb { .. } => Err(CliError::Usage(
-            "remote NAS/cloud endpoints are not yet executable: the protocol backends land in Steps 8b–8e of sumsync-remote".to_owned(),
-        )),
+        EndpointConfig::Sftp {
+            profile,
+            root_path,
+        } => {
+            let record =
+                find_remote(state_db_path, profile)?.ok_or_else(|| remote_not_found_error(profile))?;
+            let endpoint = build_sftp_endpoint(
+                state_db_path,
+                &record,
+                root_path.clone(),
+                Some(job),
+                resolved_store,
+                max_concurrency,
+            )?;
+            Ok(Arc::new(endpoint))
+        }
+        EndpointConfig::WebDav { .. } | EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. } => {
+            Err(CliError::Usage(
+                "remote NAS/cloud endpoints are not yet executable: the WebDAV/S3/SMB protocol backends land in Steps 8c–8e of sumsync-remote".to_owned(),
+            ))
+        }
+    }
+}
+
+/// Builds a live [`SftpEndpoint`] for a persisted `sftp` remote profile record, mapping the
+/// non-secret `remotes.json` wire metadata onto the library configuration and resolving the
+/// profile's secrets through the active `SecretStore` (`docs/specs/remote.md` §8.2.2, §8.4.1).
+///
+/// `job == None` is used by `remote test` (no job id / symlink policy); `job == Some(_)` wires the
+/// job id + symlink policy for `plan` / `sync` / `conflicts resolve` / `versions`.
+fn build_sftp_endpoint(
+    state_db_path: &Path,
+    record: &RemoteProfileRecord,
+    root_path: Option<RelPath>,
+    job: Option<&JobRecord>,
+    resolved_store: &ResolvedSecretStore,
+    max_concurrency: Option<usize>,
+) -> Result<SftpEndpoint, CliError> {
+    let RemoteConfig::Sftp(sftp_cfg) = &record.config else {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' is not an sftp profile",
+            record.name
+        )));
+    };
+    let auth_method = match sftp_cfg.auth_method {
+        SftpAuthMethod::KeyFile => RemoteSftpAuthMethod::KeyFile,
+        SftpAuthMethod::SshAgent => RemoteSftpAuthMethod::SshAgent,
+        SftpAuthMethod::Password => RemoteSftpAuthMethod::Password,
+    };
+    // Fail closed when the resolved backend differs from the one recorded at add time (e.g. an
+    // `encrypted-vault` profile unlocked without its keyfile would silently query the keyring).
+    // SECRETLESS auth NEVER touches the `SecretStore`, so a backend mismatch is irrelevant and
+    // must not break headless secretless usage (issue #108): SSH-agent auth and UNENCRYPTED key
+    // files store no secrets. Only password auth and encrypted key files (whose passphrase is
+    // fetched from the store at connect time) require the resolved backend to match the recorded
+    // one. An unreadable/unparseable key fails closed INTO the backend check (the connect-time
+    // key error still surfaces with full context afterwards).
+    let needs_secret_store = match sftp_cfg.auth_method {
+        SftpAuthMethod::Password => true,
+        SftpAuthMethod::SshAgent => false,
+        SftpAuthMethod::KeyFile => match sftp_cfg.private_key_path.as_deref() {
+            Some(key_path) => private_key_is_encrypted(Path::new(key_path)).unwrap_or(true),
+            None => true,
+        },
+    };
+    if needs_secret_store {
+        ensure_secret_backend_matches(record, resolved_store.backend_name)?;
+    }
+    let known_hosts_policy = match sftp_cfg.known_hosts_policy {
+        KnownHostsPolicy::Strict => RemoteKnownHostsPolicy::Strict,
+        KnownHostsPolicy::AcceptNew => RemoteKnownHostsPolicy::AcceptNew,
+    };
+    let known_hosts_path = sftp_cfg.known_hosts_path.as_deref().map_or_else(
+        || state_dir_for_db(state_db_path).join("known_hosts"),
+        PathBuf::from,
+    );
+
+    let config = SftpEndpointConfig {
+        profile_name: record.name.clone(),
+        host: sftp_cfg.host.clone(),
+        port: sftp_cfg.port,
+        username: sftp_cfg.username.clone(),
+        base_path: sftp_cfg.base_path.clone(),
+        root_path,
+        auth_method,
+        private_key_path: sftp_cfg.private_key_path.as_deref().map(PathBuf::from),
+        known_hosts_policy,
+        known_hosts_path,
+        secret_store: resolved_store.store.clone(),
+    };
+
+    let mut endpoint = SftpEndpoint::new(record.name.clone(), config)?;
+    if let Some(max_concurrency) = max_concurrency {
+        endpoint = endpoint.with_max_concurrency(max_concurrency);
+    }
+    let (job_id, symlink_policy) = match job {
+        Some(job) => (job.job_id.as_str(), job.config.symlink_policy),
+        None => ("remote-test", SymlinkPolicy::Skip),
+    };
+    endpoint = endpoint
+        .with_job_id(job_id)
+        .with_symlink_policy(symlink_policy);
+    Ok(endpoint)
+}
+
+/// Renders a [`CaseFoldingMode`] as the stable `snake_case` label used in `remote test --json`
+/// probe payloads.
+fn case_folding_label(mode: CaseFoldingMode) -> &'static str {
+    match mode {
+        CaseFoldingMode::None => "none",
+        CaseFoldingMode::UnicodeSimple => "unicode_simple",
+        CaseFoldingMode::UnicodeFull => "unicode_full",
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "sumsync-remote"
-description = "Pure-Rust NAS & cloud backend foundation for SumSync: shared profile/URI validation, dynamic case-sensitivity probing, NFC collision helpers, and canonical remote error classification (SFTP/WebDAV/S3/SMB backends land in Steps 8b-8e)"
+description = "Pure-Rust NAS & cloud backends for SumSync: shared profile/URI validation, dynamic case-sensitivity probing, NFC collision helpers, canonical remote error classification, and the Step 8b pure-Rust SFTP backend (russh 0.55 + russh-sftp 3.0; WebDAV/S3/SMB backends land in Steps 8c-8e)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,14 +10,20 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
+russh = { version = "0.55", default-features = false, features = ["ring", "rsa"] }
+russh-sftp = "3.0"
+secrecy.workspace = true
 sumsync-model = { path = "../sumsync-model" }
 sumsync-storage = { path = "../sumsync-storage" }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+zeroize.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
 
 [lints]
 workspace = true
