@@ -322,26 +322,34 @@ async fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<ServerState>>,
 ) -> std::io::Result<()> {
+    let mut pending = Vec::new();
     loop {
-        let Some(req) = read_http_request(&mut stream).await? else {
+        let Some(req) = read_http_request(&mut stream, &mut pending).await? else {
             return Ok(());
         };
+        let is_head = req.method.eq_ignore_ascii_case("HEAD");
         let keep_alive = req
             .headers
             .get("connection")
             .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
         let resp = dispatch_request(&req, &state).await;
-        write_http_response(&mut stream, resp, keep_alive).await?;
+        write_http_response(&mut stream, resp, keep_alive, is_head).await?;
         if !keep_alive {
             return Ok(());
         }
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpReq>> {
-    let mut header_buf = Vec::with_capacity(1024);
+async fn read_http_request(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+) -> std::io::Result<Option<HttpReq>> {
+    let mut header_buf = std::mem::take(pending);
     let mut tmp = [0u8; 4096];
     let header_end = loop {
+        if let Some(pos) = find_header_end(&header_buf) {
+            break pos;
+        }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
             if header_buf.is_empty() {
@@ -353,9 +361,6 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
             ));
         }
         header_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_header_end(&header_buf) {
-            break pos;
-        }
     };
 
     let header_bytes = &header_buf[..header_end];
@@ -389,7 +394,9 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     if is_chunked {
-        body = read_chunked_body(stream, body).await?;
+        let (decoded, leftover) = read_chunked_body(stream, body).await?;
+        body = decoded;
+        *pending = leftover;
     } else if let Some(len) = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
@@ -400,7 +407,11 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
             stream.read_exact(&mut rest).await?;
             body.extend_from_slice(&rest);
         }
-        body.truncate(len);
+        *pending = body.split_off(len);
+    } else {
+        // Requests without `Content-Length` or `Transfer-Encoding: chunked` have no body;
+        // preserve any already-buffered bytes from a pipelined subsequent request.
+        *pending = std::mem::take(&mut body);
     }
 
     Ok(Some(HttpReq {
@@ -412,14 +423,17 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
     }))
 }
 
-async fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+async fn read_chunked_body(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
         while !buf.windows(2).any(|w| w == b"\r\n") {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                return Ok(out);
+                return Ok((out, buf));
             }
             buf.extend_from_slice(&tmp[..n]);
         }
@@ -429,13 +443,28 @@ async fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> std::io:
             .unwrap_or(0);
         buf.drain(..line_end + 2);
         if size == 0 {
-            return Ok(out);
+            // Drain optional trailer header lines and the final `\r\n` terminator (RFC 9112 §7.1)
+            // so the next request on the same keep-alive connection stays cleanly aligned.
+            loop {
+                while !buf.windows(2).any(|w| w == b"\r\n") {
+                    let n = stream.read(&mut tmp).await?;
+                    if n == 0 {
+                        return Ok((out, buf));
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let trailer_end = buf.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
+                buf.drain(..trailer_end + 2);
+                if trailer_end == 0 {
+                    return Ok((out, buf));
+                }
+            }
         }
         while buf.len() < size + 2 {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 out.extend_from_slice(&buf[..buf.len().min(size)]);
-                return Ok(out);
+                return Ok((out, Vec::new()));
             }
             buf.extend_from_slice(&tmp[..n]);
         }
@@ -490,6 +519,7 @@ async fn write_http_response(
     stream: &mut TcpStream,
     resp: HttpResp,
     keep_alive: bool,
+    is_head: bool,
 ) -> std::io::Result<()> {
     let has_content_length = resp
         .headers
@@ -503,11 +533,13 @@ async fn write_http_response(
             if keep_alive { "keep-alive" } else { "close" }
         )
     } else {
+        // Error/empty responses to HEAD carry Content-Length: 0 and zero wire body bytes.
+        let body_len = if is_head { 0 } else { resp.body.len() };
         format!(
             "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
             resp.status,
             resp.reason,
-            resp.body.len(),
+            body_len,
             if keep_alive { "keep-alive" } else { "close" }
         )
     };
@@ -519,7 +551,8 @@ async fn write_http_response(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
-    if !resp.body.is_empty() {
+    // Per RFC 9110 §9.3.2, responses to HEAD MUST NEVER transmit a message body on the wire.
+    if !is_head && !resp.body.is_empty() {
         stream.write_all(&resp.body).await?;
     }
     stream.flush().await
@@ -1141,4 +1174,106 @@ fn format_http_date(secs: u64) -> String {
     let (year, month, day) = civil_from_days(days.cast_signed());
     let mon = MONTHS[(month - 1) as usize];
     format!("{dow}, {day:02} {mon} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_one_raw_response(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        is_head: bool,
+    ) -> (String, Vec<u8>) {
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_header_end(buf) {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).await.expect("read response header");
+            assert!(n > 0, "unexpected EOF waiting for HTTP response headers");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        buf.drain(..header_end + 4);
+        if is_head {
+            return (header_text, Vec::new());
+        }
+        let content_len = header_text
+            .split("\r\n")
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < content_len {
+            let n = stream.read(&mut tmp).await.expect("read response body");
+            assert!(n > 0, "unexpected EOF waiting for HTTP response body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf.drain(..content_len).collect();
+        (header_text, body)
+    }
+
+    #[tokio::test]
+    async fn head_404_and_chunked_put_preserve_keep_alive_framing() {
+        let srv = TestS3Server::start(MockS3Config::default()).await;
+        let mut stream = TcpStream::connect(srv.addr).await.expect("connect");
+        let mut buf = Vec::new();
+
+        // 1. HEAD missing key (404) followed immediately by GET ListObjectsV2 on the SAME socket.
+        stream
+            .write_all(
+                b"HEAD /test-bucket/does-not-exist HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                  GET /test-bucket?list-type=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("send HEAD + GET");
+        stream.flush().await.expect("flush");
+
+        let (head_headers, _) = read_one_raw_response(&mut stream, &mut buf, true).await;
+        assert!(
+            head_headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "unexpected HEAD headers: {head_headers:?}"
+        );
+        assert!(
+            head_headers.contains("Content-Length: 0\r\n"),
+            "HEAD 404 must report Content-Length: 0: {head_headers:?}"
+        );
+
+        let (get_headers, get_body) = read_one_raw_response(&mut stream, &mut buf, false).await;
+        assert!(
+            get_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "keep-alive GET after HEAD 404 was corrupted: {get_headers:?}"
+        );
+        assert!(String::from_utf8_lossy(&get_body).contains("<ListBucketResult"));
+
+        // 2. Chunked PUT with trailer + terminating CRLF followed by GET on the SAME socket.
+        let mut stream2 = TcpStream::connect(srv.addr).await.expect("connect2");
+        let mut buf2 = Vec::new();
+        stream2
+            .write_all(
+                b"PUT /test-bucket/chunked.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n\
+                  GET /test-bucket/chunked.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("send chunked PUT + GET");
+        stream2.flush().await.expect("flush2");
+
+        let (put_headers, _) = read_one_raw_response(&mut stream2, &mut buf2, false).await;
+        assert!(
+            put_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected PUT headers: {put_headers:?}"
+        );
+        let (get2_headers, get2_body) = read_one_raw_response(&mut stream2, &mut buf2, false).await;
+        assert!(
+            get2_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "keep-alive GET after chunked PUT was corrupted: {get2_headers:?}"
+        );
+        assert_eq!(get2_body, b"hello world");
+    }
 }
