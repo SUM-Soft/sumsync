@@ -671,6 +671,195 @@ async fn i3_s3_replace_subtree_mid_loop_crash_recovers_via_startup_reconciliatio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
+async fn i3_s3_replace_subtree_mid_loop_crash_converges_after_60s_mtime_and_etag_shift() {
+    let state_dir = TempDir::new("i3-shift-state");
+    let local = TempDir::new("i3-shift-local");
+    fs::create_dir_all(local.join("project")).unwrap();
+    fs::write(local.join("project/a.txt"), b"alpha").unwrap();
+    fs::write(local.join("project/b.txt"), b"beta").unwrap();
+
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let (state, job) = open_job(
+        &state_dir,
+        local.path(),
+        "s3-i3-shift",
+        job_config(VersioningPolicy::MoveToTrashFolder {
+            folder_name: ".sumsync-versions".to_owned(),
+            retention_days: 30,
+        }),
+    );
+    let left_ep = build_local_ep(local.path(), &job);
+    let right_ep: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&srv, "s3-i3-shift", &job.job_id).await;
+
+    let r1 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(1),
+    )
+    .await
+    .expect("baseline sync succeeds");
+    assert_eq!(r1.run.status, RunStatus::Completed);
+
+    // Replace `project/` dir with file `project` on Left.
+    fs::remove_dir_all(local.join("project")).unwrap();
+    fs::write(local.join("project"), b"replacement-file").unwrap();
+
+    // Advance mock S3 server clock by 60s so `move_entry_if_unchanged` (CopyObject+DeleteObject)
+    // rotates BOTH server Last-Modified (+60s) and ETag during mid-loop crash & restore!
+    let crash_run_id = "crash-s3-shift";
+    let crash_op_id = "op-replace-shift";
+    let grp = "grp-replace-shift".to_owned();
+    let crash_started_ms: i64 = 1_767_225_600_000;
+    let a_backup =
+        format!(".sumsync-versions/2026-01-01_00-00-00_{crash_run_id}/{crash_op_id}/project/a.txt");
+    let b_backup =
+        format!(".sumsync-versions/2026-01-01_00-00-00_{crash_run_id}/{crash_op_id}/project/b.txt");
+    srv.advance_clock_secs(60).await;
+    for (orig, bak) in [("project/a.txt", a_backup), ("project/b.txt", b_backup)] {
+        let entry = right_ep
+            .stat(&rel(orig))
+            .await
+            .unwrap()
+            .expect("leaf exists");
+        right_ep
+            .move_entry_if_unchanged(
+                &rel(orig),
+                &rel(&bak),
+                &ExpectedEntryState::from_entry(&entry),
+                &ExpectedEntryState::absent(),
+            )
+            .await
+            .expect("simulate mid-loop version move");
+    }
+    // Advance another 60s before recovery restores `project/b.txt` (and `project/a.txt`).
+    srv.advance_clock_secs(60).await;
+
+    {
+        let mut guard = state.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "s3-shift-seed", 60_000, crash_started_ms)
+            .expect("acquire seed lease");
+        guard
+            .start_sync_run(&lease, crash_run_id, RunStatus::Running, crash_started_ms)
+            .expect("start interrupted run");
+        guard
+            .insert_journal_entries(
+                &lease,
+                &[
+                    NewJournalEntry {
+                        run_id: crash_run_id.to_owned(),
+                        op_index: 0,
+                        op_id: crash_op_id.to_owned(),
+                        action_group_id: Some(grp.clone()),
+                        resumed_from_op_id: None,
+                        rel_path: rel("project"),
+                        action: Action::ReplaceSubtree {
+                            target_side: Side::Right,
+                            path: rel("project"),
+                            descendants_deepest_first: vec![
+                                (rel("project/a.txt"), EntryKind::File),
+                                (rel("project/b.txt"), EntryKind::File),
+                            ],
+                            replacement_kind: EntryKind::File,
+                            action_group_id: grp.clone(),
+                        },
+                        status: JournalStatus::InProgress,
+                        source_pre_state: None,
+                        target_pre_state: Some(ExpectedEntryState {
+                            exists: true,
+                            kind: Some(EntryKind::Directory),
+                            size: None,
+                            mtime_ms: None,
+                            file_id: None,
+                            etag: None,
+                            ctag: None,
+                        }),
+                        expected_size: None,
+                        expected_hash: None,
+                        upload_session_url_enc: None,
+                        session_expires_ms: None,
+                        bytes_transferred: 0,
+                        total_bytes: 0,
+                        last_error: Some("simulated crash 120s before recovery".to_owned()),
+                        updated_at_ms: crash_started_ms,
+                    },
+                    NewJournalEntry {
+                        run_id: crash_run_id.to_owned(),
+                        op_index: 1,
+                        op_id: "op-copy-shift".to_owned(),
+                        action_group_id: Some(grp.clone()),
+                        resumed_from_op_id: None,
+                        rel_path: rel("project"),
+                        action: Action::Copy {
+                            from: Side::Left,
+                            to: Side::Right,
+                            path: rel("project"),
+                            expected_target: ExpectedEntryState::absent(),
+                            action_group_id: Some(grp),
+                        },
+                        status: JournalStatus::Pending,
+                        source_pre_state: None,
+                        target_pre_state: None,
+                        expected_size: Some(16),
+                        expected_hash: None,
+                        upload_session_url_enc: None,
+                        session_expires_ms: None,
+                        bytes_transferred: 0,
+                        total_bytes: 16,
+                        last_error: None,
+                        updated_at_ms: crash_started_ms,
+                    },
+                ],
+            )
+            .expect("insert interrupted ReplaceSubtree journal rows");
+    }
+
+    let r2 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(1),
+    )
+    .await
+    .expect("recovery sync succeeds");
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert_eq!(
+        r2.run.counters.conflicts_count, 0,
+        "I3 violation: refreshed baseline metadata must prevent false conflict after 120s S3 shift"
+    );
+    assert_eq!(
+        srv.read_object("project").await.as_deref(),
+        Some(&b"replacement-file"[..]),
+        "project must converge to replacement-file after S3 ReplaceSubtree recovery"
+    );
+    assert!(srv.read_object("project/a.txt").await.is_none());
+    assert!(srv.read_object("project/b.txt").await.is_none());
+
+    let plan_store = StateStore::open(state_dir.join("state.db")).unwrap();
+    let replan = plan_job_with_endpoints(
+        &plan_store,
+        &job,
+        left_ep.as_ref(),
+        right_ep.as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .expect("replan");
+    assert_eq!(replan.diff_plan.actions, [] as [Action; 0]);
+    assert_eq!(
+        replan.diff_plan.conflicts,
+        [] as [sumsync_model::Conflict; 0]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn i3_i11_s3_markerless_virtual_dir_delete_and_replace_subtree() {
     let state_dir = TempDir::new("markerless-state");
     let local = TempDir::new("markerless-local");
