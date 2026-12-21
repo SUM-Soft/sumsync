@@ -1714,8 +1714,12 @@ async fn regression_r2_no_write_cleanup_or_rollback_mutations_after_active_sqlit
             0,
             "inject_point={inject_point:?}: must not invoke write_stream, cleanup_temp_files, or rollback mutations after active SQLite lease detected (I12)"
         );
-        // Victim remains safely preserved in `.sumsync-versions` without mutating `doc.txt`!
-        assert!(inner.stat(&rp("doc.txt")).await.unwrap().is_none());
+        // Issue #131: on atomic endpoints, `versions restore --overwrite` backs up by copy and
+        // NEVER vacates `doc.txt` — original live bytes remain intact at `doc.txt`.
+        assert_eq!(
+            read_endpoint_bytes(inner.as_ref(), &rp("doc.txt")).await,
+            b"live-v2"
+        );
     }
 }
 

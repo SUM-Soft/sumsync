@@ -4,12 +4,13 @@
 //! Preserved entries are stored at:
 //! `<version_root>/<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>`
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 use sumsync_model::policy::DEFAULT_VERSIONS_FOLDER;
 use sumsync_model::{ExpectedEntryState, RelPath, VersioningPolicy};
-use sumsync_storage::StorageEndpoint;
+use sumsync_storage::{LocalEndpoint, StorageEndpoint};
 
 use crate::error::RunnerError;
 
@@ -143,21 +144,44 @@ where
 /// Prunes expired run-snapshot directories inside `<local_root>/<folder_name>` whose
 /// `YYYY-MM-DD_HH-MM-SS_` timestamp is strictly older than `now_ms - retention_days`.
 ///
-/// Enforces strict symlink containment (refusing to traverse or delete if `<folder_name>` itself
-/// or any bucket entry is a symlink) and uses canonical extended-length paths (`\\?\` on Windows)
-/// so deeply nested versioned subtrees (>260 chars) prune cleanly.
+/// Safety guarantees (issue #131, Invariants I2/I3/I12):
+/// - NFC-normalizes `folder_name` (and rejects non-single-segment / invalid names).
+/// - Wraps `local_root` (and derived version paths) with [`LocalEndpoint::to_extended_path`]
+///   so Windows roots exceeding 260 characters canonicalize and prune cleanly.
+/// - Skips any bucket whose `run_id` is in `protected_run_ids` (non-terminal journal runs:
+///   `pending`, `in_progress`, `reconcile_required`, `resumable`, plus the current run).
+/// - Invokes `check_active` (lease + cancellation verification) before each bucket removal.
+/// - Enforces strict symlink/reparse-point containment (refusing to traverse or delete if
+///   `<folder_name>` itself or any bucket entry is a symlink or NTFS junction).
 ///
 /// Per `docs/specs/runner.md` §8.4, this MUST be invoked ONLY after a sync finishes with
 /// `RunStatus::Completed` and zero errors.
-pub(crate) fn prune_local_version_root(
+pub(crate) fn prune_local_version_root<F>(
     local_root: &Path,
     folder_name: &str,
     retention_days: u32,
     now_ms: i64,
-) -> Result<usize, RunnerError> {
-    // Canonicalize `local_root` so Windows paths receive the `\\?\` extended-length prefix.
-    let canonical_root = match fs::canonicalize(local_root) {
-        Ok(p) => p,
+    protected_run_ids: &HashSet<String>,
+    check_active: F,
+) -> Result<usize, RunnerError>
+where
+    F: Fn() -> Result<(), RunnerError>,
+{
+    if folder_name.is_empty()
+        || folder_name == "."
+        || folder_name == ".."
+        || folder_name.contains(['/', '\\', '\0'])
+    {
+        return Err(RunnerError::InvalidFlags(format!(
+            "invalid version folder name '{folder_name}'"
+        )));
+    }
+    let nfc_folder = RelPath::from_segments([folder_name])?.as_str().to_owned();
+
+    // Wrap `local_root` with `\\?\` on Windows BEFORE canonicalizing so >260-char roots succeed.
+    let extended_root = LocalEndpoint::to_extended_path(local_root);
+    let canonical_root = match fs::canonicalize(&extended_root) {
+        Ok(p) => LocalEndpoint::to_extended_path(&p),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(source) => {
             return Err(RunnerError::Io {
@@ -167,7 +191,7 @@ pub(crate) fn prune_local_version_root(
         }
     };
 
-    let version_root = canonical_root.join(folder_name);
+    let version_root = LocalEndpoint::to_extended_path(&canonical_root.join(&nfc_folder));
     let root_meta = match fs::symlink_metadata(&version_root) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -183,8 +207,9 @@ pub(crate) fn prune_local_version_root(
     if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
         return Ok(0);
     }
-    let canonical_version_root =
-        fs::canonicalize(&version_root).map_err(|source| RunnerError::Io {
+    let canonical_version_root = fs::canonicalize(&version_root)
+        .map(|p| LocalEndpoint::to_extended_path(&p))
+        .map_err(|source| RunnerError::Io {
             path: version_root.clone(),
             source,
         })?;
@@ -210,11 +235,15 @@ pub(crate) fn prune_local_version_root(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(bucket_ts_ms) = parse_run_bucket_timestamp_ms(name_str) else {
+        let Some((_ts_str, bucket_ts_ms, bucket_run_id)) = parse_run_bucket(name_str) else {
             continue;
         };
+        if protected_run_ids.contains(bucket_run_id) {
+            continue;
+        }
         if bucket_ts_ms < cutoff_ms {
-            let bucket_path = entry.path();
+            check_active()?;
+            let bucket_path = LocalEndpoint::to_extended_path(&entry.path());
             let bucket_meta = match fs::symlink_metadata(&bucket_path) {
                 Ok(m) => m,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -392,5 +421,88 @@ mod tests {
         assert_eq!(parse_run_bucket("2025-12-06_13-02-03_"), None);
         assert_eq!(parse_run_bucket("2025-12-06_13-02-03_.."), None);
         assert_eq!(parse_run_bucket("2025-12-06_13-02-03_a/b"), None);
+    }
+
+    #[test]
+    fn prune_preserves_protected_runs_respects_cancel_and_nfc_folder_name() {
+        let base = std::env::temp_dir().join(format!("sumsync-prune-131-{}", uuid::Uuid::new_v4()));
+        let nfc_folder = "caf\u{00e9}-versions";
+        let decomposed_folder = "cafe\u{0301}-versions";
+        let vroot = base.join(nfc_folder);
+        fs::create_dir_all(&vroot).unwrap();
+
+        let expired_prefix = "2020-01-01_00-00-00";
+        let old_unprotected = vroot.join(format!("{expired_prefix}_old-done"));
+        let old_resumable = vroot.join(format!("{expired_prefix}_old-resumable"));
+        let old_reconcile = vroot.join(format!("{expired_prefix}_old-reconcile"));
+        let old_current = vroot.join(format!("{expired_prefix}_current-run"));
+        for dir in [
+            &old_unprotected,
+            &old_resumable,
+            &old_reconcile,
+            &old_current,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("file.txt"), b"keep").unwrap();
+        }
+
+        let protected: HashSet<String> = ["old-resumable", "old-reconcile", "current-run"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let now_ms = 1_765_000_000_000_i64; // 2025-12-06
+        let pruned =
+            prune_local_version_root(&base, decomposed_folder, 30, now_ms, &protected, || Ok(()))
+                .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(!old_unprotected.exists());
+        assert!(old_resumable.exists());
+        assert!(old_reconcile.exists());
+        assert!(old_current.exists());
+
+        // Verify cancellation callback aborts before deleting additional expired buckets.
+        let cancel_target = vroot.join(format!("{expired_prefix}_cancel-me"));
+        fs::create_dir_all(&cancel_target).unwrap();
+        let res = prune_local_version_root(&base, nfc_folder, 30, now_ms, &protected, || {
+            Err(RunnerError::Cancelled)
+        });
+        assert!(matches!(res, Err(RunnerError::Cancelled)));
+        assert!(cancel_target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prune_handles_windows_long_root_over_260_chars() {
+        let base = std::env::temp_dir().join(format!("sumsync-lp-{}", uuid::Uuid::new_v4()));
+        let seg = "long_segment_name_0123456789_0123456789";
+        let mut deep_root = base.clone();
+        while deep_root.as_os_str().len() < 280 {
+            deep_root = deep_root.join(seg);
+        }
+        let ext_deep = LocalEndpoint::to_extended_path(&deep_root);
+        let expired_bucket = ext_deep
+            .join(DEFAULT_VERSIONS_FOLDER)
+            .join("2020-01-01_00-00-00_expired-run");
+        fs::create_dir_all(&expired_bucket).unwrap();
+        fs::write(expired_bucket.join("old.txt"), b"expired").unwrap();
+
+        let protected = HashSet::new();
+        let now_ms = 1_765_000_000_000_i64;
+        // Pass the raw (non-extended) >260-char path to verify `to_extended_path` wrapping.
+        let pruned = prune_local_version_root(
+            &deep_root,
+            DEFAULT_VERSIONS_FOLDER,
+            30,
+            now_ms,
+            &protected,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(!expired_bucket.exists());
+
+        let _ = fs::remove_dir_all(LocalEndpoint::to_extended_path(&base));
     }
 }

@@ -47,6 +47,7 @@ use sumsync_storage::{
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
@@ -713,30 +714,47 @@ impl<'a> ReconcileCtx<'a> {
         target_now: Option<&FileEntry>,
         prior_ver: Option<&ActiveVersioning>,
     ) -> Result<(), RunnerError> {
-        let restored = self
+        let restore_outcome = self
             .restore_non_atomic_backup(to, prior_ver, &op.op_id, path, target_now)
             .await?;
         self.cleanup_op_temp(to, &op.op_id).await?;
-        if restored {
-            self.transition_op(
-                &op.op_id,
-                JournalStatus::Aborted,
-                Some(
-                    "reconciled Case C: restored non-atomic overwrite backup from versions folder",
-                ),
-            )?;
-            self.outcome.aborted += 1;
-        } else {
-            let msg = "reconciled Case C: non-atomic overwrite interrupted mid-write with no version backup (PermanentDelete + allow_non_atomic_overwrite); target and baseline left untouched";
-            self.transition_op(&op.op_id, JournalStatus::Failed, Some(msg))?;
-            self.push_recovery_audit(
-                op,
-                AuditOutcome::Failed,
-                "startup_reconciliation:case_c_unrecoverable_overwrite",
-                "case_c_non_atomic_overwrite_no_backup",
-                msg,
-            );
-            self.outcome.failed += 1;
+        match restore_outcome {
+            CaseCRestoreOutcome::Restored => {
+                self.transition_op(
+                    &op.op_id,
+                    JournalStatus::Aborted,
+                    Some(
+                        "reconciled Case C: restored non-atomic overwrite backup from versions folder",
+                    ),
+                )?;
+                self.outcome.aborted += 1;
+            }
+            CaseCRestoreOutcome::RestoredPreservingTarget { preserved_path } => {
+                let msg = format!(
+                    "reconciled Case C: preserved unrecognized target '{path}' at '{preserved_path}' before restoring backup from versions folder"
+                );
+                self.transition_op(&op.op_id, JournalStatus::Aborted, Some(&msg))?;
+                self.push_recovery_audit(
+                    op,
+                    AuditOutcome::Conflict,
+                    "startup_reconciliation:case_c_preserved_target",
+                    "case_c_preserved_unrecognized_target",
+                    &msg,
+                );
+                self.outcome.aborted += 1;
+            }
+            CaseCRestoreOutcome::NotRestored => {
+                let msg = "reconciled Case C: non-atomic overwrite interrupted mid-write with no version backup (PermanentDelete + allow_non_atomic_overwrite); target and baseline left untouched";
+                self.transition_op(&op.op_id, JournalStatus::Failed, Some(msg))?;
+                self.push_recovery_audit(
+                    op,
+                    AuditOutcome::Failed,
+                    "startup_reconciliation:case_c_unrecoverable_overwrite",
+                    "case_c_non_atomic_overwrite_no_backup",
+                    msg,
+                );
+                self.outcome.failed += 1;
+            }
         }
         Ok(())
     }
@@ -762,7 +780,18 @@ impl<'a> ReconcileCtx<'a> {
             let case_temp = case_temp_path(from, self.job8, &op.op_id)?;
             if let Some(temp_entry) = ep.stat(&case_temp).await? {
                 let dst_now = ep.stat(to).await?;
-                if dst_now.is_none() && entry_matches_moved_source(&temp_entry, expected_source) {
+                if dst_now.is_none()
+                    && self
+                        .verify_moved_entry_matches_source(
+                            side,
+                            op,
+                            from,
+                            &case_temp,
+                            &temp_entry,
+                            expected_source,
+                        )
+                        .await?
+                {
                     // Complete safe rename -> advances to Case A below!
                     self.verify_lease()?;
                     let temp_exp = ExpectedEntryState::from_entry(&temp_entry);
@@ -825,7 +854,18 @@ impl<'a> ReconcileCtx<'a> {
         if is_swap_temp_path(from) {
             if let Some(swap_entry) = ep.stat(from).await? {
                 let dst_now = ep.stat(to).await?;
-                if dst_now.is_none() && entry_matches_moved_source(&swap_entry, expected_source) {
+                if dst_now.is_none()
+                    && self
+                        .verify_moved_entry_matches_source(
+                            side,
+                            op,
+                            from,
+                            from,
+                            &swap_entry,
+                            expected_source,
+                        )
+                        .await?
+                {
                     self.verify_lease()?;
                     let swap_exp = ExpectedEntryState::from_entry(&swap_entry);
                     match ep
@@ -878,12 +918,60 @@ impl<'a> ReconcileCtx<'a> {
             return Ok(());
         }
 
-        // Case A: Source is absent AND destination exists matching `expected_source`.
-        let src_now = ep.stat(from).await?;
+        // Case A: Source is absent AND destination exists matching `expected_source`
+        // (relaxing `mtime_ms` with content-hash verification on `!preserves_mtime` endpoints).
+        // Also reconcile half-completed non-atomic file moves (e.g., S3 `CopyObject` succeeded
+        // before `DeleteObject` crashed/failed) when `src_now` still matches `expected_source`
+        // and `dst_now` is verified content-equivalent (`Blake3`) to `src_now`.
+        let mut src_now = ep.stat(from).await?;
         let dst_now = ep.stat(to).await?;
+        let mut verified_half_move = false;
+
+        if from != to
+            && kind == EntryKind::File
+            && !caps.supports_dir_move
+            && !expected_target.exists
+            && let (Some(src_entry), Some(dst_entry)) = (src_now.as_ref(), dst_now.as_ref())
+            && entry_matches_pre_state(src_entry, expected_source)
+            && entry_matches_moved_source_mode(dst_entry, expected_source, caps.preserves_mtime)
+        {
+            let src_hash = compute_entry_hash(ep, from, HashAlgorithm::Blake3, self.cancel).await?;
+            let dst_hash = compute_entry_hash(ep, to, HashAlgorithm::Blake3, self.cancel).await?;
+            if src_hash == dst_hash {
+                self.verify_lease()?;
+                let src_exp = ExpectedEntryState::from_entry(src_entry);
+                match ep.delete_entry_if_unchanged(from, &src_exp).await {
+                    Ok(()) => {
+                        debug!(
+                            op_id = %op.op_id,
+                            from = %from,
+                            to = %to,
+                            "reconciled half-completed non-atomic move by deleting verified duplicate source"
+                        );
+                        src_now = None;
+                        verified_half_move = true;
+                    }
+                    Err(StorageError::PreconditionFailed { .. }) => {
+                        // Source mutated concurrently; fall through to Case B without reconciling.
+                    }
+                    Err(err) => return Err(RunnerError::Storage(err)),
+                }
+            }
+        }
+
         if src_now.is_none()
             && let Some(ref dst_entry) = dst_now
-            && entry_matches_moved_source(dst_entry, expected_source)
+            && (verified_half_move
+                || self
+                    .verify_moved_entry_matches_source(
+                        side,
+                        op,
+                        from,
+                        to,
+                        dst_entry,
+                        expected_source,
+                    )
+                    .await?)
         {
             let empty_swaps = HashSet::new();
             let mutations = self
@@ -1085,7 +1173,16 @@ impl<'a> ReconcileCtx<'a> {
             if let Some(swap_entry) = ep.stat(swap_path).await? {
                 let dst_now = ep.stat(final_dest).await?;
                 if dst_now.is_none()
-                    && entry_matches_moved_source(&swap_entry, leg2_expected_source)
+                    && self
+                        .verify_moved_entry_matches_source(
+                            *side,
+                            leg2,
+                            orig_from,
+                            swap_path,
+                            &swap_entry,
+                            leg2_expected_source,
+                        )
+                        .await?
                 {
                     self.verify_lease()?;
                     let swap_exp = ExpectedEntryState::from_entry(&swap_entry);
@@ -1117,7 +1214,16 @@ impl<'a> ReconcileCtx<'a> {
             let dst_now = ep.stat(final_dest).await?;
             if swap_now.is_none()
                 && let Some(ref dst_entry) = dst_now
-                && entry_matches_moved_source(dst_entry, leg2_expected_source)
+                && self
+                    .verify_moved_entry_matches_source(
+                        *side,
+                        leg2,
+                        orig_from,
+                        final_dest,
+                        dst_entry,
+                        leg2_expected_source,
+                    )
+                    .await?
             {
                 if leg1.status == JournalStatus::ReconcileRequired {
                     self.complete_reconciled_with_baseline(&leg1.op_id, &[])?;
@@ -1218,7 +1324,16 @@ impl<'a> ReconcileCtx<'a> {
                 if let Some(live_swap) = ep.stat(swap_path).await? {
                     let dst_now = ep.stat(final_dest).await?;
                     if dst_now.is_none()
-                        && entry_matches_moved_source(&live_swap, leg2_expected_source)
+                        && self
+                            .verify_moved_entry_matches_source(
+                                *side,
+                                leg2,
+                                orig_from,
+                                swap_path,
+                                &live_swap,
+                                leg2_expected_source,
+                            )
+                            .await?
                     {
                         self.verify_lease()?;
                         let swap_exp = ExpectedEntryState::from_entry(&live_swap);
@@ -1439,7 +1554,7 @@ impl<'a> ReconcileCtx<'a> {
                     deferred_transitions.push(DeferredGroupTransition::Transition {
                         op_id: m.op_id.clone(),
                         status: JournalStatus::Aborted,
-                        last_error: "aborted unstarted step in incomplete action_group",
+                        last_error: "aborted unstarted step in incomplete action_group".to_owned(),
                         count_in_outcome: false,
                         recovery_audit: None,
                     });
@@ -1475,7 +1590,7 @@ impl<'a> ReconcileCtx<'a> {
                 } => IncompleteGroupJournalTransition::Terminal {
                     op_id: op_id.as_str(),
                     status: *status,
-                    last_error: Some(*last_error),
+                    last_error: Some(last_error.as_str()),
                 },
                 DeferredGroupTransition::MarkResumable {
                     op,
@@ -1520,14 +1635,8 @@ impl<'a> ReconcileCtx<'a> {
                             _ => {}
                         }
                     }
-                    if let Some((op_ref, summary, case_tag, msg)) = recovery_audit {
-                        self.push_recovery_audit(
-                            &op_ref,
-                            AuditOutcome::Failed,
-                            summary,
-                            case_tag,
-                            msg,
-                        );
+                    if let Some((op_ref, audit_outcome, summary, case_tag, msg)) = recovery_audit {
+                        self.push_recovery_audit(&op_ref, audit_outcome, summary, case_tag, &msg);
                     }
                 }
                 DeferredGroupTransition::MarkResumable { .. } => {
@@ -1651,6 +1760,7 @@ impl<'a> ReconcileCtx<'a> {
         members: &[TransferJournalEntry],
     ) -> Result<Option<Vec<BaselineMutation>>, RunnerError> {
         let mut mutations: Vec<BaselineMutation> = Vec::new();
+        let mut pending_half_move_deletes: Vec<(Side, RelPath, ExpectedEntryState)> = Vec::new();
         let baseline = {
             let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             guard
@@ -1718,6 +1828,7 @@ impl<'a> ReconcileCtx<'a> {
                     kind,
                     case_only,
                     expected_source,
+                    expected_target,
                     ..
                 } => {
                     let ep = self.endpoint(*side);
@@ -1736,7 +1847,16 @@ impl<'a> ReconcileCtx<'a> {
                                 return Ok(None);
                             }
                             if ep.stat(to).await?.is_none()
-                                && entry_matches_moved_source(&temp_entry, expected_source)
+                                && self
+                                    .verify_moved_entry_matches_source(
+                                        *side,
+                                        m,
+                                        from,
+                                        &case_temp,
+                                        &temp_entry,
+                                        expected_source,
+                                    )
+                                    .await?
                             {
                                 self.verify_lease()?;
                                 let temp_exp = ExpectedEntryState::from_entry(&temp_entry);
@@ -1760,6 +1880,38 @@ impl<'a> ReconcileCtx<'a> {
 
                     let src_now = ep.stat(from).await?;
                     let dst_now = ep.stat(to).await?;
+                    let mut verified_half_move = false;
+                    if from != to
+                        && *kind == EntryKind::File
+                        && !caps.supports_dir_move
+                        && !expected_target.exists
+                        && !has_followup_at_to
+                        && !has_followup_at_from
+                        && let (Some(src_entry), Some(dst_entry)) =
+                            (src_now.as_ref(), dst_now.as_ref())
+                        && entry_matches_pre_state(src_entry, expected_source)
+                        && entry_matches_moved_source_mode(
+                            dst_entry,
+                            expected_source,
+                            caps.preserves_mtime,
+                        )
+                    {
+                        let src_hash =
+                            compute_entry_hash(ep, from, HashAlgorithm::Blake3, self.cancel)
+                                .await?;
+                        let dst_hash =
+                            compute_entry_hash(ep, to, HashAlgorithm::Blake3, self.cancel).await?;
+                        if src_hash == dst_hash {
+                            // Defer deleting duplicate `from` until EVERY group member has
+                            // passed verification so a failing sibling never mutates endpoints.
+                            pending_half_move_deletes.push((
+                                *side,
+                                from.clone(),
+                                ExpectedEntryState::from_entry(src_entry),
+                            ));
+                            verified_half_move = true;
+                        }
+                    }
                     let Some(ref dst_entry) = dst_now else {
                         return Ok(None);
                     };
@@ -1776,7 +1928,17 @@ impl<'a> ReconcileCtx<'a> {
                     } else if has_followup_at_from {
                         // `KeepBothRename` loser move (`from -> conflict_path`), where winner was
                         // then copied into `from` and loser copied to winner at `to` (`conflict_path`).
-                        if !entry_matches_moved_source(dst_entry, expected_source) {
+                        if !self
+                            .verify_moved_entry_matches_source(
+                                *side,
+                                m,
+                                from,
+                                to,
+                                dst_entry,
+                                expected_source,
+                            )
+                            .await?
+                        {
                             return Ok(None);
                         }
                         if *kind == EntryKind::Directory {
@@ -1788,8 +1950,18 @@ impl<'a> ReconcileCtx<'a> {
                         }
                     } else {
                         // Normal move inside a group without follow-up at `from` or `to`.
-                        if src_now.is_some()
-                            || !entry_matches_moved_source(dst_entry, expected_source)
+                        if !verified_half_move
+                            && (src_now.is_some()
+                                || !self
+                                    .verify_moved_entry_matches_source(
+                                        *side,
+                                        m,
+                                        from,
+                                        to,
+                                        dst_entry,
+                                        expected_source,
+                                    )
+                                    .await?)
                         {
                             return Ok(None);
                         }
@@ -1865,6 +2037,21 @@ impl<'a> ReconcileCtx<'a> {
             }
         }
 
+        // Execute deferred half-completed non-atomic source deletes only after EVERY step in
+        // the group has been verified committable.
+        for (del_side, del_from, del_exp) in pending_half_move_deletes {
+            self.verify_lease()?;
+            match self
+                .endpoint(del_side)
+                .delete_entry_if_unchanged(&del_from, &del_exp)
+                .await
+            {
+                Ok(()) => {}
+                Err(StorageError::PreconditionFailed { .. }) => return Ok(None),
+                Err(err) => return Err(RunnerError::Storage(err)),
+            }
+        }
+
         Ok(Some(mutations))
     }
 
@@ -1932,7 +2119,8 @@ impl<'a> ReconcileCtx<'a> {
                         Ok(DeferredGroupTransition::Transition {
                             op_id: op.op_id.clone(),
                             status: JournalStatus::Aborted,
-                            last_error: "reconciled incomplete group Case B: aborted copy",
+                            last_error: "reconciled incomplete group Case B: aborted copy"
+                                .to_owned(),
                             count_in_outcome: true,
                             recovery_audit: None,
                         })
@@ -1947,12 +2135,12 @@ impl<'a> ReconcileCtx<'a> {
                         Ok(DeferredGroupTransition::Transition {
                             op_id: op.op_id.clone(),
                             status: JournalStatus::Aborted,
-                            last_error: "reconciled incomplete group Case B: landed copy preserved without baseline commit",
+                            last_error: "reconciled incomplete group Case B: landed copy preserved without baseline commit".to_owned(),
                             count_in_outcome: true,
                             recovery_audit: None,
                         })
                     } else {
-                        let restored = self
+                        let restore_outcome = self
                             .restore_non_atomic_backup(
                                 *to,
                                 prior_ver,
@@ -1962,28 +2150,50 @@ impl<'a> ReconcileCtx<'a> {
                             )
                             .await?;
                         self.cleanup_op_temp(*to, &op.op_id).await?;
-                        if restored {
-                            Ok(DeferredGroupTransition::Transition {
-                                op_id: op.op_id.clone(),
-                                status: JournalStatus::Aborted,
-                                last_error: "reconciled Case C: restored non-atomic overwrite backup from versions folder",
-                                count_in_outcome: true,
-                                recovery_audit: None,
-                            })
-                        } else {
-                            let msg = "reconciled Case C: non-atomic overwrite interrupted mid-write with no version backup (PermanentDelete + allow_non_atomic_overwrite); target and baseline left untouched";
-                            Ok(DeferredGroupTransition::Transition {
-                                op_id: op.op_id.clone(),
-                                status: JournalStatus::Failed,
-                                last_error: msg,
-                                count_in_outcome: true,
-                                recovery_audit: Some((
-                                    op.clone(),
-                                    "startup_reconciliation:case_c_unrecoverable_overwrite",
-                                    "case_c_non_atomic_overwrite_no_backup",
-                                    msg,
-                                )),
-                            })
+                        match restore_outcome {
+                            CaseCRestoreOutcome::Restored => {
+                                Ok(DeferredGroupTransition::Transition {
+                                    op_id: op.op_id.clone(),
+                                    status: JournalStatus::Aborted,
+                                    last_error: "reconciled Case C: restored non-atomic overwrite backup from versions folder".to_owned(),
+                                    count_in_outcome: true,
+                                    recovery_audit: None,
+                                })
+                            }
+                            CaseCRestoreOutcome::RestoredPreservingTarget { preserved_path } => {
+                                let msg = format!(
+                                    "reconciled Case C: preserved unrecognized target '{path}' at '{preserved_path}' before restoring backup from versions folder"
+                                );
+                                Ok(DeferredGroupTransition::Transition {
+                                    op_id: op.op_id.clone(),
+                                    status: JournalStatus::Aborted,
+                                    last_error: msg.clone(),
+                                    count_in_outcome: true,
+                                    recovery_audit: Some((
+                                        op.clone(),
+                                        AuditOutcome::Conflict,
+                                        "startup_reconciliation:case_c_preserved_target",
+                                        "case_c_preserved_unrecognized_target",
+                                        msg,
+                                    )),
+                                })
+                            }
+                            CaseCRestoreOutcome::NotRestored => {
+                                let msg = "reconciled Case C: non-atomic overwrite interrupted mid-write with no version backup (PermanentDelete + allow_non_atomic_overwrite); target and baseline left untouched";
+                                Ok(DeferredGroupTransition::Transition {
+                                    op_id: op.op_id.clone(),
+                                    status: JournalStatus::Failed,
+                                    last_error: msg.to_owned(),
+                                    count_in_outcome: true,
+                                    recovery_audit: Some((
+                                        op.clone(),
+                                        AuditOutcome::Failed,
+                                        "startup_reconciliation:case_c_unrecoverable_overwrite",
+                                        "case_c_non_atomic_overwrite_no_backup",
+                                        msg.to_owned(),
+                                    )),
+                                })
+                            }
                         }
                     }
                 } else {
@@ -1991,7 +2201,8 @@ impl<'a> ReconcileCtx<'a> {
                     Ok(DeferredGroupTransition::Transition {
                         op_id: op.op_id.clone(),
                         status: JournalStatus::Aborted,
-                        last_error: "reconciled incomplete group Case B(2): preserved target state",
+                        last_error: "reconciled incomplete group Case B(2): preserved target state"
+                            .to_owned(),
                         count_in_outcome: true,
                         recovery_audit: None,
                     })
@@ -2047,7 +2258,7 @@ impl<'a> ReconcileCtx<'a> {
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
-                    last_error: "reconciled incomplete group Case B: rolled back move",
+                    last_error: "reconciled incomplete group Case B: rolled back move".to_owned(),
                     count_in_outcome: true,
                     recovery_audit: None,
                 })
@@ -2069,7 +2280,8 @@ impl<'a> ReconcileCtx<'a> {
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
-                    last_error: "reconciled incomplete group Case B: aborted ReplaceSubtree",
+                    last_error: "reconciled incomplete group Case B: aborted ReplaceSubtree"
+                        .to_owned(),
                     count_in_outcome: true,
                     recovery_audit: None,
                 })
@@ -2094,7 +2306,8 @@ impl<'a> ReconcileCtx<'a> {
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
-                    last_error: "reconciled incomplete group Case B: aborted pre-replace delete",
+                    last_error: "reconciled incomplete group Case B: aborted pre-replace delete"
+                        .to_owned(),
                     count_in_outcome: true,
                     recovery_audit: None,
                 })
@@ -2119,7 +2332,8 @@ impl<'a> ReconcileCtx<'a> {
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
-                    last_error: "reconciled incomplete group Case B: aborted CreateSymlink",
+                    last_error: "reconciled incomplete group Case B: aborted CreateSymlink"
+                        .to_owned(),
                     count_in_outcome: true,
                     recovery_audit: None,
                 })
@@ -2127,7 +2341,7 @@ impl<'a> ReconcileCtx<'a> {
             _ => Ok(DeferredGroupTransition::Transition {
                 op_id: op.op_id.clone(),
                 status: JournalStatus::Aborted,
-                last_error: "reconciled incomplete group Case B: aborted step",
+                last_error: "reconciled incomplete group Case B: aborted step".to_owned(),
                 count_in_outcome: true,
                 recovery_audit: None,
             }),
@@ -2276,7 +2490,10 @@ impl<'a> ReconcileCtx<'a> {
         let Some(dst_entry) = ep.stat(to).await? else {
             return Ok(());
         };
-        if !entry_matches_moved_source(&dst_entry, expected_source) {
+        if !self
+            .verify_moved_entry_matches_source(side, op, from, to, &dst_entry, expected_source)
+            .await?
+        {
             return Ok(());
         }
         // For `KeepBothRename` loser moves (`path -> conflict_path`), only roll back if `to`
@@ -3402,28 +3619,58 @@ impl<'a> ReconcileCtx<'a> {
         op_id: &str,
         path: &RelPath,
         corrupt_target: Option<&FileEntry>,
-    ) -> Result<bool, RunnerError> {
+    ) -> Result<CaseCRestoreOutcome, RunnerError> {
         let Some(ver) = prior_ver else {
-            return Ok(false);
+            return Ok(CaseCRestoreOutcome::NotRestored);
         };
         let ep = self.endpoint(side);
         let vpath = ver.version_path_for(op_id, path)?;
         let Some(v_entry) = ep.stat(&vpath).await? else {
-            return Ok(false);
+            return Ok(CaseCRestoreOutcome::NotRestored);
         };
 
+        // Preserve any unrecognized live target (`v2` partial or concurrent external write `v3`)
+        // into a collision-free versions slot instead of deleting it (issue #131, I2/I3/I4).
+        let mut preserved_target: Option<(RelPath, FileEntry)> = None;
         if let Some(corrupt) = corrupt_target {
+            let preserve_ver = ActiveVersioning::for_restore_backup(
+                &ver.folder_name,
+                self.now_ms,
+                &format!("case-c-{}", Uuid::new_v4()),
+            );
+            let preserve_op_id = Uuid::new_v4().to_string();
+            let preserve_dest = preserve_ver.version_path_for(&preserve_op_id, path)?;
+            if let Some(parent) = preserve_dest.parent() {
+                self.verify_lease()?;
+                ep.create_dir_all(&parent).await?;
+            }
             self.verify_lease()?;
             let corrupt_exp = ExpectedEntryState::from_entry(corrupt);
-            if let Err(err) = ep.delete_entry_if_unchanged(path, &corrupt_exp).await {
-                if matches!(err, StorageError::PreconditionFailed { .. }) {
+            match ep
+                .move_entry_if_unchanged(
+                    path,
+                    &preserve_dest,
+                    &corrupt_exp,
+                    &ExpectedEntryState::absent(),
+                )
+                .await
+            {
+                Ok(moved) => {
                     warn!(
                         path = %path,
-                        "Case C corrupt target changed concurrently during restore; keeping backup safe"
+                        preserved_at = %preserve_dest,
+                        "Case C preserved unrecognized target in versions folder before restoring backup"
                     );
-                    return Ok(false);
+                    preserved_target = Some((preserve_dest, moved));
                 }
-                return Err(RunnerError::Storage(err));
+                Err(StorageError::PreconditionFailed { .. }) => {
+                    warn!(
+                        path = %path,
+                        "Case C unrecognized target changed concurrently during restore; keeping backup safe"
+                    );
+                    return Ok(CaseCRestoreOutcome::NotRestored);
+                }
+                Err(err) => return Err(RunnerError::Storage(err)),
             }
         }
 
@@ -3440,25 +3687,98 @@ impl<'a> ReconcileCtx<'a> {
             Ok(restored) => {
                 self.refresh_baseline_metadata_after_restore(side, path, &restored)
                     .await?;
-                Ok(true)
+                if let Some((preserved_path, _)) = preserved_target {
+                    Ok(CaseCRestoreOutcome::RestoredPreservingTarget { preserved_path })
+                } else {
+                    Ok(CaseCRestoreOutcome::Restored)
+                }
             }
-            Err(StorageError::PreconditionFailed { .. }) => Ok(false),
+            Err(StorageError::PreconditionFailed { .. }) => {
+                // Best-effort no-clobber rollback of the preserved unrecognized target if the
+                // slot is still vacant so nothing is stranded unnecessarily.
+                if let Some((preserved_path, moved_entry)) = preserved_target
+                    && self.verify_lease().is_ok()
+                {
+                    let moved_exp = ExpectedEntryState::from_entry(&moved_entry);
+                    let _ = ep
+                        .move_entry_if_unchanged(
+                            &preserved_path,
+                            path,
+                            &moved_exp,
+                            &ExpectedEntryState::absent(),
+                        )
+                        .await;
+                }
+                Ok(CaseCRestoreOutcome::NotRestored)
+            }
             Err(err) => Err(RunnerError::Storage(err)),
         }
     }
+
+    /// Verifies that a post-move entry matches `expected_source`, relaxing exact `mtime_ms`
+    /// equality on `!preserves_mtime` endpoints (e.g. S3 `CopyObject` resets `LastModified`)
+    /// by verifying content hash instead (issue #131, I3).
+    async fn verify_moved_entry_matches_source(
+        &self,
+        side: Side,
+        op: &TransferJournalEntry,
+        from: &RelPath,
+        to: &RelPath,
+        actual: &FileEntry,
+        expected_source: &ExpectedEntryState,
+    ) -> Result<bool, RunnerError> {
+        let caps = self.caps(side);
+        if !entry_matches_moved_source_mode(actual, expected_source, caps.preserves_mtime) {
+            return Ok(false);
+        }
+        if !caps.preserves_mtime
+            && actual.kind == EntryKind::File
+            && expected_source
+                .mtime_ms
+                .is_some_and(|mt| actual.mtime_ms != mt)
+        {
+            let expected_hash = if let Some(h) = op.expected_hash.clone() {
+                Some(h)
+            } else {
+                let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .get_baseline_entry(&self.job.job_id, from)
+                    .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?
+                    .and_then(|b| b.hash)
+            };
+            let Some(exp_hash) = expected_hash else {
+                // Fail closed when `!preserves_mtime` reset `LastModified` and no reference hash
+                // is available to confirm content identity.
+                return Ok(false);
+            };
+            let actual_hash = match &actual.hash {
+                Some(h) if h.alg == exp_hash.alg => h.clone(),
+                _ => compute_entry_hash(self.endpoint(side), to, exp_hash.alg, self.cancel).await?,
+            };
+            return Ok(actual_hash == exp_hash);
+        }
+        Ok(true)
+    }
+}
+
+enum CaseCRestoreOutcome {
+    NotRestored,
+    Restored,
+    RestoredPreservingTarget { preserved_path: RelPath },
 }
 
 enum DeferredGroupTransition {
     Transition {
         op_id: String,
         status: JournalStatus,
-        last_error: &'static str,
+        last_error: String,
         count_in_outcome: bool,
         recovery_audit: Option<(
             TransferJournalEntry,
+            AuditOutcome,
             &'static str,
             &'static str,
-            &'static str,
+            String,
         )>,
     },
     MarkResumable {
@@ -3872,6 +4192,17 @@ fn entry_matches_pre_state(actual: &FileEntry, pre: &ExpectedEntryState) -> bool
 /// renaming rotates `etag` on cloud and `MemoryEndpoint` backends while preserving `kind`,
 /// `size`/`mtime_ms` (for non-directories), `file_id`, and `ctag`.
 fn entry_matches_moved_source(actual: &FileEntry, expected_source: &ExpectedEntryState) -> bool {
+    entry_matches_moved_source_mode(actual, expected_source, true)
+}
+
+/// Like [`entry_matches_moved_source`], relaxing exact `mtime_ms` equality when
+/// `preserves_mtime` is `false` (callers MUST verify content hash for files when `mtime_ms`
+/// differs — see `ReconcileCtx::verify_moved_entry_matches_source`).
+fn entry_matches_moved_source_mode(
+    actual: &FileEntry,
+    expected_source: &ExpectedEntryState,
+    preserves_mtime: bool,
+) -> bool {
     if !expected_source.exists {
         return false;
     }
@@ -3886,7 +4217,8 @@ fn entry_matches_moved_source(actual: &FileEntry, expected_source: &ExpectedEntr
         {
             return false;
         }
-        if let Some(mt) = expected_source.mtime_ms
+        if preserves_mtime
+            && let Some(mt) = expected_source.mtime_ms
             && actual.mtime_ms != mt
         {
             return false;

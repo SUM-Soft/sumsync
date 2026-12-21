@@ -1736,6 +1736,45 @@ impl StorageEndpoint for MemoryEndpoint {
         Ok(Some(node.to_file_entry(path.clone(), self.emit_file_ids)))
     }
 
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        let mut guard = self.lock_state()?;
+        if guard.faults.root_unavailable {
+            return Err(StorageError::RootUnavailable(format!(
+                "endpoint '{}' root is unavailable",
+                self.id
+            )));
+        }
+        if guard.faults.unmounted_root {
+            return Ok(None);
+        }
+        if guard.is_denied_dir_or_descendant(path) {
+            return Err(StorageError::PermissionDenied(format!(
+                "directory '{path}' is unreadable"
+            )));
+        }
+
+        let Some(raw_segments) = resolve_existing_path_locked(&mut guard, path)? else {
+            return Ok(None);
+        };
+        let node = get_node_by_raw_path(&guard.root, &raw_segments)?;
+        let Node::Directory(dir) = node else {
+            return Ok(None);
+        };
+
+        let mut children = Vec::with_capacity(dir.children.len());
+        for (raw_name, child) in &dir.children {
+            let child_seg = RelPath::from_segments([raw_name.as_str()]).map_err(|err| {
+                StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!("invalid child name '{raw_name}' in '{path}': {err}"),
+                }
+            })?;
+            let child_rel = path.join_path(&child_seg);
+            children.push(child.to_file_entry(child_rel, self.emit_file_ids));
+        }
+        Ok(Some(children))
+    }
+
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         let mut guard = self.lock_state()?;
         self.ensure_root_available(&guard)?;

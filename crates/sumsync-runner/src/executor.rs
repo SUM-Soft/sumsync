@@ -15,15 +15,15 @@ use sumsync_model::{
     Action, AuditOutcome, BaselineEntry, CompareMethod, Conflict, ContentHash, DecisionReason,
     DiffPlan, EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent,
     ExpectedEntryState, FileEntry, HashAlgorithm, IssueScope, IssueSeverity, JournalStatus,
-    PathDecision, PlanIssue, RelPath, SafetyViolation, Side, VerifyPolicy,
+    PathDecision, PlanIssue, RelPath, SafetyViolation, ScanIssue, Side, VerifyPolicy,
 };
 use sumsync_state::{
     BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor, JobLease, JobRecord, NewAuditEvent,
     NewJournalEntry, RetentionPolicy, RunStatus, StateError, StateStore, SyncRun, SyncRunCounters,
 };
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ResumeContext, StorageEndpoint,
-    StorageError, case_file_name, job_prefix,
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ResumeContext, ScanResult,
+    StorageEndpoint, StorageError, case_file_name, job_prefix,
 };
 use tokio::io::AsyncReadExt;
 use tokio::task::JoinSet;
@@ -406,6 +406,15 @@ async fn run_under_lease(
         return Err(RunnerError::Cancelled);
     }
 
+    // Probe both endpoints before Startup Reconciliation so reconciliation observes dynamic
+    // protocol capabilities (`supports_atomic_rename`, `case_folding`, etc.) rather than
+    // unprobed constructor defaults (`docs/specs/runner.md` §8.1, issue #131).
+    let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    lease_monitor.verify(store, &options.emitter)?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
     // Phase 0b: Full Startup Reconciliation (Pre-Step stranded swap/case recovery, Cases A/B/C,
     // compound action_group_id recovery, expired resumable abort, and post-reconcile temp cleanup).
     let reconcile_outcome = reconcile_startup_state(
@@ -467,6 +476,7 @@ async fn run_under_lease(
         },
         &options.cancel,
         &options.emitter,
+        Some((left_root, right_root)),
     )
     .await;
 
@@ -828,6 +838,7 @@ pub(crate) async fn execute_plan_under_lease(
         emitter: options.emitter.clone(),
         session_protector: options.session_protector.clone(),
         restored_non_mtime_ops: Arc::new(Mutex::new(HashSet::new())),
+        unrestored_victim_ops: Arc::new(Mutex::new(HashSet::new())),
     });
 
     let mut ctx = ExecutionContext {
@@ -1012,17 +1023,48 @@ pub(crate) async fn execute_plan_under_lease(
     {
         ctx.verify_lease_held()?;
         if let Some(ref active) = active_versioning {
+            let mut protected_run_ids = {
+                let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .list_protected_version_run_ids(&job.job_id)
+                    .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?
+            };
+            protected_run_ids.insert(run_id.to_owned());
+
             for root in [&local_roots.0, &local_roots.1].into_iter().flatten() {
                 ctx.verify_lease_held()?;
+                if options.cancel.is_cancelled() {
+                    break;
+                }
                 let root_owned = root.clone();
                 let folder_name = active.folder_name.clone();
                 let retention_days = active.retention_days;
+                let protected_c = protected_run_ids.clone();
+                let store_c = Arc::clone(store);
+                let lease_mon_c = lease_monitor.clone();
+                let cancel_c = options.cancel.clone();
+                let emitter_c = options.emitter.clone();
                 match tokio::task::spawn_blocking(move || {
-                    prune_local_version_root(&root_owned, &folder_name, retention_days, finish_ms)
+                    prune_local_version_root(
+                        &root_owned,
+                        &folder_name,
+                        retention_days,
+                        finish_ms,
+                        &protected_c,
+                        || {
+                            lease_mon_c.verify(&store_c, &emitter_c)?;
+                            if cancel_c.is_cancelled() {
+                                return Err(RunnerError::Cancelled);
+                            }
+                            Ok(())
+                        },
+                    )
                 })
                 .await
                 {
                     Ok(Ok(n)) => versions_pruned += n,
+                    Ok(Err(err @ RunnerError::LeaseLost { .. })) => return Err(err),
+                    Ok(Err(RunnerError::Cancelled)) => break,
                     Ok(Err(err)) => {
                         warn!(root = %root.display(), error = %err, "version retention cleanup failed");
                     }
@@ -1316,6 +1358,11 @@ struct WorkerEnv {
     /// `finalize_action_result` keeps the row `ReconcileRequired` for Startup Reconciliation
     /// (preserving **I4a** while preventing false conflicts — **I3**/**I12**).
     restored_non_mtime_ops: Arc<Mutex<HashSet<String>>>,
+    /// Tracks `op_id`s where a victim was moved into `.sumsync-versions` and NOT confirmed
+    /// restored by `best_effort_restore_victim` (or unverified target cleanup failed before
+    /// restoring it), forcing `JournalStatus::ReconcileRequired` so Startup Reconciliation
+    /// Case B restores the victim instead of leaving a vacant target (issue #131, I2/I3).
+    unrestored_victim_ops: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Self-contained per-operation inputs prepared synchronously on the coordinator before spawning.
@@ -1467,15 +1514,28 @@ impl WorkerEnv {
                     error = %err,
                     "best-effort cleanup of unverified target skipped"
                 );
+                if versioned_victim.is_some() {
+                    self.unrestored_victim_ops
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(op_id.to_owned());
+                }
                 return;
             }
             if versioned_victim.is_some() {
-                self.best_effort_restore_victim(op_id, side, target_ep, versioned_victim, path)
+                let _ = self
+                    .best_effort_restore_victim(op_id, side, target_ep, versioned_victim, path)
                     .await;
             }
         }
     }
 
+    /// Attempts to restore a versioned victim back to `original_path` after an aborted/failed op.
+    ///
+    /// Returns `true` if no victim was moved out or the victim was confirmed restored, and `false`
+    /// if a victim was moved out and could NOT be confirmed restored (recording `op_id` in
+    /// `unrestored_victim_ops` so `finalize_action_result` forces `JournalStatus::ReconcileRequired`
+    /// for Startup Reconciliation Case B recovery — issue #131, I2/I3).
     async fn best_effort_restore_victim(
         &self,
         op_id: &str,
@@ -1483,9 +1543,9 @@ impl WorkerEnv {
         target_ep: &dyn StorageEndpoint,
         versioned_victim: Option<&RelPath>,
         original_path: &RelPath,
-    ) {
+    ) -> bool {
         let Some(vpath) = versioned_victim else {
-            return;
+            return true;
         };
         if self.verify_lease_held().is_err() {
             debug!(
@@ -1493,58 +1553,94 @@ impl WorkerEnv {
                 to = %original_path,
                 "skipping victim restore after lease loss (Invariant I12)"
             );
-            return;
+            return false;
         }
-        if let Ok(Some(v_entry)) = target_ep.stat(vpath).await {
-            // Re-verify lease after async stat and strictly before endpoint mutation (I12).
-            if self.verify_lease_held().is_err() {
-                debug!(
-                    from = %vpath,
-                    to = %original_path,
-                    "skipping victim restore after lease loss during stat (Invariant I12)"
-                );
-                return;
-            }
-            let expected_src = ExpectedEntryState::from_entry(&v_entry);
-            match target_ep
-                .move_entry_if_unchanged(
-                    vpath,
-                    original_path,
-                    &expected_src,
-                    &ExpectedEntryState::absent(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    // Per Invariant I4a, incomplete transfers MUST NEVER mutate `baseline_entries`.
-                    // On `!preserves_mtime` endpoints, record this `op_id` so the coordinator
-                    // keeps the row `ReconcileRequired` and Startup Reconciliation refreshes metadata
-                    // — but only when a verifiable matching baseline row exists (otherwise
-                    // `target_matches_pre_state_with_restore_check` would fail closed and non-atomic
-                    // recovery would fall into `handle_case_c_copy` with no backup, wiping any
-                    // unexpired resumable session URL — Invariant I4d).
-                    if !self.caps(side).preserves_mtime
-                        && self.has_verifiable_baseline_for_restore(
-                            op_id,
-                            side,
-                            original_path,
-                            &v_entry,
-                        )
-                    {
-                        self.restored_non_mtime_ops
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(op_id.to_owned());
-                    }
-                }
-                Err(err) => {
+        match target_ep.stat(vpath).await {
+            Ok(Some(v_entry)) => {
+                // Re-verify lease after async stat and strictly before endpoint mutation (I12).
+                if self.verify_lease_held().is_err() {
                     debug!(
                         from = %vpath,
                         to = %original_path,
-                        error = %err,
-                        "best-effort victim restore skipped; backup remains safe in versions folder"
+                        "skipping victim restore after lease loss during stat (Invariant I12)"
                     );
+                    return false;
                 }
+                let expected_src = ExpectedEntryState::from_entry(&v_entry);
+                match target_ep
+                    .move_entry_if_unchanged(
+                        vpath,
+                        original_path,
+                        &expected_src,
+                        &ExpectedEntryState::absent(),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        // Per Invariant I4a, incomplete transfers MUST NEVER mutate `baseline_entries`.
+                        // On `!preserves_mtime` endpoints, record this `op_id` so the coordinator
+                        // keeps the row `ReconcileRequired` and Startup Reconciliation refreshes metadata
+                        // — but only when a verifiable matching baseline row exists (otherwise
+                        // `target_matches_pre_state_with_restore_check` would fail closed and non-atomic
+                        // recovery would fall into `handle_case_c_copy` with no backup, wiping any
+                        // unexpired resumable session URL — Invariant I4d).
+                        if !self.caps(side).preserves_mtime
+                            && self.has_verifiable_baseline_for_restore(
+                                op_id,
+                                side,
+                                original_path,
+                                &v_entry,
+                            )
+                        {
+                            self.restored_non_mtime_ops
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(op_id.to_owned());
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        warn!(
+                            op_id = %op_id,
+                            from = %vpath,
+                            to = %original_path,
+                            error = %err,
+                            "best-effort victim restore failed; forcing reconcile_required so Case B recovers it"
+                        );
+                        self.unrestored_victim_ops
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(op_id.to_owned());
+                        false
+                    }
+                }
+            }
+            Ok(None) => {
+                warn!(
+                    op_id = %op_id,
+                    from = %vpath,
+                    to = %original_path,
+                    "versioned victim backup missing during restore; forcing reconcile_required"
+                );
+                self.unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(op_id.to_owned());
+                false
+            }
+            Err(err) => {
+                warn!(
+                    op_id = %op_id,
+                    from = %vpath,
+                    to = %original_path,
+                    error = %err,
+                    "failed to stat versioned victim during restore; forcing reconcile_required"
+                );
+                self.unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(op_id.to_owned());
+                false
             }
         }
     }
@@ -3020,7 +3116,13 @@ impl ExecutionContext<'_> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
-                let next_status = if needs_reconcile_after_restore {
+                let victim_unrestored = self
+                    .env
+                    .unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
+                let next_status = if needs_reconcile_after_restore || victim_unrestored {
                     JournalStatus::ReconcileRequired
                 } else {
                     JournalStatus::Aborted
@@ -3055,6 +3157,11 @@ impl ExecutionContext<'_> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
+                self.env
+                    .unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
                 return Err(err);
             }
             Err(RunnerError::Cancelled) => {
@@ -3071,22 +3178,31 @@ impl ExecutionContext<'_> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
+                let victim_unrestored = self
+                    .env
+                    .unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
+                let force_reconcile = needs_reconcile_after_restore || victim_unrestored;
                 let preserved_resumable = finalize_cancelled_in_progress_op(
                     self.store,
                     self.lease_monitor,
                     op_id,
-                    needs_reconcile_after_restore,
+                    force_reconcile,
                     now_ms,
                     &self.options.emitter,
                 )?;
                 if !preserved_resumable
-                    && !needs_reconcile_after_restore
+                    && !force_reconcile
                     && let Action::Copy { to, .. } = action
                     && self.verify_lease_held().is_ok()
                 {
                     let _ = self.endpoint(*to).cleanup_temp_files(Some(op_id)).await;
                 }
-                let audit_msg = if needs_reconcile_after_restore {
+                let audit_msg = if victim_unrestored {
+                    "cancelled after victim restore failed; left reconcile_required for startup reconciliation"
+                } else if needs_reconcile_after_restore {
                     "cancelled after restoring victim on !preserves_mtime endpoint; left reconcile_required for startup reconciliation"
                 } else if preserved_resumable {
                     "cancelled during execution; valid resumable upload session preserved"
@@ -3115,15 +3231,24 @@ impl ExecutionContext<'_> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
+                let victim_unrestored = self
+                    .env
+                    .unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
                 // Transition uncertain-outcome endpoint errors (`Transient`, `Throttled`,
-                // ambiguous I/O) or `!preserves_mtime` victim restores to `ReconcileRequired`
-                // rather than guessing `Aborted`/`Failed` (`docs/specs/state.md` §7.4, I3/I4).
-                let next_status =
-                    if is_uncertain_outcome_error(&err) || needs_reconcile_after_restore {
-                        JournalStatus::ReconcileRequired
-                    } else {
-                        JournalStatus::Failed
-                    };
+                // ambiguous I/O, non-`LeaseLost` `StateError`), `!preserves_mtime` victim
+                // restores, or failed victim restores to `ReconcileRequired` rather than guessing
+                // `Aborted`/`Failed` (`docs/specs/state.md` §7.4, I2/I3/I4).
+                let next_status = if is_uncertain_outcome_error(&err)
+                    || needs_reconcile_after_restore
+                    || victim_unrestored
+                {
+                    JournalStatus::ReconcileRequired
+                } else {
+                    JournalStatus::Failed
+                };
                 transition_journal(
                     self.store,
                     self.lease_monitor,
@@ -3885,10 +4010,10 @@ impl ExecutionContext<'_> {
         target_ep: &dyn StorageEndpoint,
         versioned_victim: Option<&RelPath>,
         original_path: &RelPath,
-    ) {
+    ) -> bool {
         self.env
             .best_effort_restore_victim(op_id, side, target_ep, versioned_victim, original_path)
-            .await;
+            .await
     }
 
     /// Performs a best-effort no-clobber rollback of an evacuated `.sumsync.swap.*` staging entry
@@ -4021,6 +4146,30 @@ impl ExecutionContext<'_> {
         }
 
         self.verify_lease_held()?;
+        // On `!preserves_mtime` endpoints (e.g. S3 `CopyObject` resets `LastModified`), persist
+        // the known baseline/snapshot content hash onto the active journal row before moving so
+        // Startup Reconciliation Case A (including swap-leg moves) can verify content identity
+        // if `mtime_ms` changes (issue #131, I3).
+        if !caps.preserves_mtime && kind == EntryKind::File {
+            let hash_lookup_path = self.swap_origins.get(&(side, from.clone())).unwrap_or(from);
+            let known_hash = self
+                .live_baseline
+                .get(hash_lookup_path)
+                .and_then(|b| b.hash.clone())
+                .or_else(|| {
+                    self.snapshot(side)
+                        .entries
+                        .get(from)
+                        .and_then(|e| e.hash.clone())
+                });
+            if let Some(hash) = known_hash {
+                let now_ms = self.now_ms();
+                let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .set_journal_expected_hash(self.lease, op_id, &hash, now_ms)
+                    .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
+            }
+        }
         if self.options.cancel.is_cancelled() {
             self.best_effort_restore_victim(
                 op_id,
@@ -4424,7 +4573,35 @@ impl ExecutionContext<'_> {
         };
 
         if let Some(versioning) = self.versioning {
-            if caps.supports_dir_move {
+            let mut use_whole_dir_move = caps.supports_dir_move;
+            if use_whole_dir_move {
+                // Validate every planned descendant AND ensure no unscanned child appeared under
+                // `path` after scan before issuing the whole-directory move (issue #131, I2/I11).
+                match validate_replace_subtree_descendants(
+                    ep.as_ref(),
+                    path,
+                    descendants_deepest_first,
+                    self.snapshot(target_side),
+                )
+                .await?
+                {
+                    SubtreeValidation::Clean => {}
+                    SubtreeValidation::ConcurrentChange(reason) => {
+                        return Ok(OpOutcome::SkippedConcurrent {
+                            side: target_side,
+                            reason,
+                        });
+                    }
+                    SubtreeValidation::CannotEnumerate => {
+                        // Endpoint cannot enumerate unscanned children without a full scan; fall
+                        // back to leaf-by-leaf versioning + non-recursive `rmdir` so any unseen
+                        // child causes `rmdir` to fail closed instead of moving silently.
+                        use_whole_dir_move = false;
+                    }
+                }
+            }
+            if use_whole_dir_move {
+                self.check_lease_and_cancel()?;
                 match self
                     .move_to_version_folder_fenced(
                         ep.as_ref(),
@@ -4754,11 +4931,335 @@ pub(crate) fn format_safety_violation(violation: &SafetyViolation) -> String {
 }
 
 fn is_uncertain_outcome_error(err: &RunnerError) -> bool {
-    matches!(
-        err,
+    match err {
         RunnerError::Storage(StorageError::Transient(_) | StorageError::Throttled { .. })
-            | RunnerError::Io { .. }
-    )
+        | RunnerError::Io { .. } => true,
+        // Post-mutation SQLite failures (e.g. `SQLITE_BUSY` / `SQLITE_FULL` / trigger abort on
+        // `checkpoint_upload_progress` or `complete_journal_op_with_baseline`) must transition
+        // to `ReconcileRequired` so Startup Reconciliation converges `baseline_entries` (I3).
+        RunnerError::State(state_err) => !matches!(state_err, StateError::LeaseLost { .. }),
+        _ => false,
+    }
+}
+
+enum SubtreeValidation {
+    Clean,
+    ConcurrentChange(String),
+    CannotEnumerate,
+}
+
+/// Validates every planned descendant of `root_path` and checks that no unscanned child appeared
+/// underneath `root_path` since scan time.
+///
+/// Order of enumeration:
+/// 1. `StorageEndpoint::list_dir` (O(subtree), local & memory endpoints).
+/// 2. For delta-capable endpoints (`supports_delta_scan`), `StorageEndpoint::enumerate_subtree_by_id`
+///    (avoids a full-drive `scan(None)` while still detecting every unscanned child).
+/// 3. For non-delta endpoints, `ep.scan(None)` expecting `ScanResult::Full`.
+/// 4. If none of the above can enumerate children, returns [`SubtreeValidation::CannotEnumerate`]
+///    so `exec_replace_subtree` falls back to leaf-by-leaf versioning + non-recursive `rmdir`.
+#[allow(clippy::too_many_lines)]
+async fn validate_replace_subtree_descendants(
+    ep: &dyn StorageEndpoint,
+    root_path: &RelPath,
+    descendants_deepest_first: &[(RelPath, EntryKind)],
+    snapshot: &EndpointSnapshot,
+) -> Result<SubtreeValidation, RunnerError> {
+    let planned_set: HashSet<&RelPath> = descendants_deepest_first.iter().map(|(p, _)| p).collect();
+    let mut dirs_to_check: Vec<&RelPath> = Vec::with_capacity(descendants_deepest_first.len() + 1);
+    dirs_to_check.push(root_path);
+    for (desc_path, desc_kind) in descendants_deepest_first {
+        if *desc_kind == EntryKind::Directory {
+            dirs_to_check.push(desc_path);
+        }
+    }
+
+    let mut seen_planned: HashSet<RelPath> = HashSet::with_capacity(planned_set.len());
+    let mut unsupported_list_dir = false;
+
+    for dir in dirs_to_check {
+        match ep.list_dir(dir).await {
+            Ok(Some(children)) => {
+                for child in children {
+                    if !planned_set.contains(&child.path) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "unexpected child '{}' appeared under '{}' after scan",
+                            child.path, root_path
+                        )));
+                    }
+                    let Some(expected) = snapshot.entries.get(&child.path) else {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "descendant '{}' missing from snapshot for '{}'",
+                            child.path, root_path
+                        )));
+                    };
+                    if !entry_matches_snapshot_state(&child, expected) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "descendant '{}' under '{}' changed concurrently after scan",
+                            child.path, root_path
+                        )));
+                    }
+                    if !seen_planned.insert(child.path.clone()) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "duplicate or NFC-colliding child '{}' appeared under '{}' after scan",
+                            child.path, root_path
+                        )));
+                    }
+                }
+            }
+            Ok(None) => {
+                return Ok(SubtreeValidation::ConcurrentChange(format!(
+                    "directory '{dir}' vanished or changed kind before ReplaceSubtree"
+                )));
+            }
+            Err(StorageError::Unsupported { .. }) => {
+                unsupported_list_dir = true;
+                break;
+            }
+            Err(StorageError::PreconditionFailed { reason, .. }) => {
+                return Ok(SubtreeValidation::ConcurrentChange(reason));
+            }
+            Err(err) => return Err(RunnerError::Storage(err)),
+        }
+    }
+
+    if unsupported_list_dir {
+        if ep.capabilities().supports_delta_scan {
+            let Some(root_item_id) = snapshot
+                .entries
+                .get(root_path)
+                .and_then(|e| e.file_id.as_deref())
+            else {
+                return Ok(SubtreeValidation::CannotEnumerate);
+            };
+            return match ep.enumerate_subtree_by_id(root_item_id).await {
+                Ok(items) => Ok(validate_enumerated_subtree(
+                    root_path,
+                    root_item_id,
+                    &items,
+                    &planned_set,
+                    snapshot,
+                )),
+                Err(StorageError::Unsupported { .. }) => Ok(SubtreeValidation::CannotEnumerate),
+                Err(StorageError::PreconditionFailed { reason, .. }) => {
+                    Ok(SubtreeValidation::ConcurrentChange(reason))
+                }
+                Err(err) => Err(RunnerError::Storage(err)),
+            };
+        }
+
+        return match ep.scan(None).await? {
+            ScanResult::Full {
+                snapshot: live_snap,
+                ..
+            } => {
+                // Reject if any scan issue (unreadable subdir barrier, NFC collision, or invalid
+                // OS path) or user-excluded pruned dir affects `root_path` or its descendants so
+                // whole-directory ReplaceSubtree never silently moves unseen/protected entries (I2/I10/I11).
+                for issue in &live_snap.issues {
+                    match issue {
+                        ScanIssue::NormalizationCollision {
+                            normalized_path, ..
+                        } => {
+                            if normalized_path == root_path
+                                || normalized_path.is_descendant_of(root_path)
+                            {
+                                return Ok(SubtreeValidation::ConcurrentChange(format!(
+                                    "NFC normalization collision '{normalized_path}' under '{root_path}' during ReplaceSubtree validation"
+                                )));
+                            }
+                        }
+                        ScanIssue::PermissionDenied { path, .. } => {
+                            if path == root_path || path.is_descendant_of(root_path) {
+                                return Ok(SubtreeValidation::ConcurrentChange(format!(
+                                    "unreadable entry '{path}' under '{root_path}' during ReplaceSubtree validation"
+                                )));
+                            }
+                        }
+                        ScanIssue::InvalidLocalPath { raw_path, .. } => {
+                            return Ok(SubtreeValidation::ConcurrentChange(format!(
+                                "unrepresentable path '{raw_path}' encountered during ReplaceSubtree validation of '{root_path}'"
+                            )));
+                        }
+                    }
+                }
+                for pruned_dir in &live_snap.pruned_excluded_dirs {
+                    if pruned_dir == root_path || pruned_dir.is_descendant_of(root_path) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "pruned excluded directory '{pruned_dir}' exists under '{root_path}'"
+                        )));
+                    }
+                }
+                for (live_path, live_entry) in &live_snap.entries {
+                    if !live_path.is_descendant_of(root_path) {
+                        continue;
+                    }
+                    if !planned_set.contains(live_path) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "unexpected child '{live_path}' appeared under '{root_path}' after scan"
+                        )));
+                    }
+                    let Some(expected) = snapshot.entries.get(live_path) else {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "descendant '{live_path}' missing from snapshot for '{root_path}'"
+                        )));
+                    };
+                    if !entry_matches_snapshot_state(live_entry, expected) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "descendant '{live_path}' under '{root_path}' changed concurrently after scan"
+                        )));
+                    }
+                }
+                for (desc_path, _) in descendants_deepest_first {
+                    if !live_snap.entries.contains_key(desc_path) {
+                        return Ok(SubtreeValidation::ConcurrentChange(format!(
+                            "descendant '{desc_path}' under '{root_path}' vanished before ReplaceSubtree"
+                        )));
+                    }
+                }
+                Ok(SubtreeValidation::Clean)
+            }
+            ScanResult::Delta { .. } => Ok(SubtreeValidation::CannotEnumerate),
+        };
+    }
+
+    if seen_planned.len() != planned_set.len() {
+        for desc_path in planned_set {
+            if !seen_planned.contains(desc_path) {
+                return Ok(SubtreeValidation::ConcurrentChange(format!(
+                    "descendant '{desc_path}' under '{root_path}' vanished before ReplaceSubtree"
+                )));
+            }
+        }
+    }
+
+    Ok(SubtreeValidation::Clean)
+}
+
+fn validate_enumerated_subtree(
+    root_path: &RelPath,
+    root_item_id: &str,
+    items: &[sumsync_model::DeltaItem],
+    planned_set: &HashSet<&RelPath>,
+    snapshot: &EndpointSnapshot,
+) -> SubtreeValidation {
+    let mut by_id: HashMap<&str, &sumsync_model::DeltaItem> = HashMap::with_capacity(items.len());
+    for item in items {
+        if !item.deleted {
+            by_id.insert(item.item_id.as_str(), item);
+        }
+    }
+
+    let mut seen_planned: HashSet<RelPath> = HashSet::with_capacity(planned_set.len());
+    for item in by_id.values() {
+        if item.item_id == root_item_id {
+            continue;
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        let mut cur = Some(*item);
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut reached_root = false;
+        while let Some(node) = cur {
+            if !visited.insert(node.item_id.as_str()) {
+                return SubtreeValidation::ConcurrentChange(format!(
+                    "cycle detected while enumerating subtree '{root_path}'"
+                ));
+            }
+            segments.push(node.name.as_str());
+            match node.parent_id.as_deref() {
+                Some(pid) if pid == root_item_id => {
+                    reached_root = true;
+                    break;
+                }
+                Some(pid) => cur = by_id.get(pid).copied(),
+                None => break,
+            }
+        }
+        if !reached_root {
+            return SubtreeValidation::ConcurrentChange(format!(
+                "unlinked item '{}' appeared while enumerating subtree '{root_path}'",
+                item.name
+            ));
+        }
+        segments.reverse();
+        let Ok(rel_suffix) = RelPath::from_segments(segments) else {
+            return SubtreeValidation::ConcurrentChange(format!(
+                "invalid child path '{}' appeared under '{root_path}'",
+                item.name
+            ));
+        };
+        let full_path = root_path.join_path(&rel_suffix);
+        if !planned_set.contains(&full_path) {
+            return SubtreeValidation::ConcurrentChange(format!(
+                "unexpected child '{full_path}' appeared under '{root_path}' after scan"
+            ));
+        }
+        let (Some(expected), Some(meta)) =
+            (snapshot.entries.get(&full_path), item.metadata.as_ref())
+        else {
+            return SubtreeValidation::ConcurrentChange(format!(
+                "descendant '{full_path}' metadata mismatch for '{root_path}'"
+            ));
+        };
+        let live_entry = FileEntry {
+            path: full_path.clone(),
+            kind: meta.kind,
+            size: meta.size,
+            mtime_ms: meta.mtime_ms,
+            file_id: meta.file_id.clone(),
+            etag: meta.etag.clone(),
+            ctag: meta.ctag.clone(),
+            hash: meta.hash.clone(),
+            symlink_target: meta.symlink_target.clone(),
+            unix_mode: meta.unix_mode,
+        };
+        if !entry_matches_snapshot_state(&live_entry, expected) {
+            return SubtreeValidation::ConcurrentChange(format!(
+                "descendant '{full_path}' under '{root_path}' changed concurrently after scan"
+            ));
+        }
+        if !seen_planned.insert(full_path.clone()) {
+            return SubtreeValidation::ConcurrentChange(format!(
+                "NFC collision detected for '{full_path}' under '{root_path}'"
+            ));
+        }
+    }
+
+    if seen_planned.len() != planned_set.len() {
+        for desc_path in planned_set {
+            if !seen_planned.contains(*desc_path) {
+                return SubtreeValidation::ConcurrentChange(format!(
+                    "descendant '{desc_path}' under '{root_path}' vanished before ReplaceSubtree"
+                ));
+            }
+        }
+    }
+
+    SubtreeValidation::Clean
+}
+
+fn entry_matches_snapshot_state(actual: &FileEntry, expected: &FileEntry) -> bool {
+    if actual.kind != expected.kind {
+        return false;
+    }
+    if actual.kind != EntryKind::Directory
+        && (actual.size != expected.size || actual.mtime_ms != expected.mtime_ms)
+    {
+        return false;
+    }
+    if expected.file_id.is_some() && actual.file_id != expected.file_id {
+        return false;
+    }
+    if expected.etag.is_some() && actual.etag != expected.etag {
+        return false;
+    }
+    if expected.ctag.is_some() && actual.ctag != expected.ctag {
+        return false;
+    }
+    if actual.kind == EntryKind::Symlink && actual.symlink_target != expected.symlink_target {
+        return false;
+    }
+    true
 }
 
 fn abort_unplanned_prior_resumable_ops(

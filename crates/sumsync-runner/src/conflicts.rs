@@ -391,6 +391,15 @@ async fn run_conflict_resolution_under_lease(
         return Err(RunnerError::Cancelled);
     }
 
+    // Probe both endpoints before Startup Reconciliation so reconciliation observes dynamic
+    // protocol capabilities (`supports_atomic_rename`, `case_folding`, etc.) rather than
+    // unprobed constructor defaults (`docs/specs/runner.md` §8.1, issue #131).
+    let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    lease_monitor.verify(store, &options.emitter)?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
     // Phase 0b: Full Startup Reconciliation strictly under lock before scanning or resolving.
     let reconcile_outcome = reconcile_startup_state(
         store,
@@ -445,6 +454,7 @@ async fn run_conflict_resolution_under_lease(
         plan_opts,
         &options.cancel,
         &options.emitter,
+        Some((left_root, right_root)),
     )
     .await
     {

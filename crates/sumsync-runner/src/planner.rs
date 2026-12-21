@@ -149,6 +149,7 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
     options: PlanOptions,
     cancel: &CancellationToken,
     emitter: &EventEmitter,
+    pre_probed_roots: Option<(RootInfo, RootInfo)>,
 ) -> Result<PlanOutcome, RunnerError> {
     if cancel.is_cancelled() {
         return Err(RunnerError::Cancelled);
@@ -156,7 +157,10 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
 
     let compiled_filters = config.validate()?;
 
-    let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    let (left_root, right_root) = match pre_probed_roots {
+        Some(roots) => roots,
+        None => tokio::try_join!(left.probe_root(), right.probe_root())?,
+    };
     if cancel.is_cancelled() {
         return Err(RunnerError::Cancelled);
     }
