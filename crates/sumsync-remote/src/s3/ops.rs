@@ -1,0 +1,1110 @@
+//! [`StorageEndpoint`] implementation for [`S3Endpoint`] (`docs/specs/remote.md` §8.3, §8.4.3).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use opendal::raw::oio::List as _;
+use opendal::raw::{Access as _, OpList, normalize_path};
+use opendal::{Metadata, Operator};
+use sumsync_model::{
+    ContentHash, DirectoryPruneDecision, EndpointCapabilities, EndpointSnapshot, EntryKind,
+    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, VerifyPolicy,
+};
+use sumsync_storage::{
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ResumeContext, ScanOptions,
+    ScanResult, StorageEndpoint, StorageError, WriteReceipt, is_matching_temp_file,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::{Mutex, mpsc};
+
+use super::http::{CapturedS3HttpResponse, S3HttpRequestOverrides, with_s3_http_context};
+use super::{
+    S3_MULTIPART_PART_SIZE, S3Endpoint, entry_from_metadata, map_s3_error, verify_expected_state,
+};
+use crate::common::{is_system_scan_entry, normalize_sibling_names};
+use crate::webdav::strong_if_match_value;
+
+/// Bounded streaming chunk size (`64 KiB`).
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// Bounded in-flight chunk channel capacity for `read_stream`.
+const READER_CAPACITY: usize = 8;
+
+// ============================================================================
+// Bounded streaming reader
+// ============================================================================
+
+struct S3StreamReader {
+    rx: mpsc::Receiver<Result<Bytes, StorageError>>,
+    buf: Bytes,
+    pos: usize,
+    done: bool,
+}
+
+impl AsyncRead for S3StreamReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if this.pos < this.buf.len() {
+                let avail = this.buf.len() - this.pos;
+                let n = avail.min(buf.remaining());
+                buf.put_slice(&this.buf[this.pos..this.pos + n]);
+                this.pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            if this.done {
+                return Poll::Ready(Ok(()));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    this.buf = chunk;
+                    this.pos = 0;
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.done = true;
+                    this.buf = Bytes::new();
+                    this.pos = 0;
+                    return Poll::Ready(Err(io::Error::other(err.to_string())));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    this.buf = Bytes::new();
+                    this.pos = 0;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Multipart abort guard (I4, I12)
+// ============================================================================
+
+/// Ensures an in-flight S3 multipart upload is aborted if `write_stream` is dropped/cancelled
+/// before completion. Explicit error paths call [`Self::abort_now`] so `AbortMultipartUpload`
+/// completes synchronously before returning `Err`.
+struct MultipartAbortGuard {
+    slot: Arc<Mutex<Option<opendal::Writer>>>,
+    armed: bool,
+}
+
+impl MultipartAbortGuard {
+    fn new(writer: opendal::Writer) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(Some(writer))),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn abort_now(&mut self) {
+        self.armed = false;
+        if let Some(mut writer) = self.slot.lock().await.take() {
+            let _ = with_s3_http_context(S3HttpRequestOverrides::default(), writer.abort()).await;
+        }
+    }
+}
+
+impl Drop for MultipartAbortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let slot = Arc::clone(&self.slot);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(mut writer) = slot.lock().await.take() {
+                    let _ = with_s3_http_context(S3HttpRequestOverrides::default(), writer.abort())
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+// ============================================================================
+// Path & metadata helpers
+// ============================================================================
+
+/// Returns `dir` with a trailing `/` (unless empty/root, which becomes `"/"`).
+fn dir_wire_path(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+fn synthetic_dir_entry(path: &RelPath) -> FileEntry {
+    FileEntry {
+        path: path.clone(),
+        kind: EntryKind::Directory,
+        size: 0,
+        mtime_ms: 0,
+        file_id: None,
+        etag: None,
+        ctag: None,
+        hash: None,
+        symlink_target: None,
+        unix_mode: None,
+    }
+}
+
+/// Checks exact object key, explicit 0-byte `dir/` marker, and virtual prefix existence.
+async fn stat_wire(
+    op: &Operator,
+    path: &RelPath,
+    wire: &str,
+    is_dir_hint: bool,
+) -> Result<Option<FileEntry>, StorageError> {
+    if !is_dir_hint {
+        let (res, cap) =
+            with_s3_http_context(S3HttpRequestOverrides::default(), op.stat(wire)).await;
+        match res {
+            Ok(meta) => {
+                return Ok(Some(entry_from_metadata(
+                    path,
+                    &meta,
+                    cap.last_etag.as_deref(),
+                )));
+            }
+            Err(err) if err.kind() == opendal::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_s3_error(&err, &cap, Some(path), false)),
+        }
+    }
+
+    let dir_wire = dir_wire_path(wire);
+    let (dir_res, dir_cap) =
+        with_s3_http_context(S3HttpRequestOverrides::default(), op.stat(&dir_wire)).await;
+    match dir_res {
+        Ok(meta) => {
+            let mut entry = entry_from_metadata(path, &meta, dir_cap.last_etag.as_deref());
+            entry.kind = EntryKind::Directory;
+            entry.size = 0;
+            return Ok(Some(entry));
+        }
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => {}
+        Err(err) => return Err(map_s3_error(&err, &dir_cap, Some(path), false)),
+    }
+
+    // Virtual directory check: stream with `max-keys=1` and stop after the very first entry
+    // (using `op.list_with(...).limit(1)` would drain every page in OpenDAL 0.57).
+    let dir_norm_wire = normalize_path(&dir_wire);
+    let list_args = OpList::new().with_recursive(true).with_limit(1);
+    let (list_res, list_cap) = with_s3_http_context(S3HttpRequestOverrides::default(), async {
+        let (_, mut lister) = op.inner().list(&dir_norm_wire, list_args).await?;
+        lister.next().await
+    })
+    .await;
+    match list_res {
+        Ok(Some(item)) => {
+            if !item.path().trim_matches('/').is_empty() && item.path() != "/" {
+                Ok(Some(synthetic_dir_entry(path)))
+            } else {
+                Ok(None)
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(map_s3_error(&err, &list_cap, Some(path), false)),
+    }
+}
+
+/// Checks whether a directory prefix has any non-marker child objects underneath it.
+///
+/// Requests a single page with `max-keys=2` (at most the `dir/` marker itself plus one real
+/// child) and stops immediately without draining subsequent pages.
+async fn has_non_marker_children(
+    op: &Operator,
+    dir_wire: &str,
+    path: &RelPath,
+) -> Result<bool, StorageError> {
+    let dir_norm = dir_wire.trim_matches('/');
+    let dir_norm_wire = normalize_path(dir_wire);
+    let list_args = OpList::new().with_recursive(true).with_limit(2);
+    let (list_res, list_cap) = with_s3_http_context(S3HttpRequestOverrides::default(), async {
+        let (_, mut lister) = op.inner().list(&dir_norm_wire, list_args).await?;
+        for _ in 0..2 {
+            let Some(item) = lister.next().await? else {
+                return Ok(false);
+            };
+            let p = item.path().trim_matches('/');
+            if !p.is_empty() && p != dir_norm {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await;
+    list_res.map_err(|err| map_s3_error(&err, &list_cap, Some(path), false))
+}
+
+/// Reads a single-part upload (`<= 8 MiB`) from `stream`, computing streaming `Blake3` and
+/// failing closed on length mismatches or unexpected overflow past `S3_MULTIPART_PART_SIZE`.
+async fn read_single_part_with_hash(
+    mut stream: BoxAsyncRead,
+    path: &RelPath,
+    total_size: u64,
+) -> Result<(Bytes, ContentHash), StorageError> {
+    let mut hasher = ContentHasher::new(HashAlgorithm::Blake3);
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let capacity = usize::try_from(total_size)
+        .unwrap_or(S3_MULTIPART_PART_SIZE)
+        .min(S3_MULTIPART_PART_SIZE);
+    let mut collected = BytesMut::with_capacity(capacity);
+    let mut bytes_written: u64 = 0;
+
+    loop {
+        let n = stream.read(&mut buf).await.map_err(|err| {
+            StorageError::Transient(format!("error reading source stream: {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let next_total = bytes_written.saturating_add(n as u64);
+        if next_total > S3_MULTIPART_PART_SIZE as u64 {
+            return Err(StorageError::VerificationMismatch {
+                path: path.clone(),
+                expected: format!("{total_size} bytes"),
+                actual: format!(">{S3_MULTIPART_PART_SIZE} bytes"),
+            });
+        }
+        let chunk = &buf[..n];
+        hasher.update(chunk);
+        collected.extend_from_slice(chunk);
+        bytes_written = next_total;
+    }
+
+    if bytes_written != total_size {
+        return Err(StorageError::VerificationMismatch {
+            path: path.clone(),
+            expected: format!("{total_size} bytes"),
+            actual: format!("{bytes_written} bytes"),
+        });
+    }
+
+    Ok((collected.freeze(), hasher.finalize()))
+}
+
+/// Tree node built during S3 recursive listing to run per-directory NFC collision detection,
+/// virtual directory synthesis, and `options.prune_rules` skipping in exact top-down order.
+#[derive(Default)]
+struct RawListingTree {
+    /// Raw parent path (`""` for root) -> set of raw immediate child segment names.
+    children: BTreeMap<String, BTreeSet<String>>,
+    /// Explicit metadata for file keys (without trailing `/`).
+    files: HashMap<String, Metadata>,
+    /// Explicit metadata for 0-byte `dir/` marker keys (stored without trailing `/`).
+    dir_markers: HashMap<String, Metadata>,
+}
+
+impl RawListingTree {
+    fn insert_key(&mut self, raw_key: &str, is_dir_marker: bool, meta: Metadata) {
+        let segments: Vec<&str> = raw_key
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return;
+        }
+
+        // Synthesize intermediate directory parent->child links.
+        let mut parent = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            self.children
+                .entry(parent.clone())
+                .or_default()
+                .insert((*seg).to_owned());
+            let full = if parent.is_empty() {
+                (*seg).to_owned()
+            } else {
+                format!("{parent}/{seg}")
+            };
+            if idx + 1 < segments.len() {
+                parent = full;
+            } else if is_dir_marker {
+                self.dir_markers.insert(full, meta);
+                return;
+            } else {
+                self.files.insert(full, meta);
+                return;
+            }
+        }
+    }
+
+    fn is_dir(&self, raw_path: &str) -> bool {
+        self.dir_markers.contains_key(raw_path) || self.children.contains_key(raw_path)
+    }
+}
+
+// ============================================================================
+// StorageEndpoint implementation
+// ============================================================================
+
+#[async_trait]
+#[allow(clippy::too_many_lines)]
+impl StorageEndpoint for S3Endpoint {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn capabilities(&self) -> EndpointCapabilities {
+        EndpointCapabilities::s3_object_store()
+    }
+
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        let op = self.operator().await?;
+
+        // Verify bucket/endpoint reachability & credentials via a single `ListObjectsV2?max-keys=1`
+        // request (streaming lister stopped after 1 item so OpenDAL never drains subsequent pages).
+        // S3 keys are strictly byte/UTF-8 case-sensitive (`CaseFoldingMode::None`), so no
+        // write-based case probe is needed (§8.3.1).
+        let list_args = OpList::new().with_limit(1);
+        let (list_res, cap) = with_s3_http_context(S3HttpRequestOverrides::default(), async {
+            let (_, mut lister) = op.inner().list("/", list_args).await?;
+            let _ = lister.next().await?;
+            Ok::<(), opendal::Error>(())
+        })
+        .await;
+        if let Err(err) = list_res {
+            return Err(map_s3_error(&err, &cap, None, true));
+        }
+        if let Some(status) = cap.last_status
+            && status >= 400
+        {
+            return Err(crate::common::classify_remote_failure(
+                crate::common::RemoteFailureKind::from_http_status(status),
+                format!(
+                    "HTTP {status} probing S3 bucket '{}' prefix '{}'",
+                    self.config.bucket, self.normalized_root
+                ),
+                None,
+                cap.last_retry_after_secs,
+            ));
+        }
+
+        let endpoint_label = self
+            .config
+            .endpoint_url
+            .as_deref()
+            .map_or("aws", |u| u.trim_end_matches('/'));
+        let fingerprint = format!(
+            "s3:{endpoint_label}:{}:{}:{}",
+            self.config.region, self.config.bucket, self.normalized_root
+        );
+        self.set_root_fingerprint(fingerprint.clone());
+
+        Ok(RootInfo {
+            fingerprint,
+            root_id: None,
+        })
+    }
+
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.scan_with_options(cursor, &ScanOptions::default())
+            .await
+    }
+
+    async fn scan_with_options(
+        &self,
+        _cursor: Option<&str>,
+        options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
+        let op = self.operator().await?;
+
+        let (list_res, list_cap) = with_s3_http_context(
+            S3HttpRequestOverrides::default(),
+            op.list_with("/").recursive(true),
+        )
+        .await;
+        let raw_entries = list_res.map_err(|err| map_s3_error(&err, &list_cap, None, true))?;
+        if let Some(status) = list_cap.last_status
+            && status >= 400
+        {
+            return Err(crate::common::classify_remote_failure(
+                crate::common::RemoteFailureKind::from_http_status(status),
+                format!(
+                    "HTTP {status} listing S3 bucket '{}' prefix '{}'",
+                    self.config.bucket, self.normalized_root
+                ),
+                None,
+                list_cap.last_retry_after_secs,
+            ));
+        }
+
+        let mut tree = RawListingTree::default();
+        for item in raw_entries {
+            let item_path = item.path();
+            let trimmed = item_path.trim_start_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_dir_marker = item_path.ends_with('/');
+            let key_no_slash = trimmed.trim_end_matches('/');
+            if key_no_slash.is_empty() {
+                continue;
+            }
+            // Skip `<version_folder>/` prefix and reserved temp prefixes at any depth (§8.3.3, §8.4.3).
+            if key_no_slash
+                .split('/')
+                .any(|seg| is_system_scan_entry(seg, &self.version_folder))
+            {
+                continue;
+            }
+            tree.insert_key(key_no_slash, is_dir_marker, item.metadata().clone());
+        }
+
+        let mut entries: BTreeMap<RelPath, FileEntry> = BTreeMap::new();
+        let mut issues: Vec<ScanIssue> = Vec::new();
+        let mut pruned_excluded_dirs: BTreeSet<RelPath> = BTreeSet::new();
+        let mut new_raw_rel: HashMap<RelPath, String> = HashMap::new();
+
+        // Top-down BFS: `(nfc_parent, raw_parent)` so sibling NFC collisions omit both colliding
+        // entries AND their descendants, and `prune_rules` skip pruned subtrees cleanly.
+        let mut queue: Vec<(Option<RelPath>, String)> = vec![(None, String::new())];
+        while let Some((nfc_parent, raw_parent)) = queue.pop() {
+            let Some(raw_children) = tree.children.get(&raw_parent) else {
+                continue;
+            };
+            let normalized = normalize_sibling_names(raw_children.iter());
+            for issue in normalized.issues {
+                let prefixed = match (&nfc_parent, issue) {
+                    (
+                        Some(parent),
+                        ScanIssue::NormalizationCollision {
+                            normalized_path,
+                            raw_names,
+                        },
+                    ) => {
+                        let full_norm = parent.join(&normalized_path).unwrap_or(normalized_path);
+                        ScanIssue::NormalizationCollision {
+                            normalized_path: full_norm,
+                            raw_names,
+                        }
+                    }
+                    (Some(parent), ScanIssue::InvalidLocalPath { raw_path, reason }) => {
+                        ScanIssue::InvalidLocalPath {
+                            raw_path: format!("{}/{raw_path}", parent.as_str()),
+                            reason,
+                        }
+                    }
+                    (_, other) => other,
+                };
+                issues.push(prefixed);
+            }
+
+            for (nfc_seg, raw_seg) in normalized.unique {
+                let rel_path = match &nfc_parent {
+                    Some(parent) => match parent.join(&nfc_seg) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            issues.push(ScanIssue::InvalidLocalPath {
+                                raw_path: format!("{}/{raw_seg}", parent.as_str()),
+                                reason: err.to_string(),
+                            });
+                            continue;
+                        }
+                    },
+                    None => nfc_seg.clone(),
+                };
+                let raw_rel_str = if raw_parent.is_empty() {
+                    raw_seg.clone()
+                } else {
+                    format!("{raw_parent}/{raw_seg}")
+                };
+                if raw_rel_str != rel_path.as_str() {
+                    new_raw_rel.insert(rel_path.clone(), raw_rel_str.clone());
+                }
+
+                let is_dir = tree.is_dir(&raw_rel_str);
+                if is_dir {
+                    let dir_entry = if let Some(meta) = tree.dir_markers.get(&raw_rel_str) {
+                        let mut e = entry_from_metadata(&rel_path, meta, None);
+                        e.kind = EntryKind::Directory;
+                        e.size = 0;
+                        e
+                    } else {
+                        synthetic_dir_entry(&rel_path)
+                    };
+                    entries.insert(rel_path.clone(), dir_entry);
+
+                    if let Some(rules) = options.prune_rules.as_ref() {
+                        match rules.classify_directory_prune(&rel_path) {
+                            DirectoryPruneDecision::Traverse => {}
+                            DirectoryPruneDecision::PruneSystemExcluded => continue,
+                            DirectoryPruneDecision::PruneUserExcluded => {
+                                pruned_excluded_dirs.insert(rel_path);
+                                continue;
+                            }
+                        }
+                    }
+                    queue.push((Some(rel_path), raw_rel_str));
+                } else if let Some(meta) = tree.files.get(&raw_rel_str) {
+                    entries.insert(rel_path.clone(), entry_from_metadata(&rel_path, meta, None));
+                }
+            }
+        }
+
+        self.write_state().raw_rel = new_raw_rel;
+
+        Ok(ScanResult::Full {
+            snapshot: EndpointSnapshot {
+                entries,
+                issues,
+                pruned_excluded_dirs,
+            },
+            new_cursor: None,
+        })
+    }
+
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        let op = self.operator().await?;
+        let wire = self.wire_path(path);
+        stat_wire(op, path, &wire, false).await
+    }
+
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        let op = self.operator().await?;
+        let wire = self.wire_path(path);
+
+        let (stat_res, stat_cap) =
+            with_s3_http_context(S3HttpRequestOverrides::default(), op.stat(&wire)).await;
+        let meta = stat_res.map_err(|err| map_s3_error(&err, &stat_cap, Some(path), false))?;
+        let total_size = meta.content_length();
+
+        let (reader_res, cap) =
+            with_s3_http_context(S3HttpRequestOverrides::default(), op.reader(&wire)).await;
+        let reader = reader_res.map_err(|err| map_s3_error(&err, &cap, Some(path), false))?;
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StorageError>>(READER_CAPACITY);
+        let path_owned = path.clone();
+
+        tokio::spawn(async move {
+            let mut pos = offset;
+            while pos < total_size {
+                let end = pos.saturating_add(STREAM_CHUNK_SIZE as u64).min(total_size);
+                let (res, cap) =
+                    with_s3_http_context(S3HttpRequestOverrides::default(), reader.read(pos..end))
+                        .await;
+                match res {
+                    Ok(buf) => {
+                        let bytes = buf.to_bytes();
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        pos = pos.saturating_add(bytes.len() as u64);
+                        if tx.send(Ok(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if cap.last_status == Some(416) {
+                            break;
+                        }
+                        let _ = tx
+                            .send(Err(map_s3_error(&err, &cap, Some(&path_owned), false)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Box::pin(S3StreamReader {
+            rx,
+            buf: Bytes::new(),
+            pos: 0,
+            done: false,
+        }))
+    }
+
+    async fn write_stream(
+        &self,
+        _op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        _mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        _resume_ctx: Option<ResumeContext>,
+        _on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        let op = self.operator().await?;
+        let caps = self.capabilities();
+        let target_wire = self.wire_path(path);
+
+        // 1. Pre-check `expected_target` and derive conditional write headers.
+        let mut if_not_exists = false;
+        let mut if_match: Option<String> = None;
+        if let Some(expected) = expected_target {
+            let actual = stat_wire(op, path, &target_wire, false).await?;
+            verify_expected_state(path, expected, actual.as_ref(), &caps)?;
+            if expected.exists {
+                if_match = strong_if_match_value(
+                    expected
+                        .etag
+                        .as_deref()
+                        .or_else(|| actual.as_ref().and_then(|e| e.etag.as_deref())),
+                );
+            } else {
+                if_not_exists = true;
+            }
+        }
+
+        let (bytes_written, stream_hash, source_hash) = if total_size
+            <= S3_MULTIPART_PART_SIZE as u64
+        {
+            // --- Single-part PutObject (`<= 8 MiB`) ---
+            let (payload, stream_hash) =
+                read_single_part_with_hash(stream, path, total_size).await?;
+            let bytes_written = payload.len() as u64;
+
+            // Strictly after source EOF and BEFORE `PutObject` (**I12**).
+            let source_hash = before_commit
+                .run()
+                .await?
+                .unwrap_or_else(|| stream_hash.clone());
+
+            let mut fut = op.write_with(&target_wire, payload);
+            if if_not_exists {
+                fut = fut.if_not_exists(true);
+            } else if let Some(ref etag) = if_match {
+                fut = fut.if_match(etag);
+            }
+
+            let (put_res, put_cap) =
+                with_s3_http_context(S3HttpRequestOverrides::default(), fut).await;
+            put_res.map_err(|err| map_s3_error(&err, &put_cap, Some(path), false))?;
+
+            (bytes_written, stream_hash, source_hash)
+        } else {
+            // --- Multipart Upload (`> 8 MiB`, `8 MiB` parts) ---
+            let mut w_fut = op
+                .writer_with(&target_wire)
+                .chunk(S3_MULTIPART_PART_SIZE)
+                .concurrent(1);
+            if if_not_exists {
+                w_fut = w_fut.if_not_exists(true);
+            } else if let Some(ref etag) = if_match {
+                w_fut = w_fut.if_match(etag);
+            }
+            let writer = w_fut.await.map_err(|err| {
+                map_s3_error(&err, &CapturedS3HttpResponse::default(), Some(path), false)
+            })?;
+
+            let mut guard = MultipartAbortGuard::new(writer);
+            let mut stream = stream;
+            let mut hasher = ContentHasher::new(HashAlgorithm::Blake3);
+            let mut read_buf = vec![0u8; STREAM_CHUNK_SIZE];
+            let mut part_buf = BytesMut::with_capacity(S3_MULTIPART_PART_SIZE);
+            let mut bytes_written: u64 = 0;
+
+            loop {
+                let n = match stream.read(&mut read_buf).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        guard.abort_now().await;
+                        return Err(StorageError::Transient(format!(
+                            "error reading source stream: {err}"
+                        )));
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+
+                let mut remaining = &read_buf[..n];
+                hasher.update(remaining);
+                bytes_written = bytes_written.saturating_add(n as u64);
+
+                while !remaining.is_empty() {
+                    let space = S3_MULTIPART_PART_SIZE - part_buf.len();
+                    let take = space.min(remaining.len());
+                    part_buf.extend_from_slice(&remaining[..take]);
+                    remaining = &remaining[take..];
+
+                    if part_buf.len() == S3_MULTIPART_PART_SIZE {
+                        let part = part_buf.split().freeze();
+                        let write_res = {
+                            let mut locked = guard.slot.lock().await;
+                            if let Some(ref mut w) = *locked {
+                                with_s3_http_context(
+                                    S3HttpRequestOverrides::default(),
+                                    w.write(part),
+                                )
+                                .await
+                            } else {
+                                unreachable!("multipart writer unexpectedly missing")
+                            }
+                        };
+                        if let (Err(err), cap) = write_res {
+                            guard.abort_now().await;
+                            return Err(map_s3_error(&err, &cap, Some(path), false));
+                        }
+                    }
+                }
+            }
+
+            // Queue the final partial part (OpenDAL holds the last written part in memory
+            // and only sends `CompleteMultipartUpload` when `writer.close()` is called).
+            if !part_buf.is_empty() {
+                let final_part = part_buf.freeze();
+                let write_res = {
+                    let mut locked = guard.slot.lock().await;
+                    if let Some(ref mut w) = *locked {
+                        with_s3_http_context(S3HttpRequestOverrides::default(), w.write(final_part))
+                            .await
+                    } else {
+                        unreachable!("multipart writer unexpectedly missing")
+                    }
+                };
+                if let (Err(err), cap) = write_res {
+                    guard.abort_now().await;
+                    return Err(map_s3_error(&err, &cap, Some(path), false));
+                }
+            }
+
+            if bytes_written != total_size {
+                guard.abort_now().await;
+                return Err(StorageError::VerificationMismatch {
+                    path: path.clone(),
+                    expected: format!("{total_size} bytes"),
+                    actual: format!("{bytes_written} bytes"),
+                });
+            }
+
+            let stream_hash = hasher.finalize();
+
+            // Strictly after source EOF and BEFORE `CompleteMultipartUpload` (**I12**).
+            let source_hash = match before_commit.run().await {
+                Ok(h) => h.unwrap_or_else(|| stream_hash.clone()),
+                Err(err) => {
+                    guard.abort_now().await;
+                    return Err(err);
+                }
+            };
+
+            let close_res = {
+                let mut locked = guard.slot.lock().await;
+                if let Some(ref mut w) = *locked {
+                    with_s3_http_context(S3HttpRequestOverrides::default(), w.close()).await
+                } else {
+                    unreachable!("multipart writer unexpectedly missing")
+                }
+            };
+            if let (Err(err), cap) = close_res {
+                guard.abort_now().await;
+                return Err(map_s3_error(&err, &cap, Some(path), false));
+            }
+
+            guard.disarm();
+            (bytes_written, stream_hash, source_hash)
+        };
+
+        if verify == VerifyPolicy::VerifyReadBack {
+            let actual_hash = self.compute_hash(path, source_hash.alg).await?;
+            if actual_hash != source_hash {
+                return Err(StorageError::VerificationMismatch {
+                    path: path.clone(),
+                    expected: source_hash.value,
+                    actual: actual_hash.value,
+                });
+            }
+        }
+
+        // Capture fresh post-write server LastModified + ETag so `preserves_mtime = false`
+        // converges with 0 actions on immediate re-plan (**I1**).
+        let entry = stat_wire(op, path, &target_wire, false)
+            .await?
+            .ok_or_else(|| {
+                StorageError::Transient(format!(
+                    "S3 object '{path}' vanished immediately after write"
+                ))
+            })?;
+
+        let verified_hash = match verify {
+            VerifyPolicy::SizeOnly => None,
+            VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => Some(stream_hash),
+        };
+
+        Ok(WriteReceipt {
+            entry,
+            bytes_written,
+            verified_hash,
+        })
+    }
+
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        let op = self.operator().await?;
+        let dir_wire = dir_wire_path(&self.wire_path(path));
+        // OpenDAL's `SimulateLayer` creates an explicit 0-byte `dir/` marker object on S3.
+        let (res, cap) =
+            with_s3_http_context(S3HttpRequestOverrides::default(), op.create_dir(&dir_wire)).await;
+        res.map_err(|err| map_s3_error(&err, &cap, Some(path), false))
+    }
+
+    async fn create_symlink(
+        &self,
+        _path: &RelPath,
+        _target: &str,
+        _expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        Err(StorageError::Unsupported {
+            endpoint: self.id.clone(),
+            op: "create_symlink".to_owned(),
+        })
+    }
+
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        let op = self.operator().await?;
+        let caps = self.capabilities();
+        let from_wire = self.wire_path(from);
+        let to_wire = self.wire_path(to);
+
+        let src_actual = stat_wire(op, from, &from_wire, false).await?;
+        verify_expected_state(from, expected_source, src_actual.as_ref(), &caps)?;
+
+        let Some(src_entry) = src_actual else {
+            return Err(StorageError::PreconditionFailed {
+                path: from.clone(),
+                reason: "source object does not exist".to_owned(),
+            });
+        };
+        if src_entry.kind == EntryKind::Directory {
+            return Err(StorageError::Unsupported {
+                endpoint: self.id.clone(),
+                op: "move_entry_if_unchanged (directory move is unsupported on S3)".to_owned(),
+            });
+        }
+
+        let dst_actual = stat_wire(op, to, &to_wire, false).await?;
+        verify_expected_state(to, expected_target, dst_actual.as_ref(), &caps)?;
+
+        if from_wire == to_wire {
+            return Ok(src_entry);
+        }
+
+        let src_if_match = strong_if_match_value(
+            expected_source
+                .etag
+                .as_deref()
+                .or(src_entry.etag.as_deref()),
+        );
+
+        let mut copy_fut = op.copy_with(&from_wire, &to_wire);
+        if expected_target.exists {
+            if let Some(dst_etag) = strong_if_match_value(
+                expected_target
+                    .etag
+                    .as_deref()
+                    .or_else(|| dst_actual.as_ref().and_then(|e| e.etag.as_deref())),
+            ) {
+                copy_fut = copy_fut.if_match(&dst_etag);
+            }
+        } else {
+            copy_fut = copy_fut.if_not_exists(true);
+        }
+
+        // Rely on the pre-op `stat_wire` + `verify_expected_state` above for source verification
+        // rather than injecting an unsigned post-signing `x-amz-copy-source-if-match` header.
+        let (copy_res, copy_cap) =
+            with_s3_http_context(S3HttpRequestOverrides::default(), copy_fut).await;
+        copy_res.map_err(|err| map_s3_error(&err, &copy_cap, Some(to), false))?;
+
+        let (del_res, del_cap) = with_s3_http_context(
+            S3HttpRequestOverrides {
+                delete_if_match: src_if_match,
+            },
+            op.delete(&from_wire),
+        )
+        .await;
+        del_res.map_err(|err| map_s3_error(&err, &del_cap, Some(from), false))?;
+
+        self.forget_raw_rel(from);
+
+        stat_wire(op, to, &to_wire, false).await?.ok_or_else(|| {
+            StorageError::Transient(format!(
+                "S3 object '{to}' vanished immediately after CopyObject+DeleteObject"
+            ))
+        })
+    }
+
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        let op = self.operator().await?;
+        let caps = self.capabilities();
+        let wire = self.wire_path(path);
+
+        // When deleting a directory, check exact file-key conflict with `op.stat(&wire)` and then
+        // run a single `max-keys=2` `ListObjectsV2` check (`has_non_marker_children`) instead of
+        // also letting `SimulateLayer::simulate_stat` issue a separate `max-keys=1` LIST request.
+        if expected.exists && expected.kind == Some(EntryKind::Directory) {
+            let (file_res, file_cap) =
+                with_s3_http_context(S3HttpRequestOverrides::default(), op.stat(&wire)).await;
+            match file_res {
+                Ok(meta) => {
+                    let file_entry =
+                        entry_from_metadata(path, &meta, file_cap.last_etag.as_deref());
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!("expected kind Directory, found {:?}", file_entry.kind),
+                    });
+                }
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => {}
+                Err(err) => return Err(map_s3_error(&err, &file_cap, Some(path), false)),
+            }
+
+            let dir_wire = dir_wire_path(&wire);
+            if has_non_marker_children(op, &dir_wire, path).await? {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "refusing to delete non-empty S3 directory".to_owned(),
+                });
+            }
+            let (del_res, del_cap) =
+                with_s3_http_context(S3HttpRequestOverrides::default(), op.delete(&dir_wire)).await;
+            return match del_res {
+                Ok(()) => {
+                    self.forget_raw_rel(path);
+                    Ok(())
+                }
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => {
+                    self.forget_raw_rel(path);
+                    Ok(())
+                }
+                Err(err) => Err(map_s3_error(&err, &del_cap, Some(path), false)),
+            };
+        }
+
+        let actual = stat_wire(op, path, &wire, false).await?;
+        verify_expected_state(path, expected, actual.as_ref(), &caps)?;
+
+        let Some(entry) = actual else {
+            self.forget_raw_rel(path);
+            return Ok(());
+        };
+
+        if entry.kind == EntryKind::Directory {
+            let dir_wire = dir_wire_path(&wire);
+            if has_non_marker_children(op, &dir_wire, path).await? {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "refusing to delete non-empty S3 directory".to_owned(),
+                });
+            }
+            let (del_res, del_cap) =
+                with_s3_http_context(S3HttpRequestOverrides::default(), op.delete(&dir_wire)).await;
+            return match del_res {
+                Ok(()) => {
+                    self.forget_raw_rel(path);
+                    Ok(())
+                }
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => {
+                    self.forget_raw_rel(path);
+                    Ok(())
+                }
+                Err(err) => Err(map_s3_error(&err, &del_cap, Some(path), false)),
+            };
+        }
+
+        let delete_if_match =
+            strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()));
+        let (del_res, del_cap) =
+            with_s3_http_context(S3HttpRequestOverrides { delete_if_match }, op.delete(&wire))
+                .await;
+        match del_res {
+            Ok(()) => {
+                self.forget_raw_rel(path);
+                Ok(())
+            }
+            Err(err) if err.kind() == opendal::ErrorKind::NotFound => {
+                self.forget_raw_rel(path);
+                Ok(())
+            }
+            Err(err) => Err(map_s3_error(&err, &del_cap, Some(path), false)),
+        }
+    }
+
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        let op = self.operator().await?;
+        let (list_res, list_cap) = with_s3_http_context(
+            S3HttpRequestOverrides::default(),
+            op.list_with("/").recursive(true),
+        )
+        .await;
+        let entries = list_res.map_err(|err| map_s3_error(&err, &list_cap, None, true))?;
+
+        let mut removed = 0usize;
+        for entry in entries {
+            let key = entry.path().trim_start_matches('/');
+            if key.is_empty() || key.ends_with('/') {
+                continue;
+            }
+            let file_name = key.rsplit('/').next().unwrap_or(key);
+            if is_matching_temp_file(file_name, &self.job8, op_id_filter) {
+                let (del_res, _) =
+                    with_s3_http_context(S3HttpRequestOverrides::default(), op.delete(key)).await;
+                if del_res.is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        let mut reader = self.read_stream(path, 0).await?;
+        let mut hasher = ContentHasher::new(alg);
+        let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+        loop {
+            let n = reader.read(&mut buf).await.map_err(|err| {
+                StorageError::Transient(format!("error hashing S3 object '{path}': {err}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize())
+    }
+
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        _path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        let temp_rel = self.temp_rel_path(op_id)?;
+        self.compute_hash(&temp_rel, alg).await
+    }
+}

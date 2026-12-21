@@ -267,6 +267,38 @@ impl EndpointCapabilities {
         }
     }
 
+    /// Preset for S3 and S3-compatible object stores (AWS S3, `MinIO`, R2, B2, Garage, Hetzner).
+    ///
+    /// Object keys are strictly UTF-8 byte case-sensitive (`CaseFoldingMode::None`), uploads are
+    /// atomically visible on `PutObject` / `CompleteMultipartUpload`, single-file server-side
+    /// move is supported via `CopyObject` + `DeleteObject`, and directory rename is NOT supported
+    /// (`supports_dir_move = false`, activating per-file versioning and Startup Reconciliation
+    /// fallbacks in `sumsync-runner`). `ETag` is NOT a cryptographic content hash and S3
+    /// `LastModified` is server upload time (`preserves_mtime = false`).
+    pub fn s3_object_store() -> Self {
+        Self {
+            case_folding: CaseFoldingMode::None,
+            supports_server_side_move: true,
+            supports_dir_move: false,
+            supports_case_only_rename: true,
+            supports_delta_scan: false,
+            preserves_mtime: false,
+            mtime_granularity_ms: 1_000,
+            supports_atomic_rename: true,
+            supports_symlinks: false,
+            preferred_hash: None,
+            supported_hashes: Vec::new(),
+            max_path_len: Some(1_024),
+            root_prefix_len: 0,
+            max_component_len: None,
+            disallowed_chars: String::new(),
+            forbids_leading_space: false,
+            forbids_trailing_space_or_dot: false,
+            forbids_windows_reserved_names: false,
+            forbids_onedrive_reserved_names: false,
+        }
+    }
+
     /// Returns `true` iff this endpoint is strictly case-sensitive (`case_folding == None`).
     #[must_use]
     pub const fn is_case_sensitive(&self) -> bool {
@@ -330,5 +362,35 @@ impl EndpointCapabilities {
             .iter()
             .copied()
             .find(|&alg| other.supported_hashes.contains(&alg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_object_store_preset_matches_spec() {
+        let caps = EndpointCapabilities::s3_object_store();
+        assert_eq!(caps.case_folding, CaseFoldingMode::None);
+        assert!(caps.is_case_sensitive());
+        assert!(caps.supports_case_only_rename);
+        assert!(caps.supports_atomic_rename);
+        assert!(caps.supports_server_side_move);
+        assert!(!caps.supports_dir_move);
+        assert!(!caps.supports_delta_scan);
+        assert!(!caps.preserves_mtime);
+        assert_eq!(caps.mtime_granularity_ms, 1_000);
+        assert!(!caps.supports_symlinks);
+        assert_eq!(caps.preferred_hash, None);
+        assert_eq!(caps.supported_hashes, [] as [HashAlgorithm; 0]);
+        assert_eq!(caps.max_path_len, Some(1_024));
+        assert_eq!(caps.max_component_len, None);
+        assert_eq!(caps.root_prefix_len, 0);
+        assert_eq!(caps.disallowed_chars, "");
+        assert!(!caps.forbids_leading_space);
+        assert!(!caps.forbids_trailing_space_or_dot);
+        assert!(!caps.forbids_windows_reserved_names);
+        assert!(!caps.forbids_onedrive_reserved_names);
     }
 }

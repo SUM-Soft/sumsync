@@ -50,6 +50,7 @@ mod http;
 mod ops;
 mod probe_ops;
 
+pub(crate) use self::http::ensure_rustls_ring_provider;
 use self::http::{CapturedHttpResponse, WebDavHttpFetch};
 
 /// Default maximum number of concurrent WebDAV operations.
