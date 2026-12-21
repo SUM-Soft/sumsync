@@ -1,5 +1,4 @@
-//! Pure-Rust SMB2/3 backend (`SmbEndpoint`) — SumSync Step 8e (`docs/specs/remote.md` §8.1, §8.3,
-//! §8.4.4).
+//! Pure-Rust SMB2/3 backend (`SmbEndpoint`) (`docs/specs/remote.md` §8.1, §8.3, §8.4.4).
 //!
 //! Implements [`sumsync_storage::StorageEndpoint`] and [`sumsync_storage::CaseProbeOps`] over
 //! SMB2/3 using `smb2 0.35` (100% pure Rust, zero `libsmbclient` / OpenSSL / SSPI / `aws-lc-sys`

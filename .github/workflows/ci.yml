@@ -183,9 +183,31 @@ jobs:
       - name: Check & test on MSRV 1.89.0
         run: cargo test --workspace --locked
 
+  remote-docker-e2e:
+    name: Remote Docker Integration & E2E (SFTP, WebDAV, S3, SMB2/3)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run containerized remote integration & cross-protocol E2E suites
+        shell: bash
+        run: bash scripts/run-remote-docker-e2e.sh
+
+      - name: Ensure Docker test stack is torn down
+        if: always()
+        shell: bash
+        run: docker compose -p sumsync-remote-e2e -f scripts/docker-remote/docker-compose.yml down -v --remove-orphans || true
+
   ci-gate:
     name: CI Gate
-    needs: [changes, lint-and-dag, test, msrv]
+    needs: [changes, lint-and-dag, test, msrv, remote-docker-e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -197,12 +219,14 @@ jobs:
           LINT_RESULT: ${{ needs.lint-and-dag.result }}
           TEST_RESULT: ${{ needs.test.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
+          REMOTE_DOCKER_RESULT: ${{ needs.remote-docker-e2e.result }}
         run: |
           set -euo pipefail
           echo "changes=${CHANGES_RESULT} (code=${CODE_CHANGED})"
           echo "lint-and-dag=${LINT_RESULT}"
           echo "test=${TEST_RESULT}"
           echo "msrv=${MSRV_RESULT}"
+          echo "remote-docker-e2e=${REMOTE_DOCKER_RESULT}"
 
           if [[ "${CHANGES_RESULT}" != "success" ]]; then
             echo "::error::Change detection job did not succeed (${CHANGES_RESULT})."
@@ -210,7 +234,7 @@ jobs:
           fi
 
           if [[ "${CODE_CHANGED}" == "true" ]]; then
-            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}"; do
+            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}" "remote-docker-e2e:${REMOTE_DOCKER_RESULT}"; do
               job="${pair%%:*}"
               res="${pair#*:}"
               if [[ "${res}" != "success" ]]; then
@@ -220,7 +244,7 @@ jobs:
             done
             echo "All required CI jobs succeeded."
           else
-            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}"; do
+            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}" "remote-docker-e2e:${REMOTE_DOCKER_RESULT}"; do
               job="${pair%%:*}"
               res="${pair#*:}"
               if [[ "${res}" != "skipped" && "${res}" != "success" ]]; then

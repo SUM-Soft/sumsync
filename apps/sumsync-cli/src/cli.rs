@@ -25,7 +25,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level CLI subcommands (`v0.1`–`v0.3` Local & OneDrive Personal CLI).
+/// Top-level CLI subcommands for local, OneDrive Personal, and NAS/cloud remote sync.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Manage persisted sync job definitions.
@@ -1287,7 +1287,7 @@ mod tests {
 
     /// User-facing `--help` text MUST NOT reference internal roadmap milestones (`Step 8d`,
     /// `v0.4`, ...): they are meaningless to end users and go stale as soon as the milestone
-    /// ships. Describe current behavior instead (e.g. "not yet available").
+    /// ships. Describe current behavior instead.
     #[test]
     fn help_text_has_no_internal_roadmap_references() {
         fn walk(cmd: &mut clap::Command, path: &str, offenders: &mut Vec<String>) {
@@ -1319,6 +1319,45 @@ mod tests {
             Some("v0.4".to_owned())
         );
         assert_eq!(find_roadmap_reference("Step back; v0.x"), None);
+    }
+
+    /// Strips any trailing `#[cfg(test)] mod tests { ... }` section so source scans inspect
+    /// only production CLI code (help text, error/status messages, and JSON `message` fields).
+    fn strip_cfg_test_tail(source: &str) -> &str {
+        source
+            .find("#[cfg(test)]")
+            .map_or(source, |idx| &source[..idx])
+    }
+
+    /// Ensures runtime CLI error/status/JSON messages in `apps/sumsync-cli/src/*.rs` never leak
+    /// internal roadmap milestones (`Step 8x`, `v0.x`) or describe shipped backends as
+    /// unavailable.
+    #[test]
+    fn runtime_messages_have_no_internal_roadmap_references() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let stale_phrases = ["not yet available", "not yet implemented", "currently s3"];
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).expect("read apps/sumsync-cli/src") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read source file");
+            let prod = strip_cfg_test_tail(&content);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+            for (idx, line) in prod.lines().enumerate() {
+                if let Some(found) = find_roadmap_reference(line) {
+                    offenders.push(format!("{name}:{}: mentions `{found}`", idx + 1));
+                }
+                let lower = line.to_ascii_lowercase();
+                for phrase in stale_phrases {
+                    if lower.contains(phrase) {
+                        offenders.push(format!("{name}:{}: mentions `{phrase}`", idx + 1));
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "{}", offenders.join("\n"));
     }
 
     #[test]

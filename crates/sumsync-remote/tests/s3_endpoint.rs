@@ -677,6 +677,7 @@ async fn probe_root_stat_and_non_empty_delete_issue_single_list_request() {
 /// `SUMSYNC_TEST_S3_ENDPOINT=http://127.0.0.1:9000 SUMSYNC_TEST_S3_BUCKET=test ... cargo test -p sumsync-remote --test s3_endpoint -- --ignored`
 #[tokio::test]
 #[ignore = "requires live S3-compatible server env vars"]
+#[allow(clippy::too_many_lines)]
 async fn live_s3_compatible_roundtrip() {
     let endpoint = std::env::var("SUMSYNC_TEST_S3_ENDPOINT").expect("SUMSYNC_TEST_S3_ENDPOINT");
     let bucket = std::env::var("SUMSYNC_TEST_S3_BUCKET").expect("SUMSYNC_TEST_S3_BUCKET");
@@ -705,9 +706,14 @@ async fn live_s3_compatible_roundtrip() {
             secret_store: store,
         },
     )
-    .expect("construct live S3Endpoint");
+    .expect("construct live S3Endpoint")
+    .with_job_id("s3-live-it");
 
     ep.probe_root().await.expect("live probe_root");
+    assert!(!ep.capabilities().supports_dir_move);
+    assert!(!ep.capabilities().preserves_mtime);
+
+    // 1. Single-part PUT with VerifyReadBack + If-None-Match/If-Match checks.
     let target = rel("hello.txt");
     let data = b"live s3 test payload";
     let receipt = ep
@@ -717,15 +723,136 @@ async fn live_s3_compatible_roundtrip() {
             data.len() as u64,
             1_700_000_000_000,
             reader_of(data),
-            None,
+            Some(&ExpectedEntryState::absent()),
             VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(data, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("live write_stream");
+    assert_eq!(receipt.bytes_written, data.len() as u64);
+    assert!(receipt.entry.etag.is_some());
+    assert!(receipt.entry.hash.is_none());
+
+    // Duplicate create with ExpectedEntryState::absent() must fail with PreconditionFailed.
+    let dup_err = ep
+        .write_stream(
+            "live-op-dup",
+            &target,
+            5,
+            1_700_000_000_000,
+            reader_of(b"12345"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
             None,
             CheckpointCallback::noop(),
             PreCommitHook::noop(),
         )
         .await
-        .expect("live write_stream");
-    assert_eq!(receipt.bytes_written, data.len() as u64);
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed on If-None-Match conflict, got {dup_err:?}"
+    );
+
+    // 2. Virtual dir synthesis + !supports_dir_move Unsupported.
+    let nested = rel("vdir/sub/file.txt");
+    let nested_receipt = ep
+        .write_stream(
+            "live-op-nested",
+            &nested,
+            4,
+            1_700_000_000_000,
+            reader_of(b"nest"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("nested write");
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("live scan") else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(snapshot.entries[&rel("vdir")].kind, EntryKind::Directory);
+    assert_eq!(
+        snapshot.entries[&rel("vdir/sub")].kind,
+        EntryKind::Directory
+    );
+    assert!(matches!(
+        ep.move_entry_if_unchanged(
+            &rel("vdir"),
+            &rel("vdir-moved"),
+            &existing_dir(),
+            &ExpectedEntryState::absent(),
+        )
+        .await,
+        Err(StorageError::Unsupported { .. })
+    ));
+
+    // 3. Multipart upload (> 8 MiB) + before_commit abort leaves existing object untouched.
+    let mp_path = rel("big.bin");
+    let mp_size = S3_MULTIPART_PART_SIZE + 256 * 1024;
+    let mut mp_bytes = vec![0x42u8; mp_size];
+    mp_bytes[0] = 0xAA;
+    mp_bytes[mp_size - 1] = 0x55;
+    let mp_receipt = ep
+        .write_stream(
+            "live-mp-ok",
+            &mp_path,
+            mp_size as u64,
+            1_700_000_000_000,
+            reader_of(&mp_bytes),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("live multipart upload succeeds");
+    assert_eq!(mp_receipt.bytes_written, mp_size as u64);
+
+    let abort_err = ep
+        .write_stream(
+            "live-mp-abort",
+            &mp_path,
+            mp_size as u64,
+            1_700_000_000_000,
+            reader_of(&vec![0x99u8; mp_size]),
+            Some(&ExpectedEntryState::from_entry(&mp_receipt.entry)),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(|| async {
+                Err(StorageError::PreconditionFailed {
+                    path: rel("big.bin"),
+                    reason: "simulated mid-read mutation".to_owned(),
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(abort_err, StorageError::PreconditionFailed { .. }));
+    let mut rd = ep.read_stream(&mp_path, 0).await.expect("read big.bin");
+    let mut got_mp = Vec::new();
+    rd.read_to_end(&mut got_mp).await.expect("read_to_end");
+    assert_eq!(got_mp.len(), mp_size);
+    assert_eq!(got_mp[0], 0xAA);
+    assert_eq!(got_mp[mp_size - 1], 0x55);
+
+    // Cleanup all test objects.
+    ep.delete_entry_if_unchanged(&mp_path, &ExpectedEntryState::from_entry(&mp_receipt.entry))
+        .await
+        .ok();
+    ep.delete_entry_if_unchanged(
+        &nested,
+        &ExpectedEntryState::from_entry(&nested_receipt.entry),
+    )
+    .await
+    .ok();
     ep.delete_entry_if_unchanged(&target, &ExpectedEntryState::from_entry(&receipt.entry))
         .await
         .ok();

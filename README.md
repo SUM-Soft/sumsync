@@ -34,9 +34,9 @@
 SumSync focuses specifically on **deterministic dry-run planning, crash-recoverable dual-write state, and explicit conflict/version safety** in a single zero-FFI Rust binary:
 
 - **vs. `rsync`:** `rsync` excels at one-way mirroring over SSH, but does not maintain a 3-way baseline for bidirectional conflict detection or atomic crash-reconciled version recovery.
-- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync ships single-binary local and OneDrive Personal (`v0.3`) sync today, with NAS/cloud (`v0.4`) and OneDrive for Business/SharePoint (`v0.5`) next.
+- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync ships single-binary local, OneDrive Personal (`v0.3`), and pure-Rust NAS/cloud (`v0.4`: `SFTP`, `WebDAV`, `S3`, `SMB2/3`) sync today, with OneDrive for Business/SharePoint (`v0.5`) next.
 - **vs. `rclone bisync`:** `rclone` supports dozens of remotes today, whereas SumSync trades breadth for a strictly verified, pure zero-I/O 3-way planner (`proptest` invariants **I1–I12**), fenced OS+SQLite locks, and built-in collision-free version snapshots.
-- **vs. `Syncthing`:** `Syncthing` is ideal for continuous peer-to-peer mesh sync between always-on devices; SumSync targets explicit, previewable job-based sync (`plan` → `sync` → `audit`) across local drives, removable media, OneDrive Personal, and upcoming OneDrive Business/NAS endpoints.
+- **vs. `Syncthing`:** `Syncthing` is ideal for continuous peer-to-peer mesh sync between always-on devices; SumSync targets explicit, previewable job-based sync (`plan` → `sync` → `audit`) across local drives, removable media, OneDrive Personal, NAS/cloud endpoints (`SFTP`, `WebDAV`, `S3`, `SMB2/3`), and upcoming OneDrive Business/SharePoint endpoints.
 
 ## Architecture Overview
 
@@ -59,7 +59,7 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 ## Installation
 
-> **Latest release:** See [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases/latest) and [CHANGELOG.md](CHANGELOG.md). The `v0.3` series delivers native **Local ↔ OneDrive Personal** synchronization (`sumsync-onedrive` over Microsoft Graph v1.0 with OAuth 2.0 PKCE & Device Code auth, pure-Rust `QuickXorHash` **I9**, transactional `/delta`, and AEAD-encrypted resumable 320 KiB chunked uploads) alongside the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. Pure-Rust NAS & cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`) ship in `v0.4`, followed by OneDrive for Business & SharePoint Document Libraries in `v0.5`.
+> **Latest release:** See [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases/latest) and [CHANGELOG.md](CHANGELOG.md). The `v0.4` series adds pure-Rust **NAS & cloud backends** (`SFTP` via `russh`/`russh-sftp`, `WebDAV` & `S3` via `opendal` + `rustls`, and `SMB2/3` via `smb2` — supporting both Local ↔ Remote and Remote ↔ Remote jobs) on top of **Local ↔ OneDrive Personal** (`v0.3`) and the hardened Local ↔ Local CLI (`v0.1`–`v0.2`) with crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, and `conflicts` / `versions` commands. OneDrive for Business & SharePoint Document Libraries ship in `v0.5`.
 
 ### Pre-built Binaries (GitHub Releases)
 
@@ -187,6 +187,246 @@ sumsync auth logout onedrive --name home
   ```
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## NAS & Cloud Setup (`v0.4`)
+
+SumSync supports 100% pure-Rust **`SFTP`**, **`SMB2/3`**, **`S3`**, and **`WebDAV`** backends for both **Local ↔ Remote** and **Remote ↔ Remote** jobs (for example, `smb://nas/photos` ↔ `s3://archive/photos` or `sftp://server/docs` ↔ `s3://backup/docs`).
+
+**Zero-secret URI rule:** Job URIs (`sftp://<profile>[/<path>]`, `smb://<profile>[/<path>]`, `s3://<profile>[/<path>]`, `webdav://<profile>[/<path>]`) never contain passwords or access keys. Non-secret connection metadata is stored atomically in owner-only `<state_dir>/remotes.json` (`0600` on Unix; protected owner-only DACL on Windows), while passwords and secret keys are read exclusively via hidden TTY prompt or `--password-stdin` / `--secret-stdin` and stored in the active `SecretStore` (OS keyring or encrypted keyfile vault).
+
+### SFTP (`russh` + `russh-sftp`)
+
+- **`known_hosts` verification:** Strict by default against `<state_dir>/known_hosts`. Pass `--accept-new-host-key` on initial connection to pin an unseen server key (TOFU); a **changed** host key always fails closed with a mismatch error.
+- **Authentication:** Supply exactly one of `--key <PATH>`, `--agent` (`SSH_AUTH_SOCK` / OpenSSH agent), or `--password-stdin`.
+
+```bash
+# SSH key authentication (recommended for headless servers)
+sumsync remote add sftp \
+  --name home-nas \
+  --host nas.example.com \
+  --port 22 \
+  --user backup \
+  --base-path /volume1/sync \
+  --key ~/.ssh/id_ed25519 \
+  --accept-new-host-key
+
+# SSH agent authentication
+sumsync remote add sftp \
+  --name bastion-nas \
+  --host nas.example.com \
+  --user backup \
+  --agent
+
+# Password authentication (piped via stdin; never as a CLI flag)
+printf '%s' "$SFTP_PASSWORD" | sumsync remote add sftp \
+  --name legacy-nas \
+  --host nas.example.com \
+  --user backup \
+  --password-stdin
+
+# Verify connectivity, host key, and probed capabilities (case folding, posix-rename atomicity)
+sumsync remote test home-nas --json
+```
+
+### SMB2/3 (Synology / TrueNAS / Samba)
+
+- SMB1 is strictly forbidden; SMB3 message signing is enabled by default (`--no-require-signing` disables it only if required by a legacy server).
+- Pass `--require-encryption` for untrusted LAN/VPN links.
+- `sumsync remote test` dynamically probes whether the share is case-sensitive or case-insensitive (preventing silent `Readme.md` / `readme.md` overwrites on Windows/macOS/case-insensitive NAS shares) and verifies atomic `FileRenameInformation(ReplaceIfExists)` support.
+
+```bash
+# Synology / TrueNAS / Samba share with SMB3 signing and encryption
+printf '%s' "$SMB_PASSWORD" | sumsync remote add smb \
+  --name synology-docs \
+  --host 192.168.1.50 \
+  --port 445 \
+  --share Documents \
+  --user syncuser \
+  --domain WORKGROUP \
+  --base-path Archive \
+  --require-encryption \
+  --password-stdin
+
+sumsync remote test synology-docs --json
+```
+
+### S3 & S3-Compatible (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Hetzner)
+
+- Uses `CaseFoldingMode::None` (strictly case-sensitive keys), atomic `PutObject` / multipart uploads (`8 MiB` parts above `8 MiB` with automatic `AbortMultipartUpload` on error/cancel), virtual directory synthesis, and `preserves_mtime = false` with post-write server metadata capture for **I1** idempotency.
+- Pass `--path-style` when required by MinIO or self-hosted S3-compatible gateways (`--allow-insecure-http` is required only for non-loopback plain HTTP test endpoints).
+
+```bash
+# AWS S3 (virtual-hosted style, default endpoint)
+printf '%s' "$AWS_SECRET_ACCESS_KEY" | sumsync remote add s3 \
+  --name aws-backup \
+  --bucket my-sumsync-bucket \
+  --region eu-central-1 \
+  --base-prefix docs \
+  --access-key-id "$AWS_ACCESS_KEY_ID" \
+  --secret-stdin
+
+# Cloudflare R2
+printf '%s' "$R2_SECRET_KEY" | sumsync remote add s3 \
+  --name r2-backup \
+  --bucket my-bucket \
+  --region auto \
+  --endpoint "https://<account-id>.r2.cloudflarestorage.com" \
+  --access-key-id "$R2_ACCESS_KEY_ID" \
+  --secret-stdin
+
+# Backblaze B2 / Hetzner Object Storage / MinIO
+printf '%s' "$S3_SECRET_KEY" | sumsync remote add s3 \
+  --name minio-local \
+  --bucket sumsync \
+  --region us-east-1 \
+  --endpoint "http://127.0.0.1:9000" \
+  --access-key-id "$S3_ACCESS_KEY_ID" \
+  --path-style \
+  --secret-stdin
+
+sumsync remote test aws-backup --json
+```
+
+### WebDAV (Nextcloud / Hetzner Storage Box)
+
+- Requires `https://` by default (plain `http://` is permitted only for loopback hosts or with explicit `--allow-insecure-http`).
+- Dynamically probes both case sensitivity and atomic `MOVE Overwrite: T` during `sumsync remote test` / `probe_root()`; non-atomic servers require versioning or explicit `--allow-non-atomic-overwrite` and recover via Case C journal reconciliation.
+
+```bash
+# Nextcloud WebDAV
+printf '%s' "$WEBDAV_PASSWORD" | sumsync remote add webdav \
+  --name nextcloud \
+  --url "https://cloud.example.com/remote.php/dav/files/alice" \
+  --user alice \
+  --base-path Sync \
+  --password-stdin
+
+# Hetzner Storage Box WebDAV
+printf '%s' "$HETZNER_WEBDAV_PASSWORD" | sumsync remote add webdav \
+  --name hetzner-box \
+  --url "https://u123456.your-storagebox.de" \
+  --user u123456 \
+  --base-path backups \
+  --password-stdin
+
+sumsync remote test nextcloud --json
+```
+
+### Creating Local ↔ Remote & Remote ↔ Remote Jobs
+
+```bash
+# Local <-> SFTP
+sumsync job create "Docs-to-NAS" \
+  --mode two-way \
+  --left local:///home/user/Docs \
+  --right sftp://home-nas/Docs \
+  --versioning trash:30d
+
+# Remote <-> Remote (SMB2/3 NAS -> S3 off-site mirror)
+sumsync job create "NAS-to-S3" \
+  --mode mirror \
+  --confirm-mirror-destructive \
+  --left smb://synology-docs/Projects \
+  --right s3://aws-backup/Projects \
+  --versioning trash:30d
+
+# Preview, execute, inspect, and clean up profiles
+sumsync plan "NAS-to-S3"
+sumsync sync "NAS-to-S3" --non-interactive --json
+sumsync remote list
+sumsync remote show aws-backup
+sumsync remote remove legacy-nas
+```
+
+### Headless `systemd` Vault Scheduling
+
+On headless Linux servers without a desktop keyring, store remote secrets in an encrypted vault (`vault.ssv`) unlocked via a `0600` keyfile passed with `--vault` / `--keyfile`, `SUMSYNC_KEYFILE`, or systemd's `$CREDENTIALS_DIRECTORY/sumsync-vault-key`:
+
+```bash
+# 1. Create the dedicated service user state dir and a root-owned 0600 vault keyfile
+#    (systemd LoadCredential exposes a readable copy to User=sumsync at runtime)
+sudo install -d -m 0700 /etc/sumsync
+sudo install -d -m 0700 -o sumsync -g sumsync /var/lib/sumsync
+sudo sh -c 'openssl rand -base64 32 > /etc/sumsync/vault.key && chmod 0600 /etc/sumsync/vault.key'
+
+# 2. Register BOTH remote profiles in /var/lib/sumsync (same --state-db and --vault)
+printf '%s' "$SMB_PASSWORD" | sudo sumsync remote add smb \
+  --name synology-docs \
+  --host 192.168.1.50 \
+  --share Documents \
+  --user syncuser \
+  --password-stdin \
+  --state-db /var/lib/sumsync/state.db \
+  --vault /var/lib/sumsync/vault.ssv \
+  --keyfile /etc/sumsync/vault.key
+
+printf '%s' "$S3_SECRET_KEY" | sudo sumsync remote add s3 \
+  --name off-site \
+  --bucket my-bucket \
+  --region eu-central-1 \
+  --access-key-id "$S3_ACCESS_KEY_ID" \
+  --secret-stdin \
+  --state-db /var/lib/sumsync/state.db \
+  --vault /var/lib/sumsync/vault.ssv \
+  --keyfile /etc/sumsync/vault.key
+
+# 3. Create the job (add --allow-unattended-deletes only if deletions should run unattended)
+sudo sumsync job create "Nightly-Backup" \
+  --mode mirror \
+  --confirm-mirror-destructive \
+  --left smb://synology-docs/Projects \
+  --right s3://off-site/Projects \
+  --versioning trash:30d \
+  --state-db /var/lib/sumsync/state.db
+
+# 4. Hand ownership of state.db, remotes.json, vault.ssv, and locks/ to the service user
+sudo chown -R sumsync:sumsync /var/lib/sumsync
+```
+
+`/etc/systemd/system/sumsync-nightly.service`:
+
+```ini
+[Unit]
+Description=SumSync Nightly Backup (NAS -> S3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sumsync
+Group=sumsync
+LoadCredential=sumsync-vault-key:/etc/sumsync/vault.key
+ExecStart=/usr/local/bin/sumsync sync "Nightly-Backup" \
+  --state-db /var/lib/sumsync/state.db \
+  --vault /var/lib/sumsync/vault.ssv \
+  --non-interactive \
+  --json
+```
+
+`/etc/systemd/system/sumsync-nightly.timer`:
+
+```ini
+[Unit]
+Description=Run SumSync Nightly Backup daily
+
+[Timer]
+OnCalendar=02:30
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable the timer with `sudo systemctl enable --now sumsync-nightly.timer`. SumSync automatically detects `$CREDENTIALS_DIRECTORY/sumsync-vault-key` when `--keyfile` is omitted, holds an OS exclusive file lock to prevent overlapping timer runs, and writes JSON run reports to the systemd journal.
+
+### Opt-In Docker Cross-Protocol Integration Suite
+
+To run the real-server integration and cross-protocol **I1–I12** invariant suites locally against containerized OpenSSH SFTP, Apache WebDAV, S3-compatible (VersityGW), and Samba SMB2/3 servers:
+
+```bash
+bash scripts/run-remote-docker-e2e.sh
+```
 
 ## Building & Testing
 

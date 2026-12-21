@@ -656,6 +656,17 @@ impl<'a> ReconcileCtx<'a> {
         };
 
         if matches_pre || restored_victim {
+            // If `best_effort_restore_victim` already moved the victim back before a prior crash
+            // (rotating `mtime_ms`/`etag`), refresh that side's baseline metadata consistently
+            // before checking `valid_unexpired_session_expiry` (matching `restore_versioned_victim_no_clobber`;
+            // already a no-op within granularity on `preserves_mtime == true` endpoints).
+            if matches_pre
+                && let Some(tgt) = target_now.as_ref()
+                && !target_matches_pre_state(Some(tgt), target_pre)
+            {
+                self.refresh_baseline_metadata_after_restore(to, path, tgt)
+                    .await?;
+            }
             if let Some(expires_ms) = self.valid_unexpired_session_expiry(op) {
                 self.mark_op_resumable(
                     op,
@@ -789,16 +800,16 @@ impl<'a> ReconcileCtx<'a> {
                         op,
                     )
                     .await?;
-                    if expected_target.exists && ep.stat(to).await?.is_none() {
-                        let _ = self
-                            .restore_versioned_victim_no_clobber(
-                                side,
-                                prior_ver.as_ref(),
-                                &op.op_id,
-                                to,
-                            )
-                            .await?;
-                    }
+                    let dst_case_now = ep.stat(to).await?;
+                    self.restore_or_refresh_victim(
+                        side,
+                        prior_ver.as_ref(),
+                        &op.op_id,
+                        to,
+                        expected_target,
+                        dst_case_now.as_ref(),
+                    )
+                    .await?;
                     self.transition_op(
                         &op.op_id,
                         JournalStatus::Aborted,
@@ -827,6 +838,16 @@ impl<'a> ReconcileCtx<'a> {
                 }
                 if ep.stat(from).await?.is_some() {
                     // Could not complete safely; leave stranded swap untouched (never clobber).
+                    let dst_swap_now = ep.stat(to).await?;
+                    self.restore_or_refresh_victim(
+                        side,
+                        prior_ver.as_ref(),
+                        &op.op_id,
+                        to,
+                        expected_target,
+                        dst_swap_now.as_ref(),
+                    )
+                    .await?;
                     self.push_recovery_audit(
                         op,
                         AuditOutcome::Failed,
@@ -874,12 +895,16 @@ impl<'a> ReconcileCtx<'a> {
         }
 
         // Case B: Uncommitted or external edit — restore versioned victim no-clobber if vacant,
-        // keep baseline untouched, mark `aborted`.
-        if expected_target.exists && dst_now.is_none() {
-            let _ = self
-                .restore_versioned_victim_no_clobber(side, prior_ver.as_ref(), &op.op_id, to)
-                .await?;
-        }
+        // or refresh baseline metadata if a victim was already pre-restored; mark `aborted`.
+        self.restore_or_refresh_victim(
+            side,
+            prior_ver.as_ref(),
+            &op.op_id,
+            to,
+            expected_target,
+            dst_now.as_ref(),
+        )
+        .await?;
         self.transition_op(
             &op.op_id,
             JournalStatus::Aborted,
@@ -968,14 +993,19 @@ impl<'a> ReconcileCtx<'a> {
             return Ok(());
         }
 
-        // Case B: Uncommitted or externally edited — restore versioned victim no-clobber if vacant.
+        // Case B: Uncommitted or externally edited — restore versioned victim no-clobber if vacant,
+        // or refresh baseline metadata if a victim was already pre-restored.
         let target_pre = op.target_pre_state.as_ref().unwrap_or(expected_target);
-        if target_pre.exists && target_now.is_none() {
-            let prior_ver = self.prior_versioning(&op.run_id);
-            let _ = self
-                .restore_versioned_victim_no_clobber(side, prior_ver.as_ref(), &op.op_id, path)
-                .await?;
-        }
+        let prior_ver = self.prior_versioning(&op.run_id);
+        self.restore_or_refresh_victim(
+            side,
+            prior_ver.as_ref(),
+            &op.op_id,
+            path,
+            target_pre,
+            target_now.as_ref(),
+        )
+        .await?;
         self.transition_op(
             &op.op_id,
             JournalStatus::Aborted,
@@ -1120,16 +1150,18 @@ impl<'a> ReconcileCtx<'a> {
                 )
                 .await?;
             }
-            if leg2_expected_target.exists && ep.stat(final_dest).await?.is_none() {
-                let _ = self
-                    .restore_versioned_victim_no_clobber(
-                        *side,
-                        prior_ver.as_ref(),
-                        &leg2.op_id,
-                        final_dest,
-                    )
-                    .await?;
-            }
+            let final_dest_now = ep.stat(final_dest).await?;
+            self.restore_or_refresh_victim(
+                *side,
+                prior_ver.as_ref(),
+                &leg2.op_id,
+                final_dest,
+                leg2.target_pre_state
+                    .as_ref()
+                    .unwrap_or(leg2_expected_target),
+                final_dest_now.as_ref(),
+            )
+            .await?;
             if leg2.status == JournalStatus::ReconcileRequired {
                 self.transition_op(
                     &leg2.op_id,
@@ -1877,6 +1909,18 @@ impl<'a> ReconcileCtx<'a> {
                 };
 
                 if matches_pre || restored_victim {
+                    // If `best_effort_restore_victim` already moved the victim back before a prior
+                    // crash (rotating `mtime_ms`/`etag`), refresh that side's baseline metadata
+                    // consistently before checking `valid_unexpired_session_expiry` (matching
+                    // `restore_versioned_victim_no_clobber`; no-op within granularity when
+                    // `preserves_mtime == true`).
+                    if matches_pre
+                        && let Some(tgt) = target_now.as_ref()
+                        && !target_matches_pre_state(Some(tgt), target_pre)
+                    {
+                        self.refresh_baseline_metadata_after_restore(*to, path, tgt)
+                            .await?;
+                    }
                     if let Some(expires_ms) = self.valid_unexpired_session_expiry(op) {
                         Ok(DeferredGroupTransition::MarkResumable {
                             op: op.clone(),
@@ -1990,11 +2034,16 @@ impl<'a> ReconcileCtx<'a> {
                     expected_source,
                 )
                 .await?;
-                if expected_target.exists && ep.stat(to).await?.is_none() {
-                    let _ = self
-                        .restore_versioned_victim_no_clobber(*side, prior_ver, &op.op_id, to)
-                        .await?;
-                }
+                let dst_now = ep.stat(to).await?;
+                self.restore_or_refresh_victim(
+                    *side,
+                    prior_ver,
+                    &op.op_id,
+                    to,
+                    expected_target,
+                    dst_now.as_ref(),
+                )
+                .await?;
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
@@ -2025,12 +2074,23 @@ impl<'a> ReconcileCtx<'a> {
                     recovery_audit: None,
                 })
             }
-            Action::Delete { side, path, .. } => {
-                if self.endpoint(*side).stat(path).await?.is_none() {
-                    let _ = self
-                        .restore_versioned_victim_no_clobber(*side, prior_ver, &op.op_id, path)
-                        .await?;
-                }
+            Action::Delete {
+                side,
+                path,
+                expected_target,
+                ..
+            } => {
+                let target_pre = op.target_pre_state.as_ref().unwrap_or(expected_target);
+                let cur = self.endpoint(*side).stat(path).await?;
+                self.restore_or_refresh_victim(
+                    *side,
+                    prior_ver,
+                    &op.op_id,
+                    path,
+                    target_pre,
+                    cur.as_ref(),
+                )
+                .await?;
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
@@ -2046,11 +2106,16 @@ impl<'a> ReconcileCtx<'a> {
                 ..
             } => {
                 let target_pre = op.target_pre_state.as_ref().unwrap_or(expected_target);
-                if target_pre.exists && self.endpoint(*side).stat(path).await?.is_none() {
-                    let _ = self
-                        .restore_versioned_victim_no_clobber(*side, prior_ver, &op.op_id, path)
-                        .await?;
-                }
+                let sym_now = self.endpoint(*side).stat(path).await?;
+                self.restore_or_refresh_victim(
+                    *side,
+                    prior_ver,
+                    &op.op_id,
+                    path,
+                    target_pre,
+                    sym_now.as_ref(),
+                )
+                .await?;
                 Ok(DeferredGroupTransition::Transition {
                     op_id: op.op_id.clone(),
                     status: JournalStatus::Aborted,
@@ -2094,14 +2159,21 @@ impl<'a> ReconcileCtx<'a> {
             Action::Delete {
                 side,
                 path,
+                expected_target,
                 pre_replace: true,
                 ..
             } => {
-                if self.endpoint(*side).stat(path).await?.is_none() {
-                    let _ = self
-                        .restore_versioned_victim_no_clobber(*side, prior_ver, &op.op_id, path)
-                        .await?;
-                }
+                let target_pre = op.target_pre_state.as_ref().unwrap_or(expected_target);
+                let cur = self.endpoint(*side).stat(path).await?;
+                self.restore_or_refresh_victim(
+                    *side,
+                    prior_ver,
+                    &op.op_id,
+                    path,
+                    target_pre,
+                    cur.as_ref(),
+                )
+                .await?;
             }
             Action::Move {
                 side,
@@ -2307,42 +2379,74 @@ impl<'a> ReconcileCtx<'a> {
                 return Ok(false);
             }
         }
-        if !target_matches_pre_state_ignoring_etag(target_now, target_pre) {
+        let allow_rotated_mtime = !self.caps(side).preserves_mtime;
+        let matches_strict_mtime = target_matches_pre_state_ignoring_etag(target_now, target_pre);
+        if !(matches_strict_mtime
+            || (allow_rotated_mtime
+                && target_matches_pre_state_ignoring_etag_and_mtime(target_now, target_pre)))
+        {
             return Ok(false);
         }
         if target_pre.ctag.is_none()
-            && target_pre.etag.is_some()
+            && (target_pre.etag.is_some() || !matches_strict_mtime)
             && let Some(tgt) = target_now
             && tgt.kind == EntryKind::File
         {
-            let base_hash = {
+            let baseline = {
                 let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                 guard
                     .get_baseline_entry(&self.job.job_id, path)
                     .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?
-                    .filter(|b| {
-                        b.kind == EntryKind::File
-                            && b.etag_on(side) == target_pre.etag.as_deref()
-                            && Some(b.size) == target_pre.size
-                            && Some(b.mtime_ms_on(side)) == target_pre.mtime_ms
-                    })
-                    .and_then(|b| b.hash)
             };
-            if let Some(expected_hash) = base_hash {
-                let actual_hash = match &tgt.hash {
-                    Some(h) if h.alg == expected_hash.alg => h.clone(),
-                    _ => {
-                        compute_entry_hash(
-                            self.endpoint(side),
-                            path,
-                            expected_hash.alg,
-                            self.cancel,
-                        )
-                        .await?
+            if let Some(b) = baseline {
+                let baseline_matches_pre = b.kind == EntryKind::File
+                    && b.etag_on(side) == target_pre.etag.as_deref()
+                    && Some(b.size) == target_pre.size
+                    && Some(b.mtime_ms_on(side)) == target_pre.mtime_ms;
+                // Idempotency across mid-reconciliation crashes: a previous recovery attempt may
+                // have already refreshed `baseline_entries` to match the restored live `tgt`
+                // before a subsequent step failed or crashed. Still require mandatory
+                // `b.hash == actual_hash` verification below (and fail closed if `b.hash` is
+                // `None`).
+                let baseline_matches_refreshed = !matches_strict_mtime
+                    && b.kind == EntryKind::File
+                    && Some(b.size) == target_pre.size
+                    && b.etag_on(side) == tgt.etag.as_deref()
+                    && b.mtime_ms_on(side) == tgt.mtime_ms
+                    && b.file_id_on(side) == tgt.file_id.as_deref();
+                if baseline_matches_pre || baseline_matches_refreshed {
+                    if let Some(expected_hash) = b.hash {
+                        let actual_hash = match &tgt.hash {
+                            Some(h) if h.alg == expected_hash.alg => h.clone(),
+                            _ => {
+                                compute_entry_hash(
+                                    self.endpoint(side),
+                                    path,
+                                    expected_hash.alg,
+                                    self.cancel,
+                                )
+                                .await?
+                            }
+                        };
+                        return Ok(actual_hash == expected_hash);
                     }
-                };
-                return Ok(actual_hash == expected_hash);
+                    // Without `baseline.hash`, fail closed when `mtime_ms` shifted.
+                    if !matches_strict_mtime {
+                        return Ok(false);
+                    }
+                } else if !matches_strict_mtime {
+                    // When `mtime_ms` actually shifted, fail closed if baseline does not match
+                    // `target_pre`. When `matches_strict_mtime` is true (only `etag` rotated,
+                    // e.g., `PreferLeft` overwriting an externally edited target), do NOT fail
+                    // closed against a stale baseline.
+                    return Ok(false);
+                }
+            } else if !matches_strict_mtime {
+                // No baseline row to verify shifted `mtime_ms` against: fail closed.
+                return Ok(false);
             }
+        } else if !matches_strict_mtime {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -2432,13 +2536,15 @@ impl<'a> ReconcileCtx<'a> {
         if op.expected_size != Some(tgt.size) {
             return Ok(None);
         }
+        let target_caps = self.caps(to);
         if let Some(ref pre) = op.target_pre_state
             && pre.exists
-            && entry_matches_pre_state(tgt, pre)
+            && (entry_matches_pre_state(tgt, pre)
+                || (pre.size == Some(tgt.size)
+                    && (!target_caps.preserves_mtime || entry_matches_moved_source(tgt, pre))))
         {
             return Ok(None);
         }
-        let target_caps = self.caps(to);
         if target_caps.preserves_mtime
             && let Some(src_mt) = op.source_pre_state.as_ref().and_then(|s| s.mtime_ms)
         {
@@ -3075,6 +3181,68 @@ impl<'a> ReconcileCtx<'a> {
         Ok(())
     }
 
+    async fn refresh_baseline_metadata_after_restore(
+        &self,
+        side: Side,
+        path: &RelPath,
+        restored: &FileEntry,
+    ) -> Result<(), RunnerError> {
+        let _ = refresh_baseline_metadata_after_restore(
+            self.store,
+            self.lease_monitor,
+            self.emitter,
+            &self.job.job_id,
+            side,
+            self.endpoint(side),
+            path,
+            restored,
+            self.now_ms,
+            self.cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn restore_or_refresh_victim(
+        &self,
+        side: Side,
+        prior_ver: Option<&ActiveVersioning>,
+        op_id: &str,
+        path: &RelPath,
+        target_pre: &ExpectedEntryState,
+        target_now: Option<&FileEntry>,
+    ) -> Result<(), RunnerError> {
+        if !target_pre.exists {
+            return Ok(());
+        }
+        match target_now {
+            None => {
+                let _ = self
+                    .restore_versioned_victim_no_clobber(side, prior_ver, op_id, path)
+                    .await?;
+            }
+            Some(tgt) if !target_matches_pre_state(Some(tgt), target_pre) => {
+                let matches_restored = self
+                    .target_matches_pre_state_with_restore_check(
+                        side,
+                        path,
+                        Some(tgt),
+                        target_pre,
+                        prior_ver.is_some(),
+                        prior_ver,
+                        op_id,
+                    )
+                    .await?;
+                if matches_restored {
+                    self.refresh_baseline_metadata_after_restore(side, path, tgt)
+                        .await?;
+                }
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
     async fn restore_versioned_victim_no_clobber(
         &self,
         side: Side,
@@ -3103,7 +3271,11 @@ impl<'a> ReconcileCtx<'a> {
             .move_entry_if_unchanged(&vpath, path, &v_exp, &ExpectedEntryState::absent())
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(restored) => {
+                self.refresh_baseline_metadata_after_restore(side, path, &restored)
+                    .await?;
+                Ok(true)
+            }
             Err(StorageError::PreconditionFailed { .. }) => Ok(false),
             Err(err) => Err(RunnerError::Storage(err)),
         }
@@ -3125,9 +3297,32 @@ impl<'a> ReconcileCtx<'a> {
         // replacement/external directory at `path` never has archived files pulled into it
         // out of `.sumsync-versions` (`docs/specs/state.md` §7.4).
         if self.caps(side).supports_dir_move {
-            return self
+            let restored = self
                 .restore_versioned_victim_no_clobber(side, Some(ver), op_id, path)
-                .await;
+                .await?;
+            let ep = self.endpoint(side);
+            let should_refresh_descendants = !self.caps(side).preserves_mtime
+                && if restored {
+                    true
+                } else {
+                    let dir_vpath = ver.version_path_for(op_id, path)?;
+                    ep.stat(&dir_vpath).await?.is_none()
+                        && ep
+                            .stat(path)
+                            .await?
+                            .is_some_and(|e| e.kind == EntryKind::Directory)
+                };
+            if should_refresh_descendants {
+                for (desc_path, desc_kind) in descendants_deepest_first {
+                    if *desc_kind != EntryKind::Directory
+                        && let Some(entry) = ep.stat(desc_path).await?
+                    {
+                        self.refresh_baseline_metadata_after_restore(side, desc_path, &entry)
+                            .await?;
+                    }
+                }
+            }
+            return Ok(restored);
         }
 
         // Fallback path (`supports_dir_move == false`): leaf entries were versioned individually.
@@ -3153,6 +3348,22 @@ impl<'a> ReconcileCtx<'a> {
             }
         }
         if !any_leaf_backup {
+            // Idempotency across mid-reconciliation crashes on `!preserves_mtime`: attempt 1 may
+            // have moved every leaf backup back and crashed before refreshing all baseline rows.
+            if !self.caps(side).preserves_mtime
+                && root_now
+                    .as_ref()
+                    .is_some_and(|e| e.kind == EntryKind::Directory)
+            {
+                for (desc_path, desc_kind) in descendants_deepest_first {
+                    if *desc_kind != EntryKind::Directory
+                        && let Some(entry) = ep.stat(desc_path).await?
+                    {
+                        self.refresh_baseline_metadata_after_restore(side, desc_path, &entry)
+                            .await?;
+                    }
+                }
+            }
             return Ok(false);
         }
 
@@ -3167,9 +3378,18 @@ impl<'a> ReconcileCtx<'a> {
                     ep.create_dir_all(desc_path).await?;
                 }
             } else {
-                let _ = self
+                let restored_leaf = self
                     .restore_versioned_victim_no_clobber(side, Some(ver), op_id, desc_path)
                     .await?;
+                if !restored_leaf && !self.caps(side).preserves_mtime {
+                    let vpath = ver.version_path_for(op_id, desc_path)?;
+                    if ep.stat(&vpath).await?.is_none()
+                        && let Some(entry) = ep.stat(desc_path).await?
+                    {
+                        self.refresh_baseline_metadata_after_restore(side, desc_path, &entry)
+                            .await?;
+                    }
+                }
             }
         }
         Ok(true)
@@ -3217,7 +3437,11 @@ impl<'a> ReconcileCtx<'a> {
             .move_entry_if_unchanged(&vpath, path, &v_exp, &ExpectedEntryState::absent())
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(restored) => {
+                self.refresh_baseline_metadata_after_restore(side, path, &restored)
+                    .await?;
+                Ok(true)
+            }
             Err(StorageError::PreconditionFailed { .. }) => Ok(false),
             Err(err) => Err(RunnerError::Storage(err)),
         }
@@ -3455,6 +3679,113 @@ fn target_matches_pre_state(actual: Option<&FileEntry>, pre: &ExpectedEntryState
     actual.is_some_and(|entry| entry_matches_pre_state(entry, pre))
 }
 
+/// Safely refreshes ONLY `side`'s endpoint-assigned metadata (`mtime_ms`, `file_id`, `etag`,
+/// `ctag`) on an existing `baseline_entries` row during **Startup Reconciliation** after
+/// restoring a versioned victim back to `path` (upholding **I3** on `!preserves_mtime` /
+/// ETag-rotating backends such as S3 & WebDAV while preserving **I4a** — incomplete transfers
+/// in `executor.rs` NEVER call this function).
+///
+/// Safety guarantees:
+/// - No-op when no baseline row exists, `baseline.kind != restored.kind`, or (for files)
+///   `baseline.size != restored.size`.
+/// - For `EntryKind::Symlink`: requires `baseline.symlink_target == restored.symlink_target`.
+/// - No-op (zero extra I/O) when `side`'s metadata fields already match `restored`.
+/// - For `EntryKind::File` whose metadata shifted: **fails closed (`Ok(false)`) when
+///   `baseline.hash` is `None` or mismatches** (never refreshes file baseline metadata without
+///   verified cryptographic content equality — **I2**).
+/// - Re-verifies the fenced lease strictly before mutating SQLite (**I12**), leaving `kind`,
+///   `size`, `hash`, `symlink_target`, and the opposite side's fields untouched.
+#[allow(clippy::too_many_arguments)]
+async fn refresh_baseline_metadata_after_restore(
+    store: &Arc<Mutex<StateStore>>,
+    lease_monitor: &LeaseMonitor,
+    emitter: &EventEmitter,
+    job_id: &str,
+    side: Side,
+    endpoint: &dyn StorageEndpoint,
+    path: &RelPath,
+    restored: &FileEntry,
+    now_ms: i64,
+    cancel: &CancellationToken,
+) -> Result<bool, RunnerError> {
+    let existing = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get_baseline_entry(job_id, path)
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?
+    };
+    let Some(mut baseline) = existing else {
+        return Ok(false);
+    };
+    if baseline.kind != restored.kind {
+        return Ok(false);
+    }
+    if restored.kind == EntryKind::File && baseline.size != restored.size {
+        return Ok(false);
+    }
+    if restored.kind == EntryKind::Symlink && baseline.symlink_target != restored.symlink_target {
+        return Ok(false);
+    }
+
+    let caps = endpoint.capabilities();
+    let gran = i64::try_from(caps.mtime_granularity_ms).unwrap_or(1_000);
+    // On `preserves_mtime == true` endpoints where `mtime_ms` did not shift beyond granularity,
+    // `compare_metadata_fallback` already agrees cleanly — avoid unnecessary baseline churn
+    // (preserving exact baseline equality on ETag-rotating `preserves_mtime` backends).
+    if caps.preserves_mtime && (restored.mtime_ms - baseline.mtime_ms_on(side)).abs() <= gran {
+        return Ok(false);
+    }
+
+    let changed = baseline.mtime_ms_on(side) != restored.mtime_ms
+        || baseline.file_id_on(side) != restored.file_id.as_deref()
+        || baseline.etag_on(side) != restored.etag.as_deref()
+        || baseline.ctag_on(side) != restored.ctag.as_deref();
+    if !changed {
+        return Ok(false);
+    }
+
+    if restored.kind == EntryKind::File {
+        let Some(expected_hash) = baseline.hash.clone() else {
+            return Ok(false);
+        };
+        let actual_hash = match &restored.hash {
+            Some(h) if h.alg == expected_hash.alg => h.clone(),
+            _ => compute_entry_hash(endpoint, path, expected_hash.alg, cancel).await?,
+        };
+        if actual_hash != expected_hash {
+            warn!(
+                path = %path,
+                side = ?side,
+                "restored victim hash does not match baseline.hash; leaving baseline metadata unchanged"
+            );
+            return Ok(false);
+        }
+    }
+
+    match side {
+        Side::Left => {
+            baseline.left_mtime_ms = restored.mtime_ms;
+            baseline.left_file_id.clone_from(&restored.file_id);
+            baseline.left_etag.clone_from(&restored.etag);
+            baseline.left_ctag.clone_from(&restored.ctag);
+        }
+        Side::Right => {
+            baseline.right_mtime_ms = restored.mtime_ms;
+            baseline.right_file_id.clone_from(&restored.file_id);
+            baseline.right_etag.clone_from(&restored.etag);
+            baseline.right_ctag.clone_from(&restored.ctag);
+        }
+    }
+    baseline.synced_at_ms = now_ms;
+
+    lease_monitor.verify(store, emitter)?;
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .upsert_baseline_entry(lease_monitor.lease(), &baseline)
+        .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
+    Ok(true)
+}
+
 fn target_matches_pre_state_ignoring_etag(
     actual: Option<&FileEntry>,
     pre: &ExpectedEntryState,
@@ -3463,6 +3794,39 @@ fn target_matches_pre_state_ignoring_etag(
         return actual.is_none();
     }
     actual.is_some_and(|entry| entry_matches_moved_source(entry, pre))
+}
+
+fn target_matches_pre_state_ignoring_etag_and_mtime(
+    actual: Option<&FileEntry>,
+    pre: &ExpectedEntryState,
+) -> bool {
+    if !pre.exists {
+        return actual.is_none();
+    }
+    actual.is_some_and(|entry| {
+        if let Some(k) = pre.kind
+            && entry.kind != k
+        {
+            return false;
+        }
+        if entry.kind != EntryKind::Directory
+            && let Some(sz) = pre.size
+            && entry.size != sz
+        {
+            return false;
+        }
+        if let Some(ref fid) = pre.file_id
+            && entry.file_id.as_deref() != Some(fid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref ctag) = pre.ctag
+            && entry.ctag.as_deref() != Some(ctag.as_str())
+        {
+            return false;
+        }
+        true
+    })
 }
 
 fn entry_matches_pre_state(actual: &FileEntry, pre: &ExpectedEntryState) -> bool {

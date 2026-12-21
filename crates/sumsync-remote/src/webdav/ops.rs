@@ -205,8 +205,13 @@ async fn stat_wire(
             &meta,
             cap.last_etag.as_deref(),
         ))),
-        Err(err) if err.kind() == opendal::ErrorKind::NotFound && !is_dir_hint => {
-            // Try trailing `/` in case the server requires a trailing slash for collections.
+        Err(err)
+            if (err.kind() == opendal::ErrorKind::NotFound
+                || matches!(cap.last_status, Some(301 | 308)))
+                && !is_dir_hint =>
+        {
+            // Try trailing `/` in case the server requires a trailing slash for collections
+            // (e.g., Apache mod_dav redirects `PROPFIND /dir` -> `301 /dir/`).
             let dir_wire = dir_wire_path(wire);
             let (dir_res, dir_cap) =
                 with_http_context(HttpRequestOverrides::default(), op.stat(&dir_wire)).await;

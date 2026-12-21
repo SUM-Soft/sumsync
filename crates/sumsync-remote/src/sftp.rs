@@ -1,5 +1,4 @@
-//! Pure-Rust SFTP backend (`SftpEndpoint`) — SumSync Step 8b (`docs/specs/remote.md` §8.1, §8.3,
-//! §8.4.1).
+//! Pure-Rust SFTP backend (`SftpEndpoint`) (`docs/specs/remote.md` §8.1, §8.3, §8.4.1).
 //!
 //! Implements the [`sumsync_storage::StorageEndpoint`] + [`sumsync_storage::CaseProbeOps`]
 //! contracts over an SFTP v3 server using `russh 0.66` (pure-Rust SSH transport, `ring` backend

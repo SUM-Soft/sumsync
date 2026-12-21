@@ -1,5 +1,5 @@
 //! Shared remote safety helpers for **SumSync** NAS & cloud backends
-//! (`docs/specs/remote.md` §8.1–§8.3, Step 8a).
+//! (`docs/specs/remote.md` §8.1–§8.3).
 //!
 //! Covers:
 //! - Profile name validation and the zero-credential endpoint URI grammar (§8.2.1).
@@ -24,13 +24,13 @@ use sumsync_storage::{CaseProbeOps, StorageError};
 /// Supported pure-Rust remote storage protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteProtocol {
-    /// SFTP (Step 8b, `russh` + `russh-sftp`).
+    /// SFTP (`russh` + `russh-sftp`).
     Sftp,
-    /// WebDAV (Step 8c, `opendal` `services-webdav`).
+    /// WebDAV (`opendal` `services-webdav`).
     WebDav,
-    /// S3-compatible object storage (Step 8d, `opendal` `services-s3`).
+    /// S3-compatible object storage (`opendal` `services-s3`).
     S3,
-    /// SMB2/3 file shares (Step 8e, `smb2`).
+    /// SMB2/3 file shares (`smb2`).
     Smb,
 }
 

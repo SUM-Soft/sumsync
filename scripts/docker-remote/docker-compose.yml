@@ -1,0 +1,54 @@
+services:
+  openssh:
+    build:
+      context: .
+      dockerfile: Dockerfile.openssh
+    ports:
+      - "127.0.0.1:2222:22"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  webdav:
+    build:
+      context: .
+      dockerfile: Dockerfile.webdav
+    ports:
+      - "127.0.0.1:8088:80"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1/dav/ >/dev/null || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  s3:
+    image: versity/versitygw:v1.12.0
+    environment:
+      ROOT_ACCESS_KEY: sumsyncs3
+      ROOT_SECRET_KEY: SumSyncS3TestPass1!
+      VGW_BACKEND: posix
+      VGW_BACKEND_ARG: /data
+      VGW_PORT: ":9000"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /data/sumsync /meta && exec /usr/local/bin/versitygw --port :9000 posix /data --sidecar /meta"]
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -S -O /dev/null http://127.0.0.1:9000/ 2>&1 | grep -qE 'HTTP/' || nc -z 127.0.0.1 9000"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  samba:
+    build:
+      context: .
+      dockerfile: Dockerfile.samba
+    ports:
+      - "127.0.0.1:4450:445"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 445"]
+      interval: 2s
+      timeout: 2s
+      retries: 20

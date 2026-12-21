@@ -411,6 +411,283 @@ async fn i4_non_atomic_webdav_blocks_overwrite_without_versioning_and_recovers_c
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn i4_case_c_webdav_restores_and_converges_after_60s_mtime_and_etag_shift() {
+    let local = TempDir::new("i4_shift_local");
+    let state = TempDir::new("i4_shift_state");
+    fs::write(local.join("shared.txt"), b"v1").unwrap();
+
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+
+    let (store, job) = open_job(
+        &state,
+        local.path(),
+        "dav-shift",
+        job_config(VersioningPolicy::default(), true),
+    );
+    let left = build_local_ep(local.path(), &job);
+    let right: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(srv.endpoint_url(), "dav-shift", &job.job_id);
+    right.probe_root().await.unwrap();
+
+    sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right),
+        SyncOptions::default(),
+    )
+    .await
+    .expect("baseline sync succeeds");
+
+    // Local edits `shared.txt` to `v2-updated` while a non-atomic crash left `v2-CORR` live.
+    let v2_bytes = b"v2-updated";
+    fs::write(local.join("shared.txt"), v2_bytes).unwrap();
+    let case_c_run_id = "casec-shift";
+    let case_c_op_id = "op-casec-shift";
+    let case_c_started_ms: i64 = 1_767_225_600_000;
+    let backup_rel = ".sumsync-versions/2026-01-01_00-00-00_casec-shift/op-casec-shift/shared.txt";
+    srv.seed_dir(".sumsync-versions").await;
+    srv.seed_dir(".sumsync-versions/2026-01-01_00-00-00_casec-shift")
+        .await;
+    srv.seed_dir(".sumsync-versions/2026-01-01_00-00-00_casec-shift/op-casec-shift")
+        .await;
+    srv.seed_file(backup_rel, b"v1").await;
+    srv.seed_file("shared.txt", b"v2-CORR").await;
+
+    // Deterministically backdate baseline right_mtime_ms by 60s and rotate right_etag so the
+    // restored victim's server metadata diverges well beyond WebDAV's 1s mtime tolerance.
+    {
+        let mut guard = store.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "shift-seed", 60_000, case_c_started_ms)
+            .expect("acquire lease");
+        let mut base = guard
+            .get_baseline_entry(&job.job_id, &rel("shared.txt"))
+            .expect("get baseline")
+            .expect("baseline exists");
+        let v1_pre = ExpectedEntryState {
+            exists: true,
+            kind: Some(sumsync_model::EntryKind::File),
+            size: Some(2),
+            mtime_ms: Some(base.right_mtime_ms - 60_000),
+            file_id: None,
+            etag: Some("\"stale-pre-restore-etag\"".to_owned()),
+            ctag: None,
+        };
+        base.right_mtime_ms -= 60_000;
+        base.right_etag = Some("\"stale-pre-restore-etag\"".to_owned());
+        guard
+            .upsert_baseline_entry(&lease, &base)
+            .expect("backdate baseline");
+        guard
+            .start_sync_run(&lease, case_c_run_id, RunStatus::Running, case_c_started_ms)
+            .expect("start interrupted run");
+        guard
+            .insert_journal_entries(
+                &lease,
+                &[NewJournalEntry {
+                    run_id: case_c_run_id.to_owned(),
+                    op_index: 0,
+                    op_id: case_c_op_id.to_owned(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: rel("shared.txt"),
+                    action: Action::Copy {
+                        from: Side::Left,
+                        to: Side::Right,
+                        path: rel("shared.txt"),
+                        expected_target: v1_pre.clone(),
+                        action_group_id: None,
+                    },
+                    status: JournalStatus::InProgress,
+                    source_pre_state: None,
+                    target_pre_state: Some(v1_pre),
+                    expected_size: Some(v2_bytes.len() as u64),
+                    expected_hash: Some(compute_bytes_hash(v2_bytes, HashAlgorithm::Blake3)),
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: v2_bytes.len() as u64,
+                    last_error: Some("simulated crash 60s before recovery".to_owned()),
+                    updated_at_ms: case_c_started_ms,
+                }],
+            )
+            .expect("insert Case C row");
+    }
+
+    let recovered = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        left,
+        right,
+        SyncOptions::default(),
+    )
+    .await
+    .expect("recovery sync succeeds");
+    assert_eq!(recovered.run.status, RunStatus::Completed);
+    assert_eq!(
+        recovered.run.counters.conflicts_count, 0,
+        "I3 violation: refreshed baseline metadata must prevent false conflict after 60s shift"
+    );
+    assert_eq!(
+        srv.read_file("shared.txt").await.as_deref(),
+        Some(&v2_bytes[..]),
+        "target must converge to v2-updated after Case C restore with 60s mtime/ETag shift"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn i2_case_c_webdav_tampered_backup_refuses_baseline_refresh_and_flags_conflict() {
+    let local = TempDir::new("i2_tamper_local");
+    let state = TempDir::new("i2_tamper_state");
+    fs::write(local.join("shared.txt"), b"v1").unwrap();
+
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+
+    let (store, job) = open_job(
+        &state,
+        local.path(),
+        "dav-tamper",
+        job_config(VersioningPolicy::default(), true),
+    );
+    let left = build_local_ep(local.path(), &job);
+    let right: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(srv.endpoint_url(), "dav-tamper", &job.job_id);
+    right.probe_root().await.unwrap();
+
+    sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right),
+        SyncOptions::default(),
+    )
+    .await
+    .expect("baseline sync succeeds");
+
+    let v2_bytes = b"v2-updated";
+    fs::write(local.join("shared.txt"), v2_bytes).unwrap();
+    let case_c_run_id = "casec-tamper";
+    let case_c_op_id = "op-casec-tamper";
+    let case_c_started_ms: i64 = 1_767_225_600_000;
+    let backup_rel =
+        ".sumsync-versions/2026-01-01_00-00-00_casec-tamper/op-casec-tamper/shared.txt";
+    srv.seed_dir(".sumsync-versions").await;
+    srv.seed_dir(".sumsync-versions/2026-01-01_00-00-00_casec-tamper")
+        .await;
+    srv.seed_dir(".sumsync-versions/2026-01-01_00-00-00_casec-tamper/op-casec-tamper")
+        .await;
+    // Same byte length (2 bytes) as `b"v1"`, different content => mismatched Blake3 hash!
+    srv.seed_file(backup_rel, b"X1").await;
+    srv.seed_file("shared.txt", b"v2-CORR").await;
+
+    let backdated_mtime_ms: i64;
+    {
+        let mut guard = store.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "tamper-seed", 60_000, case_c_started_ms)
+            .expect("acquire lease");
+        let mut base = guard
+            .get_baseline_entry(&job.job_id, &rel("shared.txt"))
+            .expect("get baseline")
+            .expect("baseline exists");
+        backdated_mtime_ms = base.right_mtime_ms - 60_000;
+        let v1_pre = ExpectedEntryState {
+            exists: true,
+            kind: Some(sumsync_model::EntryKind::File),
+            size: Some(2),
+            mtime_ms: Some(backdated_mtime_ms),
+            file_id: None,
+            etag: Some("\"stale-pre-restore-etag\"".to_owned()),
+            ctag: None,
+        };
+        base.right_mtime_ms = backdated_mtime_ms;
+        base.right_etag = Some("\"stale-pre-restore-etag\"".to_owned());
+        guard
+            .upsert_baseline_entry(&lease, &base)
+            .expect("backdate baseline");
+        guard
+            .start_sync_run(&lease, case_c_run_id, RunStatus::Running, case_c_started_ms)
+            .expect("start interrupted run");
+        guard
+            .insert_journal_entries(
+                &lease,
+                &[NewJournalEntry {
+                    run_id: case_c_run_id.to_owned(),
+                    op_index: 0,
+                    op_id: case_c_op_id.to_owned(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: rel("shared.txt"),
+                    action: Action::Copy {
+                        from: Side::Left,
+                        to: Side::Right,
+                        path: rel("shared.txt"),
+                        expected_target: v1_pre.clone(),
+                        action_group_id: None,
+                    },
+                    status: JournalStatus::InProgress,
+                    source_pre_state: None,
+                    target_pre_state: Some(v1_pre),
+                    expected_size: Some(v2_bytes.len() as u64),
+                    expected_hash: Some(compute_bytes_hash(v2_bytes, HashAlgorithm::Blake3)),
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: v2_bytes.len() as u64,
+                    last_error: Some("simulated crash with tampered backup".to_owned()),
+                    updated_at_ms: case_c_started_ms,
+                }],
+            )
+            .expect("insert Case C row");
+    }
+
+    let recovered = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        left,
+        right,
+        SyncOptions::default(),
+    )
+    .await
+    .expect("recovery sync completes safely");
+    assert_eq!(recovered.run.status, RunStatus::Completed);
+    assert_eq!(
+        recovered.run.counters.conflicts_count, 1,
+        "I2 violation: tampered backup must NOT refresh baseline and must flag a conflict"
+    );
+    assert_eq!(
+        srv.read_file("shared.txt").await.as_deref(),
+        Some(&b"X1"[..]),
+        "I2 violation: tampered backup bytes must NOT be silently overwritten"
+    );
+    let base_after = store
+        .lock()
+        .unwrap()
+        .get_baseline_entry(&job.job_id, &rel("shared.txt"))
+        .expect("get baseline after")
+        .expect("baseline exists");
+    assert_eq!(
+        base_after.right_mtime_ms, backdated_mtime_ms,
+        "baseline right_mtime_ms must remain untouched when restored hash mismatches"
+    );
+}
+
+#[tokio::test]
 async fn i6_case_insensitive_webdav_emits_case_collision() {
     let local = TempDir::new("i6_local");
     let state = TempDir::new("i6_state");

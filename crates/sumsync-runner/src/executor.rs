@@ -827,6 +827,7 @@ pub(crate) async fn execute_plan_under_lease(
         cancel: options.cancel.clone(),
         emitter: options.emitter.clone(),
         session_protector: options.session_protector.clone(),
+        restored_non_mtime_ops: Arc::new(Mutex::new(HashSet::new())),
     });
 
     let mut ctx = ExecutionContext {
@@ -1310,6 +1311,11 @@ struct WorkerEnv {
     cancel: CancellationToken,
     emitter: EventEmitter,
     session_protector: Option<Arc<dyn UploadSessionProtector>>,
+    /// Tracks `op_id`s where `best_effort_restore_victim` moved a victim back on a
+    /// `!preserves_mtime` endpoint during an incomplete/skipped/cancelled/failed op so
+    /// `finalize_action_result` keeps the row `ReconcileRequired` for Startup Reconciliation
+    /// (preserving **I4a** while preventing false conflicts — **I3**/**I12**).
+    restored_non_mtime_ops: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Self-contained per-operation inputs prepared synchronously on the coordinator before spawning.
@@ -1430,8 +1436,11 @@ impl WorkerEnv {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn cleanup_unverified_target(
         &self,
+        op_id: &str,
+        side: Side,
         target_ep: &dyn StorageEndpoint,
         path: &RelPath,
         written_entry: &FileEntry,
@@ -1461,7 +1470,7 @@ impl WorkerEnv {
                 return;
             }
             if versioned_victim.is_some() {
-                self.best_effort_restore_victim(target_ep, versioned_victim, path)
+                self.best_effort_restore_victim(op_id, side, target_ep, versioned_victim, path)
                     .await;
             }
         }
@@ -1469,6 +1478,8 @@ impl WorkerEnv {
 
     async fn best_effort_restore_victim(
         &self,
+        op_id: &str,
+        side: Side,
         target_ep: &dyn StorageEndpoint,
         versioned_victim: Option<&RelPath>,
         original_path: &RelPath,
@@ -1495,7 +1506,7 @@ impl WorkerEnv {
                 return;
             }
             let expected_src = ExpectedEntryState::from_entry(&v_entry);
-            if let Err(err) = target_ep
+            match target_ep
                 .move_entry_if_unchanged(
                     vpath,
                     original_path,
@@ -1504,14 +1515,75 @@ impl WorkerEnv {
                 )
                 .await
             {
-                debug!(
-                    from = %vpath,
-                    to = %original_path,
-                    error = %err,
-                    "best-effort victim restore skipped; backup remains safe in versions folder"
-                );
+                Ok(_) => {
+                    // Per Invariant I4a, incomplete transfers MUST NEVER mutate `baseline_entries`.
+                    // On `!preserves_mtime` endpoints, record this `op_id` so the coordinator
+                    // keeps the row `ReconcileRequired` and Startup Reconciliation refreshes metadata
+                    // — but only when a verifiable matching baseline row exists (otherwise
+                    // `target_matches_pre_state_with_restore_check` would fail closed and non-atomic
+                    // recovery would fall into `handle_case_c_copy` with no backup, wiping any
+                    // unexpired resumable session URL — Invariant I4d).
+                    if !self.caps(side).preserves_mtime
+                        && self.has_verifiable_baseline_for_restore(
+                            op_id,
+                            side,
+                            original_path,
+                            &v_entry,
+                        )
+                    {
+                        self.restored_non_mtime_ops
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(op_id.to_owned());
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        from = %vpath,
+                        to = %original_path,
+                        error = %err,
+                        "best-effort victim restore skipped; backup remains safe in versions folder"
+                    );
+                }
             }
         }
+    }
+
+    /// Read-only check matching `target_matches_pre_state_with_restore_check`: returns `true`
+    /// only when an existing `baseline_entries` row matches the journal entry's `target_pre_state`
+    /// and carries a `hash` that Startup Reconciliation can verify after restoring on a
+    /// `!preserves_mtime` endpoint.
+    fn has_verifiable_baseline_for_restore(
+        &self,
+        op_id: &str,
+        side: Side,
+        original_path: &RelPath,
+        v_entry: &FileEntry,
+    ) -> bool {
+        if v_entry.kind != EntryKind::File {
+            return false;
+        }
+        let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(Some(baseline)) = guard.get_baseline_entry(&self.job_id, original_path) else {
+            return false;
+        };
+        if baseline.kind != EntryKind::File
+            || baseline.size != v_entry.size
+            || baseline.hash.is_none()
+        {
+            return false;
+        }
+        let Ok(Some(journal_entry)) = guard.get_journal_entry(op_id) else {
+            return false;
+        };
+        let Some(pre) = journal_entry.target_pre_state else {
+            return false;
+        };
+        pre.exists
+            && pre.ctag.is_none()
+            && Some(baseline.size) == pre.size
+            && baseline.etag_on(side) == pre.etag.as_deref()
+            && Some(baseline.mtime_ms_on(side)) == pre.mtime_ms
     }
 
     /// Lazily adopts a valid, unexpired prior `resumable` upload into a fresh `InProgress` row
@@ -1743,8 +1815,14 @@ impl WorkerEnv {
 
         self.verify_lease_held()?;
         if self.cancel.is_cancelled() {
-            self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
-                .await;
+            self.best_effort_restore_victim(
+                op_id,
+                side,
+                ep.as_ref(),
+                versioned_victim.as_ref(),
+                path,
+            )
+            .await;
             return Err(RunnerError::Cancelled);
         }
 
@@ -1752,14 +1830,26 @@ impl WorkerEnv {
             Ok(entry) => entry,
             Err(StorageError::PreconditionFailed { reason, .. }) => {
                 self.verify_lease_held()?;
-                self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
-                    .await;
+                self.best_effort_restore_victim(
+                    op_id,
+                    side,
+                    ep.as_ref(),
+                    versioned_victim.as_ref(),
+                    path,
+                )
+                .await;
                 return Ok(WorkerSuccess::SkippedConcurrent { side, reason });
             }
             Err(err) => {
                 self.verify_lease_held()?;
-                self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
-                    .await;
+                self.best_effort_restore_victim(
+                    op_id,
+                    side,
+                    ep.as_ref(),
+                    versioned_victim.as_ref(),
+                    path,
+                )
+                .await;
                 return Err(RunnerError::Storage(err));
             }
         };
@@ -1856,8 +1946,14 @@ impl WorkerEnv {
 
         self.verify_lease_held()?;
         if self.cancel.is_cancelled() {
-            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
-                .await;
+            self.best_effort_restore_victim(
+                op_id,
+                to,
+                target_ep.as_ref(),
+                versioned_victim.as_ref(),
+                path,
+            )
+            .await;
             return Err(RunnerError::Cancelled);
         }
 
@@ -1866,6 +1962,8 @@ impl WorkerEnv {
             Err(err) => {
                 self.verify_lease_held()?;
                 self.best_effort_restore_victim(
+                    op_id,
+                    to,
                     target_ep.as_ref(),
                     versioned_victim.as_ref(),
                     path,
@@ -1888,6 +1986,8 @@ impl WorkerEnv {
                 if self.cancel.is_cancelled() {
                     self.verify_lease_held()?;
                     self.best_effort_restore_victim(
+                        op_id,
+                        to,
                         target_ep.as_ref(),
                         versioned_victim.as_ref(),
                         path,
@@ -1909,6 +2009,8 @@ impl WorkerEnv {
                 if n == 0 {
                     self.verify_lease_held()?;
                     self.best_effort_restore_victim(
+                        op_id,
+                        to,
                         target_ep.as_ref(),
                         versioned_victim.as_ref(),
                         path,
@@ -1927,8 +2029,14 @@ impl WorkerEnv {
         // Re-verify lease & cancellation after opening source stream and strictly before write_stream.
         self.verify_lease_held()?;
         if self.cancel.is_cancelled() {
-            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
-                .await;
+            self.best_effort_restore_victim(
+                op_id,
+                to,
+                target_ep.as_ref(),
+                versioned_victim.as_ref(),
+                path,
+            )
+            .await;
             return Err(RunnerError::Cancelled);
         }
 
@@ -2145,6 +2253,8 @@ impl WorkerEnv {
 
                 // Restore any versioned victim on write failure if the target slot is still vacant.
                 self.best_effort_restore_victim(
+                    op_id,
+                    to,
                     target_ep.as_ref(),
                     versioned_victim.as_ref(),
                     path,
@@ -2189,6 +2299,8 @@ impl WorkerEnv {
         if receipt.bytes_written != source_pre.size {
             self.verify_lease_held()?;
             self.cleanup_unverified_target(
+                op_id,
+                to,
                 target_ep.as_ref(),
                 path,
                 &receipt.entry,
@@ -2212,6 +2324,8 @@ impl WorkerEnv {
         if verify_policy != VerifyPolicy::SizeOnly && source_hash.is_none() {
             self.verify_lease_held()?;
             self.cleanup_unverified_target(
+                op_id,
+                to,
                 target_ep.as_ref(),
                 path,
                 &receipt.entry,
@@ -2252,6 +2366,8 @@ impl WorkerEnv {
                         Err(err) => {
                             self.verify_lease_held()?;
                             self.cleanup_unverified_target(
+                                op_id,
+                                to,
                                 target_ep.as_ref(),
                                 path,
                                 &receipt.entry,
@@ -2272,6 +2388,8 @@ impl WorkerEnv {
                 if !matched {
                     self.verify_lease_held()?;
                     self.cleanup_unverified_target(
+                        op_id,
+                        to,
                         target_ep.as_ref(),
                         path,
                         &receipt.entry,
@@ -2311,6 +2429,8 @@ impl WorkerEnv {
         {
             self.verify_lease_held()?;
             self.cleanup_unverified_target(
+                op_id,
+                to,
                 target_ep.as_ref(),
                 path,
                 &receipt.entry,
@@ -2894,11 +3014,22 @@ impl ExecutionContext<'_> {
                 self.actions_skipped_concurrent += 1;
                 self.mark_group_failed(action);
                 let now_ms = self.now_ms();
+                let needs_reconcile_after_restore = self
+                    .env
+                    .restored_non_mtime_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
+                let next_status = if needs_reconcile_after_restore {
+                    JournalStatus::ReconcileRequired
+                } else {
+                    JournalStatus::Aborted
+                };
                 transition_journal(
                     self.store,
                     self.lease_monitor,
                     op_id,
-                    JournalStatus::Aborted,
+                    next_status,
                     Some(&reason),
                     now_ms,
                     &self.options.emitter,
@@ -2919,6 +3050,11 @@ impl ExecutionContext<'_> {
                 );
             }
             Err(err @ RunnerError::LeaseLost { .. }) => {
+                self.env
+                    .restored_non_mtime_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
                 return Err(err);
             }
             Err(RunnerError::Cancelled) => {
@@ -2929,20 +3065,30 @@ impl ExecutionContext<'_> {
                 *cancelled = true;
                 self.mark_group_failed(action);
                 let now_ms = self.now_ms();
+                let needs_reconcile_after_restore = self
+                    .env
+                    .restored_non_mtime_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
                 let preserved_resumable = finalize_cancelled_in_progress_op(
                     self.store,
                     self.lease_monitor,
                     op_id,
+                    needs_reconcile_after_restore,
                     now_ms,
                     &self.options.emitter,
                 )?;
                 if !preserved_resumable
+                    && !needs_reconcile_after_restore
                     && let Action::Copy { to, .. } = action
                     && self.verify_lease_held().is_ok()
                 {
                     let _ = self.endpoint(*to).cleanup_temp_files(Some(op_id)).await;
                 }
-                let audit_msg = if preserved_resumable {
+                let audit_msg = if needs_reconcile_after_restore {
+                    "cancelled after restoring victim on !preserves_mtime endpoint; left reconcile_required for startup reconciliation"
+                } else if preserved_resumable {
                     "cancelled during execution; valid resumable upload session preserved"
                 } else {
                     "cancelled during execution"
@@ -2963,14 +3109,21 @@ impl ExecutionContext<'_> {
                     self.first_error = Some(err_msg.clone());
                 }
                 let now_ms = self.now_ms();
+                let needs_reconcile_after_restore = self
+                    .env
+                    .restored_non_mtime_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
                 // Transition uncertain-outcome endpoint errors (`Transient`, `Throttled`,
-                // ambiguous I/O) to `ReconcileRequired` rather than guessing `Aborted`/`Failed`
-                // (`docs/specs/state.md` §7.4, Invariant I3/I4).
-                let next_status = if is_uncertain_outcome_error(&err) {
-                    JournalStatus::ReconcileRequired
-                } else {
-                    JournalStatus::Failed
-                };
+                // ambiguous I/O) or `!preserves_mtime` victim restores to `ReconcileRequired`
+                // rather than guessing `Aborted`/`Failed` (`docs/specs/state.md` §7.4, I3/I4).
+                let next_status =
+                    if is_uncertain_outcome_error(&err) || needs_reconcile_after_restore {
+                        JournalStatus::ReconcileRequired
+                    } else {
+                        JournalStatus::Failed
+                    };
                 transition_journal(
                     self.store,
                     self.lease_monitor,
@@ -3727,12 +3880,14 @@ impl ExecutionContext<'_> {
 
     async fn best_effort_restore_victim(
         &self,
+        op_id: &str,
+        side: Side,
         target_ep: &dyn StorageEndpoint,
         versioned_victim: Option<&RelPath>,
         original_path: &RelPath,
     ) {
         self.env
-            .best_effort_restore_victim(target_ep, versioned_victim, original_path)
+            .best_effort_restore_victim(op_id, side, target_ep, versioned_victim, original_path)
             .await;
     }
 
@@ -3867,8 +4022,14 @@ impl ExecutionContext<'_> {
 
         self.verify_lease_held()?;
         if self.options.cancel.is_cancelled() {
-            self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
-                .await;
+            self.best_effort_restore_victim(
+                op_id,
+                side,
+                ep.as_ref(),
+                versioned_victim.as_ref(),
+                to,
+            )
+            .await;
             return Err(RunnerError::Cancelled);
         }
 
@@ -3894,14 +4055,26 @@ impl ExecutionContext<'_> {
                 Ok(entry) => entry,
                 Err(StorageError::PreconditionFailed { reason, .. }) => {
                     self.verify_lease_held()?;
-                    self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
-                        .await;
+                    self.best_effort_restore_victim(
+                        op_id,
+                        side,
+                        ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        to,
+                    )
+                    .await;
                     return Ok(OpOutcome::SkippedConcurrent { side, reason });
                 }
                 Err(err) => {
                     self.verify_lease_held()?;
-                    self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
-                        .await;
+                    self.best_effort_restore_victim(
+                        op_id,
+                        side,
+                        ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        to,
+                    )
+                    .await;
                     return Err(RunnerError::Storage(err));
                 }
             };
@@ -3925,8 +4098,14 @@ impl ExecutionContext<'_> {
                             &ExpectedEntryState::absent(),
                         )
                         .await;
-                    self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
-                        .await;
+                    self.best_effort_restore_victim(
+                        op_id,
+                        side,
+                        ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        to,
+                    )
+                    .await;
                     if let StorageError::PreconditionFailed { reason, .. } = err {
                         return Ok(OpOutcome::SkippedConcurrent { side, reason });
                     }
@@ -3942,8 +4121,14 @@ impl ExecutionContext<'_> {
                 Ok(entry) => entry,
                 Err(StorageError::PreconditionFailed { reason, .. }) => {
                     self.verify_lease_held()?;
-                    self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
-                        .await;
+                    self.best_effort_restore_victim(
+                        op_id,
+                        side,
+                        ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        to,
+                    )
+                    .await;
                     if is_swap_temp_path(from) {
                         self.rollback_swap_entry(side, from).await;
                     }
@@ -3951,8 +4136,14 @@ impl ExecutionContext<'_> {
                 }
                 Err(err) => {
                     self.verify_lease_held()?;
-                    self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
-                        .await;
+                    self.best_effort_restore_victim(
+                        op_id,
+                        side,
+                        ep.as_ref(),
+                        versioned_victim.as_ref(),
+                        to,
+                    )
+                    .await;
                     if is_swap_temp_path(from) {
                         self.rollback_swap_entry(side, from).await;
                     }
@@ -4721,20 +4912,38 @@ fn transition_journal(
 
 /// Finalizes an `InProgress` journal row after cooperative cancellation (`docs/SPEC.md` §13).
 ///
-/// If the row carries a valid, unexpired encrypted upload session (`upload_session_url_enc` is
-/// non-empty and `session_expires_ms > now_ms`), transitions it to [`JournalStatus::Resumable`]
-/// **without** wiping `upload_session_url_enc` and returns `Ok(true)`.
+/// If `needs_reconcile_after_restore` is `true` (a victim was restored on a `!preserves_mtime`
+/// endpoint during cancellation), leaves the row in [`JournalStatus::ReconcileRequired`]
+/// (preserving any encrypted upload session) so Startup Reconciliation verifies and refreshes
+/// baseline metadata safely without mutating `baseline_entries` during an incomplete transfer
+/// (**I4a**).
+/// Otherwise, if the row carries a valid, unexpired encrypted upload session
+/// (`upload_session_url_enc` is non-empty and `session_expires_ms > now_ms`), transitions it to
+/// [`JournalStatus::Resumable`] **without** wiping `upload_session_url_enc` and returns `Ok(true)`.
 /// Otherwise transitions it to [`JournalStatus::Aborted`] and returns `Ok(false)`.
 fn finalize_cancelled_in_progress_op(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
     op_id: &str,
+    needs_reconcile_after_restore: bool,
     now_ms: i64,
     emitter: &EventEmitter,
 ) -> Result<bool, RunnerError> {
     lease_monitor.verify(store, emitter)?;
     let lease = lease_monitor.lease();
     let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    if needs_reconcile_after_restore {
+        guard
+            .transition_journal_status(
+                lease,
+                op_id,
+                JournalStatus::ReconcileRequired,
+                Some("cancelled after restoring victim on !preserves_mtime endpoint"),
+                now_ms,
+            )
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
+        return Ok(false);
+    }
     let current = guard
         .get_journal_entry(op_id)
         .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
