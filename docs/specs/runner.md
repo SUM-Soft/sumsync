@@ -28,12 +28,15 @@
 - **`VerifyReadBack`:** For local/temp-based endpoints, `write_stream` re-reads `.sumsync.tmp.<job8>.<op_id>` from disk and verifies `Blake3` hash against the exact source hash returned by `before_commit` **BEFORE** atomic rename! For remote endpoints, calls `compute_hash` on target before committing baseline.
 - **`SizeOnly` (explicit opt-in):** Asserts `bytes_written == expected_size` without target-side hash verification. When paired with `CompareMethod::ContentHashAlways`, the runner still computes the common streaming source hash while transferring so `baseline_entries.hash` is populated and immediate re-planning stays idempotent (**I1**).
 
-### 8.4 Collision-Free Versioning Before Destructive Operations
+### 8.4 Collision-Free Versioning, Restore & Retention Safety
+- **Pre-Reconciliation Capability Probing:** `sync` and `conflicts resolve` call `probe_root()` on both endpoints strictly before Startup Reconciliation reads endpoint capabilities (`supports_atomic_rename`, `case_folding`, etc.) and reuse the probed `RootInfo` during planning, ensuring dynamic server/volume capabilities govern Case B(2) vs. Case C recovery on fresh CLI restarts.
 - When `VersioningPolicy::MoveToTrashFolder` is active, `Delete`, overwriting `Copy`, `PreReplaceDelete`, and `ReplaceSubtree` FIRST move the existing victim (file or entire directory subtree) to:
   ```text
   <version_root>/<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>
   ```
-- Retention cleanup runs ONLY after a sync finishes with status `'completed'` and zero errors.
+- **`ReplaceSubtree` Descendant Guard (I2/I11):** When `supports_dir_move == true` and `MoveToTrashFolder` is active, `exec_replace_subtree` validates every planned descendant and confirms no unscanned children exist under `path` (via `StorageEndpoint::list_dir`, or `enumerate_subtree_by_id` on delta-capable endpoints, falling back to `scan(None)` expecting `ScanResult::Full` on non-delta endpoints; if none can enumerate live children, it falls back to leaf-by-leaf versioning + non-recursive `rmdir`) strictly before moving the directory into `.sumsync-versions`, returning `SkippedConcurrent` whenever any descendant was edited, removed, or added after scan.
+- **No-Vacant-Target `versions restore --overwrite` (I2/I3):** On atomic endpoints (`supports_atomic_rename == true`), overwriting an existing regular file copies the live file into the collision-free restore backup slot (no-clobber, read-back verified) and atomically overwrites `dest_path` with `expected_target = existing` — never vacating `dest_path`, so a hard crash mid-restore cannot trigger deletion propagation on the next `sync`. Non-atomic endpoints and directory overwrites retain move-to-versions + rollback semantics.
+- **Hardened Retention Cleanup (I2/I3/I12):** Retention cleanup runs ONLY after a sync finishes with status `'completed'` and zero errors. `prune_local_version_root` NFC-normalizes `folder_name`, wraps `local_root` and derived version paths with `LocalEndpoint::to_extended_path` (supporting Windows `>260`-char roots), skips any bucket whose `run_id` belongs to a non-terminal `transfer_journal` row (`pending`, `in_progress`, `reconcile_required`, `resumable`) or the current `run_id`, and checks lease validity + cancellation between bucket removals.
 
 ### 8.5 Bounded Concurrent Stage Execution
 - Independent operations within a stage execute concurrently up to a bounded concurrency limit (`SyncOptions::max_concurrency`, default `4`, validated `>= 1`), strictly preserving:

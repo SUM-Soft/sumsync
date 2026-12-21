@@ -235,7 +235,17 @@ pub(crate) async fn enumerate_subtree(
         let mut seen_links: HashSet<String> = HashSet::new();
 
         loop {
-            let page: GraphChildrenPage = client.get_json(next_target, None).await?;
+            let resp = client.send_raw(GraphRequest::get(next_target)).await?;
+            if resp.status == StatusCode::NOT_FOUND {
+                return Err(StorageError::PreconditionFailed {
+                    path: RelPath::from_segments(["_item"])
+                        .expect("static single-segment RelPath is valid"),
+                    reason: format!(
+                        "OneDrive folder '{dir_id}' vanished concurrently (HTTP 404) during subtree enumeration"
+                    ),
+                });
+            }
+            let page: GraphChildrenPage = resp.into_result(None)?.json()?;
 
             for raw_item in page.value {
                 if let Some(delta_item) = map_drive_item_to_delta(raw_item, Some(&dir_id))? {

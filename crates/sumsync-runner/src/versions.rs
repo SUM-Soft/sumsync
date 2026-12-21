@@ -595,6 +595,8 @@ async fn execute_atomic_restore(
     // safe `--overwrite` preservation.
     let existing_dest = endpoint.stat(&dest_path).await?;
     let mut preserved_victim: Option<(RelPath, String)> = None;
+    let mut write_expected_target = ExpectedEntryState::absent();
+    let mut in_place_overwrite = false;
 
     if let Some(existing) = existing_dest {
         if existing.kind == EntryKind::Symlink {
@@ -629,16 +631,38 @@ async fn execute_atomic_restore(
             ActiveVersioning::for_restore_backup(version_folder, backup_ts_ms, &backup_run_id);
         let expected_victim = ExpectedEntryState::from_entry(&existing);
 
-        let vpath = move_to_version_folder(
-            endpoint.as_ref(),
-            &backup_versioning,
-            &backup_op_id,
-            &dest_path,
-            &expected_victim,
-            || verify_no_active_lease(store, &job.job_id),
-        )
-        .await?;
-        preserved_victim = Some((vpath, backup_versioning.run_bucket));
+        if existing.kind == EntryKind::File && caps.supports_atomic_rename {
+            // Atomic endpoint file overwrite (issue #131, I2/I3): copy the existing live file
+            // into the collision-free backup slot and overwrite `dest_path` conditionally in
+            // place — NEVER vacating `dest_path` so a hard crash mid-restore cannot trigger
+            // deletion propagation on the next `sync`.
+            let vpath = copy_existing_to_version_folder(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &caps,
+                &backup_versioning,
+                &backup_op_id,
+                &dest_path,
+                &existing,
+                &options.cancel,
+            )
+            .await?;
+            preserved_victim = Some((vpath, backup_versioning.run_bucket));
+            write_expected_target = expected_victim;
+            in_place_overwrite = true;
+        } else {
+            let vpath = move_to_version_folder(
+                endpoint.as_ref(),
+                &backup_versioning,
+                &backup_op_id,
+                &dest_path,
+                &expected_victim,
+                || verify_no_active_lease(store, &job.job_id),
+            )
+            .await?;
+            preserved_victim = Some((vpath, backup_versioning.run_bucket));
+        }
     } else if let Some(parent) = dest_path.parent() {
         verify_no_active_lease(store, &job.job_id)?;
         if options.cancel.is_cancelled() {
@@ -654,6 +678,7 @@ async fn execute_atomic_restore(
     let lease_err_cell: Arc<Mutex<Option<StateError>>> = Arc::new(Mutex::new(None));
     let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
     let mut write_stream_started = false;
+    let mut write_committed = false;
 
     let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
         verify_no_active_lease(store, &job.job_id)?;
@@ -755,23 +780,39 @@ async fn execute_atomic_restore(
                 snap_entry.size,
                 snap_entry.mtime_ms,
                 wrapped_stream,
-                Some(&ExpectedEntryState::absent()),
+                Some(&write_expected_target),
                 VerifyPolicy::VerifyReadBack,
                 None,
                 CheckpointCallback::noop(),
                 before_commit,
             )
             .await?;
+        write_committed = true;
 
         if receipt.bytes_written != snap_entry.size {
-            cleanup_unverified_restored_target(
-                store,
-                &job.job_id,
-                endpoint.as_ref(),
-                &dest_path,
-                &receipt.entry,
-            )
-            .await;
+            if in_place_overwrite {
+                if let Some((ref vpath, _)) = preserved_victim {
+                    restore_in_place_from_backup(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        version_folder,
+                        vpath,
+                        &dest_path,
+                        &receipt.entry,
+                    )
+                    .await;
+                }
+            } else {
+                cleanup_unverified_restored_target(
+                    store,
+                    &job.job_id,
+                    endpoint.as_ref(),
+                    &dest_path,
+                    &receipt.entry,
+                )
+                .await;
+            }
             return Err(RunnerError::Storage(StorageError::VerificationMismatch {
                 path: dest_path.clone(),
                 expected: format!("{} bytes", snap_entry.size),
@@ -784,14 +825,29 @@ async fn execute_atomic_restore(
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(src_h) = source_hash else {
-            cleanup_unverified_restored_target(
-                store,
-                &job.job_id,
-                endpoint.as_ref(),
-                &dest_path,
-                &receipt.entry,
-            )
-            .await;
+            if in_place_overwrite {
+                if let Some((ref vpath, _)) = preserved_victim {
+                    restore_in_place_from_backup(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        version_folder,
+                        vpath,
+                        &dest_path,
+                        &receipt.entry,
+                    )
+                    .await;
+                }
+            } else {
+                cleanup_unverified_restored_target(
+                    store,
+                    &job.job_id,
+                    endpoint.as_ref(),
+                    &dest_path,
+                    &receipt.entry,
+                )
+                .await;
+            }
             return Err(RunnerError::Storage(StorageError::VerificationMismatch {
                 path: dest_path.clone(),
                 expected: "source pre-commit hash".to_owned(),
@@ -821,14 +877,29 @@ async fn execute_atomic_restore(
                     target_verified_hash = Some(h);
                 }
                 Err(err) => {
-                    cleanup_unverified_restored_target(
-                        store,
-                        &job.job_id,
-                        endpoint.as_ref(),
-                        &dest_path,
-                        &receipt.entry,
-                    )
-                    .await;
+                    if in_place_overwrite {
+                        if let Some((ref vpath, _)) = preserved_victim {
+                            restore_in_place_from_backup(
+                                store,
+                                &job.job_id,
+                                endpoint.as_ref(),
+                                version_folder,
+                                vpath,
+                                &dest_path,
+                                &receipt.entry,
+                            )
+                            .await;
+                        }
+                    } else {
+                        cleanup_unverified_restored_target(
+                            store,
+                            &job.job_id,
+                            endpoint.as_ref(),
+                            &dest_path,
+                            &receipt.entry,
+                        )
+                        .await;
+                    }
                     if options.cancel.is_cancelled() {
                         return Err(RunnerError::Cancelled);
                     }
@@ -838,14 +909,29 @@ async fn execute_atomic_restore(
         }
 
         if target_verified_hash.as_ref() != Some(&src_h) {
-            cleanup_unverified_restored_target(
-                store,
-                &job.job_id,
-                endpoint.as_ref(),
-                &dest_path,
-                &receipt.entry,
-            )
-            .await;
+            if in_place_overwrite {
+                if let Some((ref vpath, _)) = preserved_victim {
+                    restore_in_place_from_backup(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        version_folder,
+                        vpath,
+                        &dest_path,
+                        &receipt.entry,
+                    )
+                    .await;
+                }
+            } else {
+                cleanup_unverified_restored_target(
+                    store,
+                    &job.job_id,
+                    endpoint.as_ref(),
+                    &dest_path,
+                    &receipt.entry,
+                )
+                .await;
+            }
             let actual_desc = target_verified_hash.as_ref().map_or_else(
                 || "missing".to_owned(),
                 |tgt_h| {
@@ -909,15 +995,35 @@ async fn execute_atomic_restore(
                 }
 
                 if let Some((vpath, _)) = preserved_victim {
-                    rollback_preserved_victim(
-                        store,
-                        &job.job_id,
-                        endpoint.as_ref(),
-                        version_folder,
-                        &vpath,
-                        &dest_path,
-                    )
-                    .await;
+                    if in_place_overwrite {
+                        if !write_committed
+                            && !is_uncertain_or_verification_restore_error(&err)
+                            && !(write_stream_started
+                                && (matches!(err, RunnerError::Cancelled)
+                                    || options.cancel.is_cancelled()))
+                        {
+                            cleanup_unused_restore_backup_copy(
+                                store,
+                                &job.job_id,
+                                endpoint.as_ref(),
+                                version_folder,
+                                &vpath,
+                                &dest_path,
+                                &write_expected_target,
+                            )
+                            .await;
+                        }
+                    } else {
+                        rollback_preserved_victim(
+                            store,
+                            &job.job_id,
+                            endpoint.as_ref(),
+                            version_folder,
+                            &vpath,
+                            &dest_path,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -957,6 +1063,200 @@ async fn cleanup_unverified_restored_target(
             "best-effort cleanup of unverified restored target skipped"
         );
     }
+}
+
+/// Copies an existing live file at `dest_path` into a collision-free restore backup slot inside
+/// the versions folder (no-clobber, read-back verified) without vacating `dest_path`
+/// (`docs/specs/runner.md` §8.4, issue #131).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn copy_existing_to_version_folder(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    caps: &EndpointCapabilities,
+    versioning: &ActiveVersioning,
+    op_id: &str,
+    dest_path: &RelPath,
+    existing: &FileEntry,
+    cancel: &CancellationToken,
+) -> Result<RelPath, RunnerError> {
+    let vpath = versioning.version_path_for(op_id, dest_path)?;
+    if let Some(parent) = vpath.parent() {
+        verify_no_active_lease(store, job_id)?;
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        endpoint.create_dir_all(&parent).await?;
+    }
+
+    verify_no_active_lease(store, job_id)?;
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let raw_stream = endpoint.read_stream(dest_path, 0).await?;
+    verify_no_active_lease(store, job_id)?;
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let hash_alg = caps.preferred_hash.unwrap_or(HashAlgorithm::Blake3);
+    let stream_state = StreamHashState::new(Some(hash_alg));
+    let wrapped_stream: BoxAsyncRead = Box::pin(HashingProgressStream::new(
+        raw_stream,
+        Arc::clone(&stream_state),
+        op_id.to_owned(),
+        vpath.clone(),
+        existing.size,
+        EventEmitter::noop(),
+        cancel.clone(),
+    ));
+
+    let lease_err_cell: Arc<Mutex<Option<StateError>>> = Arc::new(Mutex::new(None));
+    let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
+
+    // Reuse an owned clone of `endpoint` via `Arc`? We only have `&dyn StorageEndpoint`, so check
+    // stability via the exact same `before_commit` contract using `stream_state`.
+    let before_commit = {
+        let src_path = dest_path.clone();
+        let src_pre_size = existing.size;
+        let st = Arc::clone(&stream_state);
+        let cancel_tok = cancel.clone();
+        let store_c = Arc::clone(store);
+        let job_id_c = job_id.to_owned();
+        let lease_err_c = Arc::clone(&lease_err_cell);
+        let hash_out = Arc::clone(&source_hash_cell);
+
+        PreCommitHook::new(move || async move {
+            if let Err(state_err) = check_no_active_lease_state(&store_c, &job_id_c) {
+                *lease_err_c.lock().unwrap_or_else(PoisonError::into_inner) = Some(state_err);
+                return Err(StorageError::Transient(
+                    "active SQLite job lease detected before restore backup commit".to_owned(),
+                ));
+            }
+            if cancel_tok.is_cancelled() {
+                return Err(StorageError::Transient(
+                    "restore backup cancelled before commit".to_owned(),
+                ));
+            }
+            let read_bytes = st.bytes_read();
+            if read_bytes != src_pre_size {
+                return Err(StorageError::PreconditionFailed {
+                    path: src_path,
+                    reason: format!(
+                        "existing destination byte count changed mid-backup (expected {src_pre_size}, read {read_bytes})"
+                    ),
+                });
+            }
+            let computed = st.finalize_hash();
+            hash_out
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone_from(&computed);
+            Ok(computed)
+        })
+    };
+
+    let write_res = endpoint
+        .write_stream(
+            op_id,
+            &vpath,
+            existing.size,
+            existing.mtime_ms,
+            wrapped_stream,
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            before_commit,
+        )
+        .await;
+
+    let receipt = match write_res {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(state_err) = lease_err_cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                return Err(RunnerError::from_state(state_err));
+            }
+            if verify_no_active_lease(store, job_id).is_ok() {
+                let _ = endpoint.cleanup_temp_files(Some(op_id)).await;
+                cleanup_empty_restore_parents(
+                    store,
+                    job_id,
+                    endpoint,
+                    &versioning.folder_name,
+                    &vpath,
+                )
+                .await;
+            }
+            if cancel.is_cancelled() {
+                return Err(RunnerError::Cancelled);
+            }
+            return Err(RunnerError::Storage(err));
+        }
+    };
+
+    if receipt.bytes_written != existing.size {
+        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
+        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+            .await;
+        return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+            path: vpath,
+            expected: format!("{} bytes", existing.size),
+            actual: format!("{} bytes", receipt.bytes_written),
+        }));
+    }
+
+    // Re-stat `dest_path` after backup copy to verify the live destination remained stable while
+    // copying into `.sumsync-versions`.
+    let post_stat = endpoint.stat(dest_path).await?;
+    let stable = post_stat
+        .as_ref()
+        .is_some_and(|post| source_stable_across_read(existing, post));
+    if !stable {
+        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
+        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+            .await;
+        return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+            path: dest_path.clone(),
+            reason: "existing destination changed during restore backup".to_owned(),
+        }));
+    }
+
+    let source_hash = source_hash_cell
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(src_h) = source_hash else {
+        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
+        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+            .await;
+        return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+            path: vpath,
+            expected: "source pre-commit hash".to_owned(),
+            actual: "missing (before_commit did not run)".to_owned(),
+        }));
+    };
+    let mut target_hash = receipt.verified_hash;
+    if !target_hash.as_ref().is_some_and(|h| h.alg == src_h.alg) {
+        target_hash = Some(read_back_hash(endpoint, &vpath, src_h.alg, cancel).await?);
+    }
+    if target_hash.as_ref() != Some(&src_h) {
+        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
+        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+            .await;
+        return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+            path: vpath,
+            expected: src_h.value,
+            actual: target_hash.map_or_else(|| "missing".to_owned(), |h| h.value),
+        }));
+    }
+
+    Ok(vpath)
 }
 
 async fn read_back_hash(
@@ -1035,33 +1335,8 @@ async fn rollback_preserved_victim(
                 .await
             {
                 Ok(_) => {
-                    // Remove empty rollback backup parent directories deepest-first, stopping
-                    // strictly inside `version_folder` (never removing `version_folder` itself).
-                    let version_root_rel = RelPath::from_segments([version_folder]).ok();
-                    let mut cur = vpath.parent();
-                    while let Some(dir) = cur {
-                        if version_root_rel.as_ref() == Some(&dir) {
-                            break;
-                        }
-                        let Ok(Some(dir_entry)) = endpoint.stat(&dir).await else {
-                            break;
-                        };
-                        if dir_entry.kind != EntryKind::Directory {
-                            break;
-                        }
-                        if verify_no_active_lease(store, job_id).is_err() {
-                            break;
-                        }
-                        let expected_dir = ExpectedEntryState::from_entry(&dir_entry);
-                        if endpoint
-                            .delete_entry_if_unchanged(&dir, &expected_dir)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        cur = dir.parent();
-                    }
+                    cleanup_empty_restore_parents(store, job_id, endpoint, version_folder, vpath)
+                        .await;
                 }
                 Err(err) => {
                     warn!(
@@ -1088,6 +1363,131 @@ async fn rollback_preserved_victim(
                 "failed to stat preserved destination during rollback"
             );
         }
+    }
+}
+
+/// Atomically replaces an unverified committed in-place restore target with its preserved backup
+/// copy `vpath` (never vacating `dest_path`) and removes empty backup parent directories.
+async fn restore_in_place_from_backup(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    version_folder: &str,
+    vpath: &RelPath,
+    dest_path: &RelPath,
+    unverified_entry: &FileEntry,
+) {
+    if verify_no_active_lease(store, job_id).is_err() {
+        return;
+    }
+    let Ok(Some(victim_entry)) = endpoint.stat(vpath).await else {
+        return;
+    };
+    if verify_no_active_lease(store, job_id).is_err() {
+        return;
+    }
+    let expected_src = ExpectedEntryState::from_entry(&victim_entry);
+    let expected_tgt = ExpectedEntryState::from_entry(unverified_entry);
+    if endpoint
+        .move_entry_if_unchanged(vpath, dest_path, &expected_src, &expected_tgt)
+        .await
+        .is_ok()
+    {
+        cleanup_empty_restore_parents(store, job_id, endpoint, version_folder, vpath).await;
+    }
+}
+
+fn is_uncertain_or_verification_restore_error(err: &RunnerError) -> bool {
+    matches!(
+        err,
+        RunnerError::Storage(
+            StorageError::Transient(_)
+                | StorageError::Throttled { .. }
+                | StorageError::VerificationMismatch { .. }
+        ) | RunnerError::Io { .. }
+    )
+}
+
+/// Removes an unused restore backup copy created for an atomic in-place overwrite when the
+/// overwrite aborted before committing and `dest_path` is confirmed unchanged.
+async fn cleanup_unused_restore_backup_copy(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    version_folder: &str,
+    vpath: &RelPath,
+    dest_path: &RelPath,
+    expected_original: &ExpectedEntryState,
+) {
+    if verify_no_active_lease(store, job_id).is_err() {
+        return;
+    }
+    let Ok(Some(live)) = endpoint.stat(dest_path).await else {
+        return;
+    };
+    // Only discard the backup copy when the live destination still matches EVERY recorded
+    // field of the original state (including `mtime_ms` and `ctag`, protecting SFTP/SMB/FAT32
+    // endpoints that lack `etag`/`file_id` — Invariant I2).
+    if expected_original.size.is_some_and(|s| s != live.size)
+        || expected_original.kind.is_some_and(|k| k != live.kind)
+        || expected_original
+            .mtime_ms
+            .is_some_and(|m| m != live.mtime_ms)
+        || (expected_original.etag.is_some() && expected_original.etag != live.etag)
+        || (expected_original.ctag.is_some() && expected_original.ctag != live.ctag)
+        || (expected_original.file_id.is_some() && expected_original.file_id != live.file_id)
+    {
+        return;
+    }
+    let Ok(Some(backup_entry)) = endpoint.stat(vpath).await else {
+        return;
+    };
+    if verify_no_active_lease(store, job_id).is_err() {
+        return;
+    }
+    let expected_backup = ExpectedEntryState::from_entry(&backup_entry);
+    if endpoint
+        .delete_entry_if_unchanged(vpath, &expected_backup)
+        .await
+        .is_ok()
+    {
+        cleanup_empty_restore_parents(store, job_id, endpoint, version_folder, vpath).await;
+    }
+}
+
+/// Removes empty rollback backup parent directories deepest-first, stopping strictly inside
+/// `version_folder` (never removing `version_folder` itself).
+async fn cleanup_empty_restore_parents(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    version_folder: &str,
+    vpath: &RelPath,
+) {
+    let version_root_rel = RelPath::from_segments([version_folder]).ok();
+    let mut cur = vpath.parent();
+    while let Some(dir) = cur {
+        if version_root_rel.as_ref() == Some(&dir) {
+            break;
+        }
+        let Ok(Some(dir_entry)) = endpoint.stat(&dir).await else {
+            break;
+        };
+        if dir_entry.kind != EntryKind::Directory {
+            break;
+        }
+        if verify_no_active_lease(store, job_id).is_err() {
+            break;
+        }
+        let expected_dir = ExpectedEntryState::from_entry(&dir_entry);
+        if endpoint
+            .delete_entry_if_unchanged(&dir, &expected_dir)
+            .await
+            .is_err()
+        {
+            break;
+        }
+        cur = dir.parent();
     }
 }
 

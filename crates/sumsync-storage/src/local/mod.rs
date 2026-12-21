@@ -1215,6 +1215,72 @@ impl StorageEndpoint for LocalEndpoint {
         .await
     }
 
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        let canonical_root = self.canonical_root.clone();
+        let path = path.clone();
+        let state = self.runtime_state_snapshot();
+        let capabilities = state.capabilities;
+        let cache = self.raw_name_exceptions.clone();
+        let platform = state.platform;
+
+        run_blocking(move || {
+            ensure_root_available(&canonical_root)?;
+            let Some(resolved) =
+                resolve::resolve_existing_no_follow(&canonical_root, &path, &capabilities, &cache)?
+            else {
+                return Ok(None);
+            };
+            if os::is_symlink_or_junction(&resolved.path, &resolved.meta) || !resolved.meta.is_dir()
+            {
+                return Ok(None);
+            }
+            let dir_path = os::to_extended_path(&resolved.path);
+            let read_dir = match fs::read_dir(&dir_path) {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(os::map_io_error(&err, &path)),
+            };
+            let mut children = Vec::new();
+            for item in read_dir {
+                let entry = item.map_err(|err| os::map_io_error(&err, &path))?;
+                let child_os_name = entry.file_name();
+                let Some(name_str) = child_os_name.to_str() else {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!("non-UTF-8 child entry found inside '{path}'"),
+                    });
+                };
+                let child_seg = RelPath::from_segments([name_str]).map_err(|err| {
+                    StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!("invalid child name '{name_str}' inside '{path}': {err}"),
+                    }
+                })?;
+                let child_rel = path.join_path(&child_seg);
+                let child_path = os::to_extended_path(&entry.path());
+                let meta = match fs::symlink_metadata(&child_path) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        return Err(StorageError::PreconditionFailed {
+                            path: child_rel,
+                            reason: "child vanished concurrently during list_dir".to_owned(),
+                        });
+                    }
+                    Err(err) => return Err(os::map_io_error(&err, &child_rel)),
+                };
+                children.push(build_file_entry(
+                    &child_path,
+                    child_rel,
+                    &meta,
+                    false,
+                    &platform,
+                )?);
+            }
+            Ok(Some(children))
+        })
+        .await
+    }
+
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();

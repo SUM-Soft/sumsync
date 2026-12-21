@@ -228,7 +228,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
   - Files `<= 8 MiB`: single `PutObject` after reading stream into bounded buffer and passing `before_commit` (passing `If-Match` when overwriting with known ETag or `If-None-Match: *` when `expected_target.exists == false`, where supported).
   - Files `> 8 MiB`: S3 Multipart Upload (`8 MiB` parts); buffer the final part, invoke `before_commit` strictly BEFORE `CompleteMultipartUpload`; on any error, cancellation, or `before_commit` rejection, invoke `AbortMultipartUpload` so no orphan parts leak.
   - **ETag Reality:** S3 `ETag` is NOT a content hash (multipart ETags are `<md5-of-md5s>-<parts>` and SSE-KMS ETags are opaque). Store `ETag` strictly in `FileEntry.etag` for `ExpectedEntryState` / baseline fast-pathing; NEVER populate `FileEntry.hash` from S3 `ETag`.
-  - **Mtime & I1 Idempotency:** S3 `LastModified` is server upload time (`preserves_mtime = false`). `WriteReceipt.entry` captures the fresh server `LastModified` + `ETag` via `stat()` after commit so immediate re-plan produces 0 actions (**I1**).
+  - **Mtime & I1 Idempotency:** S3 `LastModified` is server upload time (`preserves_mtime = false`). `WriteReceipt.entry` captures the fresh server `LastModified` + `ETag` via `stat()` after commit so immediate re-plan produces 0 actions (**I1**). For non-atomic `CopyObject` + `DeleteObject` moves, Startup Reconciliation (`docs/specs/state.md` §7.4) both recovers half-completed moves (deleting the source conditionally once destination content hash matches source) and verifies post-move Case A identity by content hash when `CopyObject` resets `LastModified`.
 
 ### 8.4.4 SMB2/3 (`sumsync-remote::smb` — `smb2 0.35`)
 

@@ -2,7 +2,7 @@
 //! monotonic fencing locks, canonical baseline, remote delta index, 9-state transfer journal,
 //! audit logging, and safe retention pruning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1210,6 +1210,26 @@ impl StateStore {
             |row| row.get(0),
         )?;
         i64_to_usize("transfer_journal.count", count)
+    }
+
+    /// Returns the distinct `run_id`s in `transfer_journal` for `job_id` that still have any
+    /// non-terminal row (`pending`, `in_progress`, `reconcile_required`, `resumable`) so
+    /// version-folder retention pruning never deletes backups needed for recovery or resumption.
+    pub fn list_protected_version_run_ids(
+        &self,
+        job_id: &str,
+    ) -> Result<HashSet<String>, StateError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT run_id FROM transfer_journal
+             WHERE job_id = ?1
+               AND status IN ('pending', 'in_progress', 'reconcile_required', 'resumable')",
+        )?;
+        let rows = stmt.query_map([job_id], |row| row.get::<_, String>(0))?;
+        let mut run_ids = HashSet::new();
+        for row in rows {
+            run_ids.insert(row?);
+        }
+        Ok(run_ids)
     }
 
     /// Lists all `transfer_journal` steps belonging to a compound `action_group_id` within `run_id`,

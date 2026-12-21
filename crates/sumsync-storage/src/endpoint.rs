@@ -75,6 +75,19 @@ pub trait StorageEndpoint: Send + Sync {
     /// Fetches current metadata for a single normalized [`RelPath`], or `Ok(None)` if absent.
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError>;
 
+    /// Lists immediate children of the directory at `path` (non-recursive, without following
+    /// symlinks). Returns `Ok(None)` if `path` does not exist or is not a directory.
+    ///
+    /// Used by `sumsync-runner` to validate that no descendant was added or edited before
+    /// whole-directory `ReplaceSubtree` versioning moves without rescanning the full root.
+    /// Endpoints that do not override this method return [`StorageError::Unsupported`].
+    async fn list_dir(&self, _path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        Err(StorageError::Unsupported {
+            endpoint: self.id().to_owned(),
+            op: "list_dir".to_owned(),
+        })
+    }
+
     /// Opens a streaming reader starting at byte `offset` for the regular file at `path`.
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError>;
 

@@ -991,3 +991,264 @@ async fn i3_i11_s3_markerless_virtual_dir_delete_and_replace_subtree() {
     .expect("replan");
     assert_eq!(replan.diff_plan.actions, [] as [Action; 0]);
 }
+
+/// Issue #131 item 6(a): S3 `move_entry_if_unchanged` runs `CopyObject` then `DeleteObject`.
+/// Injecting HTTP 500 on `DeleteObject` leaves both keys present; Startup Reconciliation must
+/// verify content equivalence (`Blake3`), delete the duplicate source, commit Case A baseline,
+/// and converge to 0 actions on re-plan.
+#[tokio::test]
+async fn s3_move_recovery_after_500_between_copy_and_delete() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let left_dir = TempDir::new("move_500_left");
+    let state_dir = TempDir::new("move_500_state");
+    let profile = "s3-move-500";
+    let cfg = job_config(VersioningPolicy::default());
+    let (state, job) = open_job(&state_dir, left_dir.path(), profile, cfg);
+    let left_ep = build_local_ep(left_dir.path(), &job);
+    let right_ep: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, profile, &job.job_id).await;
+
+    fs::write(left_dir.join("old.txt"), b"payload-move-500").unwrap();
+    let r1 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(2),
+    )
+    .await
+    .expect("initial sync");
+    assert_eq!(r1.run.status, RunStatus::Completed);
+    assert_eq!(
+        srv.read_object("old.txt").await.as_deref(),
+        Some(&b"payload-move-500"[..])
+    );
+
+    // Rename on local side so next sync plans a server-side `Move` on S3 (`old.txt -> new.txt`).
+    fs::rename(left_dir.join("old.txt"), left_dir.join("new.txt")).unwrap();
+    // Inject HTTP 500 right after `CopyObject` so `DeleteObject(old.txt)` fails!
+    srv.fail_next_delete(500).await;
+
+    let r2 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(1),
+    )
+    .await
+    .expect("sync with injected delete 500");
+    assert_eq!(r2.actions_failed, 1);
+    // Both keys exist on S3 with identical bytes!
+    assert_eq!(
+        srv.read_object("old.txt").await.as_deref(),
+        Some(&b"payload-move-500"[..])
+    );
+    assert_eq!(
+        srv.read_object("new.txt").await.as_deref(),
+        Some(&b"payload-move-500"[..])
+    );
+
+    // Next sync MUST reconcile the half-completed move cleanly (zero false Create-Create conflict).
+    let r3 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(1),
+    )
+    .await
+    .expect("recovery sync");
+    assert_eq!(r3.run.status, RunStatus::Completed);
+    assert_eq!(r3.run.counters.conflicts_count, 0);
+    assert!(srv.read_object("old.txt").await.is_none());
+    assert_eq!(
+        srv.read_object("new.txt").await.as_deref(),
+        Some(&b"payload-move-500"[..])
+    );
+
+    // Baseline converged cleanly & immediate re-plan produces 0 actions (I1).
+    let plan_store = StateStore::open(state_dir.join("state.db")).unwrap();
+    assert!(
+        plan_store
+            .get_baseline_entry(&job.job_id, &rel("old.txt"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        plan_store
+            .get_baseline_entry(&job.job_id, &rel("new.txt"))
+            .unwrap()
+            .is_some()
+    );
+    let cancel = CancellationToken::new();
+    let events = EventEmitter::noop();
+    let replan = plan_job_with_endpoints(
+        &plan_store,
+        &job,
+        left_ep.as_ref(),
+        right_ep.as_ref(),
+        PlanOptions::default(),
+        &cancel,
+        &events,
+    )
+    .await
+    .expect("replan");
+    assert_eq!(replan.diff_plan.actions, [] as [Action; 0]);
+}
+
+/// Issue #131 item 6(b): S3 `CopyObject` resets `LastModified` to the current clock.
+/// After `srv.advance_clock_secs(60)` and a post-move crash leaving `ReconcileRequired`,
+/// Startup Reconciliation Case A must verify content hash (relaxing exact `mtime_ms` equality)
+/// and converge to 0 actions with 0 false conflicts.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn s3_move_case_a_recovery_after_clock_advance() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let left_dir = TempDir::new("move_clk_left");
+    let state_dir = TempDir::new("move_clk_state");
+    let profile = "s3-move-clk";
+    let cfg = job_config(VersioningPolicy::default());
+    let (state, job) = open_job(&state_dir, left_dir.path(), profile, cfg);
+    let left_ep = build_local_ep(left_dir.path(), &job);
+    let right_ep: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, profile, &job.job_id).await;
+
+    let content = b"payload-clock-advance-60s";
+    fs::write(left_dir.join("alpha.txt"), content).unwrap();
+    let r1 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(2),
+    )
+    .await
+    .expect("initial sync");
+    assert_eq!(r1.run.status, RunStatus::Completed);
+
+    let pre_entry = right_ep
+        .stat(&rel("alpha.txt"))
+        .await
+        .unwrap()
+        .expect("alpha.txt on S3");
+    let baseline_hash = state
+        .lock()
+        .unwrap()
+        .get_baseline_entry(&job.job_id, &rel("alpha.txt"))
+        .unwrap()
+        .expect("baseline alpha.txt")
+        .hash
+        .expect("baseline hash");
+
+    // Advance S3 clock by 60s before performing the server-side move so `CopyObject` resets
+    // `LastModified` to +60s relative to `expected_source.mtime_ms`.
+    srv.advance_clock_secs(60).await;
+    let expected_src = ExpectedEntryState::from_entry(&pre_entry);
+    let moved_entry = right_ep
+        .move_entry_if_unchanged(
+            &rel("alpha.txt"),
+            &rel("beta.txt"),
+            &expected_src,
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("S3 move succeeds");
+    assert_ne!(
+        moved_entry.mtime_ms, pre_entry.mtime_ms,
+        "S3 CopyObject must reset LastModified when clock advances"
+    );
+    fs::rename(left_dir.join("alpha.txt"), left_dir.join("beta.txt")).unwrap();
+
+    // Simulate a crash after S3 move committed but before SQLite journal completion.
+    {
+        let mut guard = state.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "crashed-owner", 30_000, now_ms())
+            .unwrap();
+        let run_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        guard
+            .start_sync_run(&lease, &run_id, RunStatus::Running, now_ms())
+            .unwrap();
+        let action = Action::Move {
+            side: Side::Right,
+            from: rel("alpha.txt"),
+            to: rel("beta.txt"),
+            kind: EntryKind::File,
+            case_only: false,
+            expected_source: expected_src.clone(),
+            expected_target: ExpectedEntryState::absent(),
+            action_group_id: None,
+        };
+        guard
+            .insert_journal_entries(
+                &lease,
+                &[NewJournalEntry {
+                    run_id: run_id.clone(),
+                    op_index: 0,
+                    op_id: op_id.clone(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: rel("beta.txt"),
+                    action,
+                    status: JournalStatus::InProgress,
+                    source_pre_state: Some(expected_src),
+                    target_pre_state: Some(ExpectedEntryState::absent()),
+                    expected_size: Some(pre_entry.size),
+                    expected_hash: Some(baseline_hash),
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: pre_entry.size,
+                    last_error: None,
+                    updated_at_ms: now_ms(),
+                }],
+            )
+            .unwrap();
+        guard.release_lease(&lease).unwrap();
+    }
+
+    // Recovery sync MUST reconcile Case A (not abort & false-conflict!).
+    let r2 = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(1),
+    )
+    .await
+    .expect("recovery sync");
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert_eq!(r2.run.counters.conflicts_count, 0);
+
+    let plan_store = StateStore::open(state_dir.join("state.db")).unwrap();
+    let j_done = plan_store
+        .list_journal_entries_by_status(&job.job_id, JournalStatus::Reconciled)
+        .unwrap();
+    assert_eq!(j_done.len(), 1);
+    assert!(
+        plan_store
+            .get_baseline_entry(&job.job_id, &rel("alpha.txt"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        plan_store
+            .get_baseline_entry(&job.job_id, &rel("beta.txt"))
+            .unwrap()
+            .is_some()
+    );
+    let cancel = CancellationToken::new();
+    let events = EventEmitter::noop();
+    let replan = plan_job_with_endpoints(
+        &plan_store,
+        &job,
+        left_ep.as_ref(),
+        right_ep.as_ref(),
+        PlanOptions::default(),
+        &cancel,
+        &events,
+    )
+    .await
+    .expect("replan");
+    assert_eq!(replan.diff_plan.actions, [] as [Action; 0]);
+}

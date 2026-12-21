@@ -92,6 +92,7 @@ struct ServerState {
     fail_next_put: Option<u16>,
     fail_next_upload_part: Option<u16>,
     fail_next_complete: Option<u16>,
+    fail_next_delete: Option<u16>,
     requests: Vec<RecordedS3Request>,
     /// Optional deterministic clock offset for `Last-Modified` timestamps (seconds).
     clock_offset_secs: u64,
@@ -113,6 +114,7 @@ impl ServerState {
             fail_next_put: None,
             fail_next_upload_part: None,
             fail_next_complete: None,
+            fail_next_delete: None,
             requests: Vec::new(),
             clock_offset_secs: 0,
         }
@@ -295,6 +297,11 @@ impl TestS3Server {
     /// Injects a failure HTTP status on the next `CompleteMultipartUpload`.
     pub async fn fail_next_complete(&self, status: u16) {
         self.state.lock().await.fail_next_complete = Some(status);
+    }
+
+    /// Injects a failure HTTP status on the next `DeleteObject`.
+    pub async fn fail_next_delete(&self, status: u16) {
+        self.state.lock().await.fail_next_delete = Some(status);
     }
 }
 
@@ -1032,6 +1039,14 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
             }
         }
         ("DELETE", false) => {
+            if let Some(status) = st.fail_next_delete.take() {
+                return HttpResp::s3_error(
+                    status,
+                    "Error",
+                    "InternalError",
+                    "injected delete failure",
+                );
+            }
             if let Some(resp) = check_conditional_write(&st, &key, &req.headers) {
                 return resp;
             }
