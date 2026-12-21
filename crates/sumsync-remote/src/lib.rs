@@ -3,10 +3,11 @@
 //!
 //! This crate hosts the shared remote safety helpers and pure-Rust NAS/cloud backends:
 //! SFTP (`SftpEndpoint`, `russh 0.66` + `russh-sftp 3.0`), WebDAV (`WebDavEndpoint`,
-//! `opendal 0.57` + `rustls` `ring`), and S3 (`S3Endpoint`, `opendal 0.57` + `rustls` `ring`);
-//! the SMB2/3 backend lands later. It also backs `sumsync-cli`'s `sumsync remote` profile commands
-//! and exposes in-process test servers ([`crate::mock`], [`crate::webdav_mock`], and
-//! [`crate::s3_mock`]) for the `sumsync-remote`, `sumsync-runner`, and `sumsync-cli` suites.
+//! `opendal 0.57` + `rustls` `ring`), S3 (`S3Endpoint`, `opendal 0.57` + `rustls` `ring`),
+//! and SMB2/3 (`SmbEndpoint`, `smb2 0.35`). It also backs `sumsync-cli`'s `sumsync remote`
+//! profile commands and exposes in-process test servers ([`crate::mock`], [`crate::webdav_mock`],
+//! [`crate::s3_mock`], and [`crate::smb_mock`]) for the `sumsync-remote`, `sumsync-runner`, and
+//! `sumsync-cli` suites.
 //!
 //! - Zero-credential endpoint URI grammar validation (`sftp|webdav|s3|smb://<profile>[/<root_path>]`).
 //! - Remote profile name validation (`[A-Za-z0-9._-]{1,64}`).
@@ -34,6 +35,8 @@ pub mod mock;
 pub mod s3;
 pub mod s3_mock;
 pub mod sftp;
+pub mod smb;
+pub mod smb_mock;
 pub mod webdav;
 pub mod webdav_mock;
 
@@ -50,6 +53,10 @@ pub use s3::{
 };
 pub use sftp::{
     KnownHostsPolicy, SftpAuthMethod, SftpEndpoint, SftpEndpointConfig, private_key_is_encrypted,
+};
+pub use smb::{
+    DEFAULT_MAX_CONCURRENCY as SMB_DEFAULT_MAX_CONCURRENCY, DEFAULT_SMB_PORT, SmbEndpoint,
+    SmbEndpointConfig,
 };
 pub use webdav::{
     WebDavEndpoint, WebDavEndpointConfig, is_strong_etag, parse_retry_after_secs,

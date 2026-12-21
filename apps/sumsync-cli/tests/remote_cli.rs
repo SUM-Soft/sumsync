@@ -263,24 +263,27 @@ async fn remote_profile_lifecycle_end_to_end_with_zero_secret_leakage() {
     assert_eq!(shown["name"], "home-nas");
     assert_eq!(shown["config"]["host"], "nas.local");
 
-    // --- remote test: SMB verifies metadata + secrets, backend pending -------
+    // --- remote test: SMB backend is implemented and probes live reachability -
+    // Against the unresolvable placeholder host `nas.local` it fails closed with
+    // a connectivity error (never a fake success or secret leak).
     let test = env.run_secret(&["remote", "test", "home-nas", "--json"]);
     assert!(
-        test.status.success(),
-        "remote test failed: {}",
-        stderr_of(&test)
+        !test.status.success(),
+        "remote test against unreachable SMB host must fail closed"
     );
     assert_no_secret_leak(&test, SMB_PASSWORD);
-    let test_report: Value = serde_json::from_str(stdout_of(&test).trim()).unwrap();
-    assert_eq!(test_report["secret_status"], "present");
-    assert_eq!(test_report["backend_implemented"], false);
-    // `probe` MUST be emitted as an explicit JSON null while the backend is pending (stable schema;
-    // `docs/specs/remote.md` §8.2.3) — NOT omitted.
-    assert_eq!(test_report.get("probe"), Some(&Value::Null));
-    let message = test_report["message"].as_str().unwrap();
-    assert!(message.contains("not yet available"), "{message}");
-    // User-facing output never references internal roadmap steps.
-    assert!(!message.contains("Step "), "{message}");
+    let test_err = stderr_of(&test);
+    assert!(
+        !test_err.contains("not yet available")
+            && !test_err.contains("not yet executable")
+            && !test_err.contains("Step ")
+            && !test_err.contains("v0."),
+        "unexpected error message: {test_err}"
+    );
+    assert!(
+        test_err.contains("unreachable") || test_err.contains("root not found"),
+        "expected connectivity error, got: {test_err}"
+    );
 
     // --- remote remove: secrets deleted first, then metadata ------------------
     let remove = env.run_secret(&["remote", "remove", "home-nas", "--json"]);
@@ -847,9 +850,9 @@ async fn job_create_validates_remote_profiles_and_reference_guard() {
     assert!(left_json.contains("nas-1"));
     assert!(!left_json.contains("backup"));
 
-    // Step 8b: `plan` is now executable for SFTP — it builds the endpoint and attempts a real
+    // `plan` is executable for all remote schemes — it builds the endpoint and attempts a real
     // connection. Against the closed local port it fails closed with a connectivity error (never
-    // a partial plan). SMB still fails closed with "not yet executable".
+    // a partial plan).
     let plan = env.run(&["plan", "Remote-Job"]);
     assert!(
         !plan.status.success(),
@@ -1414,4 +1417,86 @@ async fn s3_cli_remote_test_sync_and_replan_idempotent() {
         0,
         "expected 0 actions on immediate re-plan (I1): {replan_json}"
     );
+}
+
+#[tokio::test]
+async fn smb_job_create_plan_and_sync_wire_backend_and_fail_closed_when_unreachable() {
+    let env = RemoteCliTestEnv::new("smb-job-wire");
+    let local_dir = env.root.join("local-smb");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(local_dir.join("hello.txt"), b"hello smb").unwrap();
+
+    // Reserve a closed ephemeral port on loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let add = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "smb",
+            "--name",
+            "smb-closed",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &closed_port.to_string(),
+            "--share",
+            "sync",
+            "--user",
+            "backup",
+            "--password-stdin",
+            "--json",
+        ],
+        &format!("{SMB_PASSWORD}\n"),
+    );
+    assert!(add.status.success(), "smb add failed: {}", stderr_of(&add));
+    assert_no_secret_leak(&add, SMB_PASSWORD);
+
+    let create = env.run(&[
+        "job",
+        "create",
+        "Smb-Job",
+        "--left",
+        local_dir.to_str().unwrap(),
+        "--right",
+        "smb://smb-closed/Docs",
+        "--mode",
+        "two-way",
+        "--json",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        stderr_of(&create)
+    );
+    assert_no_secret_leak(&create, SMB_PASSWORD);
+    let created: Value = serde_json::from_str(stdout_of(&create).trim()).unwrap();
+    assert_eq!(created["right_uri"], "smb://smb-closed/Docs");
+
+    for cmd in [
+        vec!["remote", "test", "smb-closed", "--json"],
+        vec!["plan", "Smb-Job"],
+        vec!["sync", "Smb-Job", "--non-interactive"],
+    ] {
+        let out = env.run_secret(&cmd);
+        assert!(
+            !out.status.success(),
+            "{cmd:?} against closed SMB port must fail closed"
+        );
+        assert_no_secret_leak(&out, SMB_PASSWORD);
+        let err = stderr_of(&out);
+        assert!(
+            !err.contains("not yet available")
+                && !err.contains("not yet executable")
+                && !err.contains("Step ")
+                && !err.contains("v0."),
+            "stale wording in {cmd:?} error: {err}"
+        );
+        assert!(
+            err.contains("unreachable") || err.contains("root not found"),
+            "expected connectivity error for {cmd:?}, got: {err}"
+        );
+    }
 }
