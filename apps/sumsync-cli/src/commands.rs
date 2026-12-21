@@ -21,6 +21,7 @@ use sumsync_remote::common::{
     RemoteConfigError, RemoteSecretField, remote_secret_key, validate_profile_name,
     validate_remote_base_path, validate_remote_endpoint_url,
 };
+use sumsync_remote::s3::{S3Endpoint, S3EndpointConfig};
 use sumsync_remote::sftp::{
     KnownHostsPolicy as RemoteKnownHostsPolicy, SftpAuthMethod as RemoteSftpAuthMethod,
     SftpEndpoint, SftpEndpointConfig, private_key_is_encrypted,
@@ -1886,7 +1887,7 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
 /// secret for the profile is present (never echoing secret values). The connectivity
 /// `probe_root()` runs (probed `CaseFoldingMode`, `supports_atomic_rename`, `preserves_mtime`,
 /// `supports_server_side_move`, `supports_dir_move`, `supports_symlinks`) are reported for
-/// protocols whose backend is implemented (SFTP, WebDAV); for the remaining protocols the
+/// protocols whose backend is implemented (SFTP, WebDAV, S3); for the remaining protocols the
 /// report carries `backend_implemented: false` and exits `0` when metadata + secrets verify.
 #[allow(clippy::too_many_lines)]
 async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<String, CliError> {
@@ -1988,7 +1989,34 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                     .to_owned(),
             )
         }
-        RemoteProtocol::S3 | RemoteProtocol::Smb => {
+        RemoteProtocol::S3 => {
+            let resolved = resolve_secret_store(
+                state_db_path,
+                args.vault.as_deref(),
+                args.keyfile.as_deref(),
+            )?;
+            ensure_secret_backend_matches(&record, resolved.backend_name)?;
+            let endpoint = build_s3_endpoint(&record, None, None, resolved.store, None)?;
+            endpoint.probe_root().await?;
+            let caps = endpoint.capabilities();
+            let probe = RemoteProbeReport {
+                reachable: true,
+                case_folding: case_folding_label(caps.case_folding).to_owned(),
+                supports_atomic_rename: caps.supports_atomic_rename,
+                preserves_mtime: caps.preserves_mtime,
+                supports_server_side_move: caps.supports_server_side_move,
+                supports_dir_move: caps.supports_dir_move,
+                supports_symlinks: caps.supports_symlinks,
+            };
+            (
+                true,
+                Some(probe),
+                "S3 backend probed successfully — bucket reachable and object-store capabilities \
+                 verified (see the probe payload for details)"
+                    .to_owned(),
+            )
+        }
+        RemoteProtocol::Smb => {
             let message = if profile_stores_secrets(&record) {
                 format!(
                     "profile metadata and secrets verified in '{}' — live connectivity and capability probing for {} remotes is not yet available in this version of SumSync",
@@ -2228,12 +2256,12 @@ async fn build_job_endpoints(
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
 
-    // S3 / SMB backends are not implemented yet. Fail closed with an actionable message
+    // SMB backend is not implemented yet. Fail closed with an actionable message
     // BEFORE opening any secret store or endpoint connection.
     for cfg in [&left_cfg, &right_cfg] {
-        if matches!(cfg, EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. }) {
+        if matches!(cfg, EndpointConfig::Smb { .. }) {
             return Err(CliError::Usage(format!(
-                "remote endpoint '{}' is not yet executable: S3/SMB sync is not yet available in this version of SumSync. Manage profiles with `sumsync remote add/list/show/test/remove`.",
+                "remote endpoint '{}' is not yet executable: SMB sync is not yet available in this version of SumSync. Manage profiles with `sumsync remote add/list/show/test/remove`.",
                 cfg.display_uri()
             )));
         }
@@ -2304,6 +2332,7 @@ async fn build_job_endpoints(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_single_endpoint(
     state_db_path: &Path,
     endpoint_id: &str,
@@ -2409,8 +2438,24 @@ fn build_single_endpoint(
             )?;
             Ok(Arc::new(endpoint))
         }
-        EndpointConfig::S3 { .. } | EndpointConfig::Smb { .. } => Err(CliError::Usage(
-            "remote S3/SMB endpoints are not yet executable: S3/SMB sync is not yet available in this version of SumSync".to_owned(),
+        EndpointConfig::S3 {
+            profile,
+            root_path,
+        } => {
+            let record =
+                find_remote(state_db_path, profile)?.ok_or_else(|| remote_not_found_error(profile))?;
+            ensure_secret_backend_matches(&record, resolved_store.backend_name)?;
+            let endpoint = build_s3_endpoint(
+                &record,
+                root_path.clone(),
+                Some(job),
+                resolved_store.store.clone(),
+                max_concurrency,
+            )?;
+            Ok(Arc::new(endpoint))
+        }
+        EndpointConfig::Smb { .. } => Err(CliError::Usage(
+            "remote SMB endpoints are not yet executable: SMB sync is not yet available in this version of SumSync".to_owned(),
         )),
     }
 }
@@ -2521,6 +2566,47 @@ fn build_webdav_endpoint(
         secret_store,
     };
     let mut endpoint = WebDavEndpoint::new(record.name.clone(), config)?;
+    if let Some(max_concurrency) = max_concurrency {
+        endpoint = endpoint.with_max_concurrency(max_concurrency);
+    }
+    let job_id = job.map_or("remote-test", |j| j.job_id.as_str());
+    endpoint = endpoint.with_job_id(job_id);
+    if let Some(job) = job
+        && let Some(folder) = job.config.versioning.trash_folder_name()
+    {
+        endpoint = endpoint.with_version_folder(folder);
+    }
+    Ok(endpoint)
+}
+
+/// Builds a live [`S3Endpoint`] for a persisted `s3` remote profile record
+/// (`docs/specs/remote.md` §8.2.2, §8.4.3).
+fn build_s3_endpoint(
+    record: &RemoteProfileRecord,
+    root_path: Option<RelPath>,
+    job: Option<&JobRecord>,
+    secret_store: Arc<dyn SecretStore>,
+    max_concurrency: Option<usize>,
+) -> Result<S3Endpoint, CliError> {
+    let RemoteConfig::S3(s3_cfg) = &record.config else {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' is not an s3 profile",
+            record.name
+        )));
+    };
+    let config = S3EndpointConfig {
+        profile_name: record.name.clone(),
+        endpoint_url: s3_cfg.endpoint_url.clone(),
+        region: s3_cfg.region.clone(),
+        bucket: s3_cfg.bucket.clone(),
+        base_prefix: s3_cfg.base_prefix.clone(),
+        root_path,
+        access_key_id: s3_cfg.access_key_id.clone(),
+        path_style: s3_cfg.path_style,
+        allow_insecure_http: s3_cfg.allow_insecure_http,
+        secret_store,
+    };
+    let mut endpoint = S3Endpoint::new(record.name.clone(), config)?;
     if let Some(max_concurrency) = max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }

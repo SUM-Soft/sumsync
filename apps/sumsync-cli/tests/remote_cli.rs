@@ -849,7 +849,7 @@ async fn job_create_validates_remote_profiles_and_reference_guard() {
 
     // Step 8b: `plan` is now executable for SFTP — it builds the endpoint and attempts a real
     // connection. Against the closed local port it fails closed with a connectivity error (never
-    // a partial plan). S3/SMB still fail closed with "not yet executable".
+    // a partial plan). SMB still fails closed with "not yet executable".
     let plan = env.run(&["plan", "Remote-Job"]);
     assert!(
         !plan.status.success(),
@@ -1296,6 +1296,113 @@ async fn webdav_cli_remote_test_sync_and_replan_idempotent() {
     );
 
     let replan = env.run(&["plan", "Live-WebDav", "--json"]);
+    assert!(
+        replan.status.success(),
+        "replan failed: {}",
+        stderr_of(&replan)
+    );
+    let replan_json: Value = serde_json::from_str(stdout_of(&replan).trim()).unwrap();
+    assert_eq!(
+        replan_json["plan"]["actions"].as_array().unwrap().len(),
+        0,
+        "expected 0 actions on immediate re-plan (I1): {replan_json}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cli_remote_test_sync_and_replan_idempotent() {
+    use sumsync_remote::s3_mock::{MockS3Config, TestS3Server};
+
+    let server = TestS3Server::start(MockS3Config {
+        bucket: "cli-bucket".to_owned(),
+        expected_access_key_id: Some("AKIACLI".to_owned()),
+        ..Default::default()
+    })
+    .await;
+    server.seed_object("from-s3.txt", b"hello from s3").await;
+
+    let env = RemoteCliTestEnv::new("live-s3");
+    let local_dir = env.root.join("local");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(local_dir.join("from-local.txt"), b"hello from local").unwrap();
+
+    // 1. Add S3 profile with secret access key via --secret-stdin.
+    let add = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "s3",
+            "--name",
+            "s3-live",
+            "--bucket",
+            "cli-bucket",
+            "--region",
+            "us-east-1",
+            "--endpoint",
+            &server.endpoint_url(),
+            "--access-key-id",
+            "AKIACLI",
+            "--path-style",
+            "--secret-stdin",
+            "--json",
+        ],
+        &format!("{S3_SECRET}\n"),
+    );
+    assert!(
+        add.status.success(),
+        "remote add s3 failed: {}",
+        stderr_of(&add)
+    );
+    assert_no_secret_leak(&add, S3_SECRET);
+
+    // 2. `remote test` returns backend_implemented: true and live object-store probe payload.
+    let test_out = env.run_secret(&["remote", "test", "s3-live", "--json"]);
+    assert!(
+        test_out.status.success(),
+        "remote test s3 failed: {}",
+        stderr_of(&test_out)
+    );
+    assert_no_secret_leak(&test_out, S3_SECRET);
+    let report: Value = serde_json::from_str(stdout_of(&test_out).trim()).unwrap();
+    assert_eq!(report["backend_implemented"], true);
+    assert_eq!(report["probe"]["reachable"], true);
+    assert_eq!(report["probe"]["case_folding"], "none");
+    assert_eq!(report["probe"]["supports_atomic_rename"], true);
+    assert_eq!(report["probe"]["supports_server_side_move"], true);
+    assert_eq!(report["probe"]["supports_dir_move"], false);
+    assert_eq!(report["probe"]["preserves_mtime"], false);
+    assert_eq!(report["probe"]["supports_symlinks"], false);
+
+    // 3. Create Local <-> S3 job, sync, and verify immediate re-plan produces 0 actions (I1).
+    let create = env.run(&[
+        "job",
+        "create",
+        "Live-S3",
+        "--left",
+        local_dir.to_str().unwrap(),
+        "--right",
+        "s3://s3-live",
+        "--mode",
+        "two-way",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        stderr_of(&create)
+    );
+
+    let sync = env.run_secret(&["sync", "Live-S3", "--non-interactive", "--json"]);
+    assert!(sync.status.success(), "sync failed: {}", stderr_of(&sync));
+    assert_eq!(
+        fs::read(local_dir.join("from-s3.txt")).unwrap(),
+        b"hello from s3"
+    );
+    assert_eq!(
+        server.read_object("from-local.txt").await.as_deref(),
+        Some(&b"hello from local"[..])
+    );
+
+    let replan = env.run_secret(&["plan", "Live-S3", "--json"]);
     assert!(
         replan.status.success(),
         "replan failed: {}",

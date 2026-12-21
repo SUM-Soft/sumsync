@@ -34,7 +34,7 @@ http = "1"
 icu_casemap = "2"
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "async-io"] }
 libc = "0.2"
-opendal = { version = "0.57", default-features = false, features = ["reqwest-rustls-no-provider-tls", "executors-tokio", "services-webdav"] }
+opendal = { version = "0.57", default-features = false, features = ["reqwest-rustls-no-provider-tls", "executors-tokio", "services-s3", "services-webdav"] }
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "json"] }
 rpassword = "7.5"

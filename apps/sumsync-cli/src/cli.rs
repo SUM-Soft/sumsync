@@ -229,7 +229,7 @@ pub enum RemoteAddProtocol {
     /// Configure a WebDAV profile.
     #[command(name = "webdav")]
     WebDav(RemoteAddWebDavArgs),
-    /// Configure an S3-compatible profile (sync backend not yet available).
+    /// Configure an S3-compatible profile.
     S3(RemoteAddS3Args),
     /// Configure an SMB2/3 profile (sync backend not yet available).
     Smb(RemoteAddSmbArgs),
