@@ -352,7 +352,7 @@ impl StorageEndpoint for SftpEndpoint {
         };
 
         let prune_rules = options.prune_rules.clone();
-        let version_folder = prune_rules.as_ref().map_or("", |_| "");
+        let version_folder = self.version_folder.as_str();
 
         // Refresh the sparse raw-name override map from THIS scan: stale overrides from
         // previous scans (entries since deleted, moved, or renamed out of band) must never
@@ -1494,7 +1494,15 @@ impl StorageEndpoint for SftpEndpoint {
         let mut removed = 0usize;
         let mut guard = self.acquire().await?;
         let root = self.remote_root();
-        cleanup_temps_recursive(&mut guard, &root, &self.job8, op_id_filter, &mut removed).await?;
+        cleanup_temps_recursive(
+            &mut guard,
+            &root,
+            &self.job8,
+            &self.version_folder,
+            op_id_filter,
+            &mut removed,
+        )
+        .await?;
         Ok(removed)
     }
 
@@ -1735,6 +1743,7 @@ async fn cleanup_temps_recursive(
     guard: &mut SessionGuard,
     remote_dir: &str,
     job8: &str,
+    version_folder: &str,
     op_id_filter: Option<&str>,
     removed: &mut usize,
 ) -> Result<(), StorageError> {
@@ -1768,7 +1777,7 @@ async fn cleanup_temps_recursive(
             let file_type = file.attrs.file_type();
             if matches!(file_type, FileType::Dir) {
                 // Skip system-excluded subtrees (version folder); temp files never live there.
-                if is_system_scan_entry(&file.filename, "") {
+                if is_system_scan_entry(&file.filename, version_folder) {
                     continue;
                 }
                 stack.push(child_remote);

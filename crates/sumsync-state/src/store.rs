@@ -371,7 +371,11 @@ impl StateStore {
     ///
     /// Per `docs/specs/state.md` §7.3, callers MUST already hold the Layer-1 OS exclusive file
     /// lock (`locks/<job_id>.lock`). Any prior non-`NULL` `owner_id` belongs to a dead local
-    /// process and is immediately superseded while `fencing_token` strictly increments by `1`.
+    /// process and is immediately superseded. The issued `fencing_token` is guaranteed strictly
+    /// greater than the maximum token across `job_locks`, `sync_runs`, and `transfer_journal`
+    /// for `job_id` (even if the `job_locks` row is missing), failing closed with
+    /// [`StateError::CorruptData`] on negative/non-integer tokens and
+    /// [`StateError::ValueOutOfRange`] at `i64::MAX`.
     pub fn acquire_lease(
         &mut self,
         job_id: &str,
@@ -400,18 +404,24 @@ impl StateStore {
             return Err(StateError::JobNotFound(job_id.to_owned()));
         }
 
-        let fencing_token: i64 = tx.query_row(
+        let max_seen = max_fencing_token_for_job_tx(&tx, job_id)?;
+        let fencing_token = max_seen
+            .checked_add(1)
+            .ok_or_else(|| StateError::ValueOutOfRange {
+                field: "job_locks.fencing_token",
+                value: format!("{max_seen} + 1 (exhausted i64 fencing token range)"),
+            })?;
+
+        tx.execute(
             "INSERT INTO job_locks (job_id, fencing_token, owner_id, acquired_at_ms, heartbeat_at_ms, lease_ttl_ms)
-             VALUES (?1, 1, ?2, ?3, ?3, ?4)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
              ON CONFLICT(job_id) DO UPDATE SET
-                 fencing_token = job_locks.fencing_token + 1,
+                 fencing_token = excluded.fencing_token,
                  owner_id = excluded.owner_id,
                  acquired_at_ms = excluded.acquired_at_ms,
                  heartbeat_at_ms = excluded.heartbeat_at_ms,
-                 lease_ttl_ms = excluded.lease_ttl_ms
-             RETURNING fencing_token",
-            params![job_id, owner_id, now_ms, lease_ttl_ms],
-            |row| row.get(0),
+                 lease_ttl_ms = excluded.lease_ttl_ms",
+            params![job_id, fencing_token, owner_id, now_ms, lease_ttl_ms],
         )?;
 
         tx.commit()?;
@@ -489,6 +499,65 @@ impl StateStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Clears an orphaned SQLite lease row (`owner_id = NULL`, `acquired_at_ms = NULL`,
+    /// `heartbeat_at_ms = NULL`) while **preserving `fencing_token`** for monotonicity (Invariant I12).
+    ///
+    /// Callers MUST already hold the Layer-1 kernel-enforced OS exclusive file lock
+    /// (`locks/<job_id>.lock`), proving no local sync process is alive.
+    ///
+    /// When `allow_unexpired` is `false`, fails closed with [`StateError::JobLocked`] if the
+    /// lease TTL has not yet expired relative to `now_ms`.
+    ///
+    /// Returns `Ok(true)` if an active lease was cleared, or `Ok(false)` if no active lease existed.
+    pub fn clear_stale_lease(
+        &mut self,
+        job_id: &str,
+        now_ms: i64,
+        allow_unexpired: bool,
+    ) -> Result<bool, StateError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record: Option<JobLockRecord> = tx
+            .query_row(
+                "SELECT job_id, fencing_token, owner_id, acquired_at_ms, heartbeat_at_ms, lease_ttl_ms
+                 FROM job_locks
+                 WHERE job_id = ?1",
+                [job_id],
+                |row| {
+                    Ok(JobLockRecord {
+                        job_id: row.get(0)?,
+                        fencing_token: row.get(1)?,
+                        owner_id: row.get(2)?,
+                        acquired_at_ms: row.get(3)?,
+                        heartbeat_at_ms: row.get(4)?,
+                        lease_ttl_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let Some(owner_id) = record.owner_id.clone() else {
+            return Ok(false);
+        };
+        if !allow_unexpired && !is_lease_expired(&record, now_ms) {
+            return Err(StateError::JobLocked {
+                job_id: record.job_id,
+                owner_id,
+            });
+        }
+        let affected = tx.execute(
+            "UPDATE job_locks
+             SET owner_id = NULL, acquired_at_ms = NULL, heartbeat_at_ms = NULL
+             WHERE job_id = ?1 AND owner_id = ?2 AND fencing_token = ?3",
+            params![record.job_id, owner_id, record.fencing_token],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
     }
 
     /// Reads the current `job_locks` row for `job_id`, if one has ever been acquired.
@@ -1976,6 +2045,56 @@ fn verify_lease_tx(tx: &Transaction<'_>, lease: &JobLease) -> Result<(), StateEr
         });
     }
     Ok(())
+}
+
+/// Returns `true` when `record` holds an active `owner_id` whose lease TTL has expired relative
+/// to `now_ms`. Missing timestamps on an active lease are treated as expired (corrupted orphan).
+#[must_use]
+pub fn is_lease_expired(record: &JobLockRecord, now_ms: i64) -> bool {
+    if record.owner_id.is_none() {
+        return false;
+    }
+    let last_beat = match (record.heartbeat_at_ms, record.acquired_at_ms) {
+        (Some(hb), Some(acq)) => hb.max(acq),
+        (Some(hb), None) => hb,
+        (None, Some(acq)) => acq,
+        (None, None) => return true,
+    };
+    let ttl = record.lease_ttl_ms.max(0);
+    now_ms.saturating_sub(last_beat) >= ttl
+}
+
+fn max_fencing_token_for_job_tx(tx: &Transaction<'_>, job_id: &str) -> Result<i64, StateError> {
+    let mut max_seen: i64 = 0;
+    for (table, bad_query, max_query) in [
+        (
+            "job_locks",
+            "SELECT 1 FROM job_locks WHERE job_id = ?1 AND (typeof(fencing_token) != 'integer' OR fencing_token < 0) LIMIT 1",
+            "SELECT COALESCE(MAX(fencing_token), 0) FROM job_locks WHERE job_id = ?1",
+        ),
+        (
+            "sync_runs",
+            "SELECT 1 FROM sync_runs WHERE job_id = ?1 AND (typeof(fencing_token) != 'integer' OR fencing_token < 0) LIMIT 1",
+            "SELECT COALESCE(MAX(fencing_token), 0) FROM sync_runs WHERE job_id = ?1",
+        ),
+        (
+            "transfer_journal",
+            "SELECT 1 FROM transfer_journal WHERE job_id = ?1 AND (typeof(fencing_token) != 'integer' OR fencing_token < 0) LIMIT 1",
+            "SELECT COALESCE(MAX(fencing_token), 0) FROM transfer_journal WHERE job_id = ?1",
+        ),
+    ] {
+        let has_corrupt: Option<i64> = tx
+            .query_row(bad_query, [job_id], |row| row.get(0))
+            .optional()?;
+        if has_corrupt.is_some() {
+            return Err(StateError::CorruptData(format!(
+                "invalid fencing_token in `{table}` for job `{job_id}` (must be a non-negative integer)"
+            )));
+        }
+        let table_max: i64 = tx.query_row(max_query, [job_id], |row| row.get(0))?;
+        max_seen = max_seen.max(table_max);
+    }
+    Ok(max_seen)
 }
 
 fn ensure_job_not_locked_tx(tx: &Transaction<'_>, job_id: &str) -> Result<(), StateError> {

@@ -354,6 +354,7 @@ fn cli_plan_and_sync_report_user_excluded_scan_counts() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn cli_enforces_mirror_confirmation_and_rejects_forbidden_override_combo() {
     let env = CliTestEnv::new("guards");
     let left_uri = env.left_uri();
@@ -427,24 +428,59 @@ fn cli_enforces_mirror_confirmation_and_rejects_forbidden_override_combo() {
     assert!(forbidden_err.contains("--force-delete-override"));
     assert!(forbidden_err.contains("--non-interactive"));
 
-    // 4. Verify interactive `--force-delete-override` lifts DeleteThresholdExceeded.
+    // 4. Non-TTY stdin MUST reject interactive-only overrides even without `--non-interactive`.
+    let non_tty_force = env.run(&["sync", "Mirror-Job", "--force-delete-override"]);
+    assert!(
+        !non_tty_force.status.success(),
+        "non-TTY stdin must reject --force-delete-override"
+    );
+    let non_tty_force_err = String::from_utf8_lossy(&non_tty_force.stderr);
+    assert!(non_tty_force_err.contains("--force-delete-override"));
+    assert!(non_tty_force_err.contains("non-TTY"));
+
+    let non_tty_empty = env.run(&["sync", "Mirror-Job", "--confirm-empty-root"]);
+    assert!(
+        !non_tty_empty.status.success(),
+        "non-TTY stdin must reject --confirm-empty-root"
+    );
+    assert!(String::from_utf8_lossy(&non_tty_empty.stderr).contains("--confirm-empty-root"));
+
+    // 5. Verify deletes are blocked under both DeleteThresholdExceeded and default
+    //    `allow_unattended_deletes = false` on non-TTY stdin, and succeed once explicitly allowed.
     write_file(&env.left, "keep.txt", b"keep");
     write_file(&env.right, "keep.txt", b"keep");
     write_file(&env.right, "del1.txt", b"d1");
     write_file(&env.right, "del2.txt", b"d2");
 
-    // Without override -> blocked because 2 deletes > max_delete_count(1).
     let blocked = env.run(&["sync", "Mirror-Job"]);
     assert!(!blocked.status.success());
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        blocked_err.contains("delete threshold exceeded")
+            && blocked_err.contains("unattended deletes"),
+        "expected both DeleteThresholdExceeded and UnattendedDeletesDisabled: {blocked_err}"
+    );
     assert!(env.right.join("del1.txt").exists());
     assert!(env.right.join("del2.txt").exists());
 
-    // With `--force-delete-override` -> succeeds and deletes del1/del2 (versioned in trash).
-    let forced = env.run(&["sync", "Mirror-Job", "--force-delete-override"]);
+    // Raise delete threshold & explicitly enable unattended deletes -> succeeds (versioned in trash).
     assert!(
-        forced.status.success(),
-        "sync with --force-delete-override failed: {}",
-        String::from_utf8_lossy(&forced.stderr)
+        env.run(&[
+            "job",
+            "update",
+            "Mirror-Job",
+            "--max-delete-count",
+            "10",
+            "--allow-unattended-deletes",
+        ])
+        .status
+        .success()
+    );
+    let allowed = env.run(&["sync", "Mirror-Job"]);
+    assert!(
+        allowed.status.success(),
+        "sync with explicit unattended delete policy failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
     );
     assert!(!env.right.join("del1.txt").exists());
     assert!(!env.right.join("del2.txt").exists());
@@ -775,18 +811,25 @@ fn cli_job_delete_refuses_while_os_lock_or_sqlite_lease_is_held() {
         assert!(lock_path.exists());
     }
 
-    // 2. Active Layer-2 SQLite lease held (without OS lock) -> MUST fail even with `--yes --force`.
+    // 2. Active, unexpired Layer-2 SQLite lease held (without OS lock) -> MUST fail without `--force`.
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
     let lease = {
         let mut store = StateStore::open(&env.state_db).unwrap();
         store
-            .acquire_lease(&job_id, "active-host:4242:lease-uuid", 30_000, 5_000)
+            .acquire_lease(&job_id, "active-host:4242:lease-uuid", 60_000, now_ms)
             .unwrap()
     };
     {
-        let blocked = env.run(&["job", "delete", "Locked-Job", "--yes", "--force"]);
+        let blocked = env.run(&["job", "delete", "Locked-Job", "--yes"]);
         assert!(
             !blocked.status.success(),
-            "job delete must fail while active SQLite lease is held"
+            "job delete without --force must fail while unexpired SQLite lease is held"
         );
         let stderr = String::from_utf8_lossy(&blocked.stderr);
         assert!(
@@ -1459,11 +1502,18 @@ fn cli_job_update_refuses_while_os_lock_or_sqlite_lease_is_held() {
         assert!(lock_path.exists());
     }
 
-    // 2. Active Layer-2 SQLite lease held (without OS lock) -> MUST fail with `locked by owner`.
+    // 2. Active, unexpired Layer-2 SQLite lease held (without OS lock) -> MUST fail with `locked by owner`.
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
     let lease = {
         let mut store = StateStore::open(&env.state_db).unwrap();
         store
-            .acquire_lease(&job_id, "active-host:9999:lease-uuid", 30_000, 5_000)
+            .acquire_lease(&job_id, "active-host:9999:lease-uuid", 60_000, now_ms)
             .unwrap()
     };
     {
@@ -2102,7 +2152,8 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
     );
 
     // 2. Compound `action_group_id` (`ReplaceSubtree + Copy`) on `pkg`:
-    //    `pkg` has 1 dir + 1 child = 2 planned deletes > `max_delete_count = 1` -> blocked without override!
+    //    `pkg` has 1 dir + 1 child = 2 planned deletes > `max_delete_count = 1` AND non-TTY stdin
+    //    enforces `allow_unattended_deletes = false`.
     let blocked_pkg = env.run(&[
         "conflicts",
         "resolve",
@@ -2112,11 +2163,13 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
         "left",
     ]);
     assert!(!blocked_pkg.status.success());
-    assert!(String::from_utf8_lossy(&blocked_pkg.stderr).contains("delete threshold exceeded"));
+    let blocked_pkg_err = String::from_utf8_lossy(&blocked_pkg.stderr);
+    assert!(blocked_pkg_err.contains("delete threshold exceeded"));
+    assert!(blocked_pkg_err.contains("unattended deletes"));
     assert!(env.right.join("pkg").is_dir());
 
-    // With interactive `--force-delete-override`, `pkg` resolves cleanly via ReplaceSubtree + Copy!
-    let ok_pkg = env.run(&[
+    // Non-TTY stdin MUST reject interactive-only `--force-delete-override` even without `--non-interactive`.
+    let rejected_override = env.run(&[
         "conflicts",
         "resolve",
         "Guard-Job",
@@ -2124,16 +2177,51 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
         "--choose",
         "left",
         "--force-delete-override",
+    ]);
+    assert!(!rejected_override.status.success());
+    assert!(String::from_utf8_lossy(&rejected_override.stderr).contains("non-TTY"));
+
+    // Raise delete threshold & allow unattended deletes, then verify `pkg` resolves via ReplaceSubtree + Copy.
+    assert!(
+        env.run(&[
+            "job",
+            "update",
+            "Guard-Job",
+            "--max-delete-count",
+            "10",
+            "--allow-unattended-deletes",
+        ])
+        .status
+        .success()
+    );
+    let ok_pkg = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "pkg",
+        "--choose",
+        "left",
         "--json",
     ]);
     assert!(
         ok_pkg.status.success(),
-        "pkg resolve with override failed: {}",
+        "pkg resolve failed: {}",
         String::from_utf8_lossy(&ok_pkg.stderr)
     );
     assert_eq!(fs::read(env.right.join("pkg")).unwrap(), b"pkg-is-now-file");
 
-    // 3. `--non-interactive` blocks delete on `del1.txt --choose left` (`UnattendedDeletesDisabled`).
+    // 3. Disabling `allow_unattended_deletes` blocks delete on `del1.txt --choose left`
+    //    even without explicit `--non-interactive` (piped/non-TTY stdin).
+    assert!(
+        env.run(&[
+            "job",
+            "update",
+            "Guard-Job",
+            "--no-allow-unattended-deletes",
+        ])
+        .status
+        .success()
+    );
     let blocked_unatt = env.run(&[
         "conflicts",
         "resolve",
@@ -2141,13 +2229,24 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
         "del1.txt",
         "--choose",
         "left",
-        "--non-interactive",
     ]);
     assert!(!blocked_unatt.status.success());
     assert!(String::from_utf8_lossy(&blocked_unatt.stderr).contains("unattended deletes"));
     assert!(env.right.join("del1.txt").exists());
 
-    // 4. `--all --choose left` (2 deletes > max 1) blocked until `--force-delete-override` is passed.
+    // 4. Lower delete threshold back to 1 and verify `--all --choose left` is blocked until raised.
+    assert!(
+        env.run(&[
+            "job",
+            "update",
+            "Guard-Job",
+            "--max-delete-count",
+            "1",
+            "--allow-unattended-deletes",
+        ])
+        .status
+        .success()
+    );
     let blocked_all = env.run(&[
         "conflicts",
         "resolve",
@@ -2159,6 +2258,11 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
     assert!(!blocked_all.status.success());
     assert!(String::from_utf8_lossy(&blocked_all.stderr).contains("delete threshold exceeded"));
 
+    assert!(
+        env.run(&["job", "update", "Guard-Job", "--max-delete-count", "10"])
+            .status
+            .success()
+    );
     let ok_all = env.run(&[
         "conflicts",
         "resolve",
@@ -2166,12 +2270,11 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
         "--all",
         "--choose",
         "left",
-        "--force-delete-override",
         "--json",
     ]);
     assert!(
         ok_all.status.success(),
-        "bulk override failed: {}",
+        "bulk resolve failed: {}",
         String::from_utf8_lossy(&ok_all.stderr)
     );
     assert!(!env.right.join("del1.txt").exists());
@@ -2215,6 +2318,16 @@ fn cli_versions_list_and_restore_end_to_end() {
 
     // 2. Seed initial synced files, then overwrite & delete to produce real `.sumsync-versions`
     //    snapshots on BOTH sides, plus deterministic same-second multi-op buckets.
+    assert!(
+        env.run(&[
+            "job",
+            "update",
+            "Versions-CLI",
+            "--allow-unattended-deletes"
+        ])
+        .status
+        .success()
+    );
     write_file(&env.left, "doc.txt", b"doc-v1");
     write_file(&env.left, "docs/guide.txt", b"guide-v1");
     let s1 = env.run(&["sync", "Versions-CLI", "--json"]);
@@ -2892,4 +3005,144 @@ fn cli_early_usage_errors_emit_no_timing_noise() {
     let stderr = String::from_utf8_lossy(&missing_sync.stderr);
     assert!(!stderr.contains("[aborted]"), "spurious footer: {stderr}");
     assert!(!stderr.contains("elapsed="), "spurious footer: {stderr}");
+}
+
+#[test]
+fn cli_non_tty_sync_enforces_unattended_delete_gates_without_flag() {
+    let env = CliTestEnv::new("non-tty-gates");
+    write_file(&env.left, "keep.txt", b"anchor");
+    write_file(&env.left, "gone.txt", b"to-delete");
+
+    let _job_id = create_local_two_way_job(&env, "NonTty-Job");
+    assert!(env.run(&["sync", "NonTty-Job"]).status.success());
+
+    // Delete `gone.txt` on Left so the next sync plans 1 delete on Right.
+    fs::remove_file(env.left.join("gone.txt")).unwrap();
+
+    // 1. Piped/non-TTY `sumsync sync` (OMITTING `--non-interactive`) MUST block deletes when
+    //    `allow_unattended_deletes` is false (default).
+    let blocked = env.run(&["sync", "NonTty-Job"]);
+    assert!(
+        !blocked.status.success(),
+        "non-TTY sync must block deletes under allow_unattended_deletes: false"
+    );
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("unattended deletes"),
+        "expected unattended-deletes error, got: {}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(env.right.join("gone.txt").exists());
+
+    // 2. Rejects `--force-delete-override` and `--confirm-empty-root` on non-TTY stdin.
+    let bad_force = env.run(&["sync", "NonTty-Job", "--force-delete-override"]);
+    assert!(!bad_force.status.success());
+    assert!(String::from_utf8_lossy(&bad_force.stderr).contains("--force-delete-override"));
+
+    let bad_empty = env.run(&["sync", "NonTty-Job", "--confirm-empty-root"]);
+    assert!(!bad_empty.status.success());
+    assert!(String::from_utf8_lossy(&bad_empty.stderr).contains("--confirm-empty-root"));
+
+    // 3. `sumsync plan` without `--non-interactive` also flags `unattended_deletes_disabled`.
+    let plan = env.run(&["plan", "NonTty-Job", "--json"]);
+    assert!(plan.status.success());
+    let plan_json: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let violations = plan_json["plan"]["safety_violations"].as_array().unwrap();
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.get("unattended_deletes_disabled").is_some()),
+        "non-TTY plan must emit unattended_deletes_disabled: {plan_json}"
+    );
+
+    // 4. Enabling `allow_unattended_deletes = true` allows the piped/non-TTY sync to delete cleanly.
+    assert!(
+        env.run(&["job", "update", "NonTty-Job", "--allow-unattended-deletes"])
+            .status
+            .success()
+    );
+    let ok = env.run(&["sync", "NonTty-Job"]);
+    assert!(
+        ok.status.success(),
+        "non-TTY sync with allow_unattended_deletes: true failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(!env.right.join("gone.txt").exists());
+}
+
+#[test]
+fn cli_stale_sqlite_lease_with_missing_root_unwedged_by_update_and_delete_force() {
+    let env = CliTestEnv::new("stale-lease-missing-root");
+    write_file(&env.left, "doc.txt", b"hello");
+    let job_id = create_local_two_way_job(&env, "Stale-Job");
+    assert!(env.run(&["sync", "Stale-Job"]).status.success());
+
+    // Simulate a crash leaving an expired SQLite lease (`now_ms = 5_000`, ttl = 30s) while the
+    // OS lock is released, AND remove the local root directory (e.g., unplugged USB drive).
+    {
+        let mut store = StateStore::open(&env.state_db).unwrap();
+        let _ = store
+            .acquire_lease(&job_id, "crashed-host:999:uuid", 30_000, 5_000)
+            .unwrap();
+    }
+    fs::remove_dir_all(&env.left).unwrap();
+
+    // `sumsync sync` fails on the missing root before reaching `FencedJobLock::acquire`.
+    let sync_fail = env.run(&["sync", "Stale-Job"]);
+    assert!(!sync_fail.status.success());
+
+    // `job update` MUST unwedge the expired stale lease while preserving `fencing_token`.
+    let before_token = StateStore::open(&env.state_db)
+        .unwrap()
+        .get_job_lock(&job_id)
+        .unwrap()
+        .unwrap()
+        .fencing_token;
+    let updated = env.run(&[
+        "job",
+        "update",
+        "Stale-Job",
+        "--conflict",
+        "prefer-left",
+        "--json",
+    ]);
+    assert!(
+        updated.status.success(),
+        "job update must clear expired stale lease under OsJobLock: {}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+    {
+        let store = StateStore::open(&env.state_db).unwrap();
+        let lock_row = store.get_job_lock(&job_id).unwrap().unwrap();
+        assert!(lock_row.owner_id.is_none());
+        assert_eq!(lock_row.fencing_token, before_token);
+    }
+
+    // Re-seed an active (even unexpired!) orphaned SQLite lease with no OS lock held ->
+    // `job delete --yes --force` MUST unwedge and delete the job cleanly.
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    {
+        let mut store = StateStore::open(&env.state_db).unwrap();
+        let _ = store
+            .acquire_lease(&job_id, "crashed-host:1000:uuid", 60_000, now_ms)
+            .unwrap();
+    }
+    let deleted = env.run(&["job", "delete", "Stale-Job", "--yes", "--force"]);
+    assert!(
+        deleted.status.success(),
+        "job delete --yes --force must unwedge orphaned lease when OS lock is free: {}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    assert!(
+        StateStore::open(&env.state_db)
+            .unwrap()
+            .get_job(&job_id)
+            .unwrap()
+            .is_none()
+    );
 }

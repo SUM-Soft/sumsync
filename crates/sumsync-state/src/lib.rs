@@ -31,7 +31,7 @@ mod tests;
 
 pub use error::StateError;
 pub use schema::{BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION};
-pub use store::StateStore;
+pub use store::{StateStore, is_lease_expired};
 pub use types::{
     AuditInsertStats, BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor,
     IncompleteGroupJournalTransition, JobLease, JobLockRecord, JobRecord, NewAuditEvent, NewJob,

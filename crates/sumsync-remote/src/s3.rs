@@ -453,7 +453,8 @@ pub(crate) fn map_s3_error(
         opendal::ErrorKind::RateLimited => StorageError::Throttled {
             retry_after_secs: captured
                 .last_retry_after_secs
-                .unwrap_or(crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS),
+                .unwrap_or(crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS)
+                .min(crate::common::MAX_RETRY_AFTER_CAP.as_secs()),
         },
         opendal::ErrorKind::Unsupported => StorageError::Unsupported {
             endpoint: "s3".to_owned(),
@@ -640,5 +641,36 @@ mod tests {
                 (want, got) => panic!("status {status}: expected {want}, got {got:?}"),
             }
         }
+    }
+
+    #[test]
+    fn capabilities_sets_utf8_root_prefix_len() {
+        use sumsync_storage::StorageEndpoint;
+        let mk = |base_prefix: Option<&str>, root_path: Option<&str>| {
+            S3Endpoint::new(
+                "left",
+                S3EndpointConfig {
+                    profile_name: "p".to_owned(),
+                    endpoint_url: None,
+                    region: "us-east-1".to_owned(),
+                    bucket: "b".to_owned(),
+                    base_prefix: base_prefix.map(str::to_owned),
+                    root_path: root_path.map(|r| RelPath::new(r).unwrap()),
+                    access_key_id: "AKIA".to_owned(),
+                    path_style: false,
+                    allow_insecure_http: false,
+                    secret_store: Arc::new(sumsync_storage::MemorySecretStore::new()),
+                },
+            )
+            .unwrap()
+        };
+
+        assert_eq!(mk(None, None).capabilities().root_prefix_len, 0);
+        assert_eq!(
+            mk(Some("/backups"), Some("café"))
+                .capabilities()
+                .root_prefix_len,
+            "backups/café".len()
+        );
     }
 }

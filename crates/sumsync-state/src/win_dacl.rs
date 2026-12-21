@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
@@ -544,10 +545,42 @@ fn set_protected_owner_only_dacl_on_handle(handle: HANDLE, is_dir: bool) -> io::
     Ok(())
 }
 
+/// Checks whether `dir` exists as a symlink/junction/reparse point (returning
+/// [`ErrorKind::PermissionDenied`] if so). Returns `Ok(true)` if `dir` is a real directory,
+/// `Ok(false)` if it does not exist, or an error otherwise.
+pub(crate) fn check_not_symlink_or_reparse_dir(dir: &Path) -> io::Result<bool> {
+    let normalized = maybe_to_extended_path(dir);
+    let dir = normalized.as_path();
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to use symlink or reparse-point directory '{}'",
+                        dir.display()
+                    ),
+                ));
+            }
+            if meta.is_dir() {
+                Ok(true)
+            } else {
+                Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "target directory path exists and is not a directory",
+                ))
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Ensures `dir` exists by creating any missing directories top-down with a protected owner-only
 /// DACL (`SE_DACL_PROTECTED`, `[CurrentUser, SYSTEM]`, `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`).
 ///
-/// Pre-existing directories are left untouched (matching Unix `DirBuilder::recursive(true)`).
+/// Pre-existing real directories are left untouched (matching Unix `DirBuilder::recursive(true)`).
+/// Refuses symlink, junction, and other reparse-point target directories.
 pub(crate) fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
@@ -558,16 +591,8 @@ pub(crate) fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
     let normalized = maybe_to_extended_path(dir);
     let dir = normalized.as_path();
 
-    match fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => return Ok(()),
-        Ok(_) => {
-            return Err(io::Error::new(
-                ErrorKind::AlreadyExists,
-                "target directory path exists and is not a directory",
-            ));
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    if check_not_symlink_or_reparse_dir(dir)? {
+        return Ok(());
     }
 
     let mut missing = Vec::new();
@@ -613,6 +638,33 @@ pub(crate) fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
         }
         Ok(())
     })
+}
+
+/// Opens an existing regular file for reading without following symlinks or reparse points
+/// (`FILE_FLAG_OPEN_REPARSE_POINT` + handle verification via `GetFileInformationByHandle`).
+pub(crate) fn open_no_follow_regular_file_read(path: &Path) -> io::Result<File> {
+    let wide = encode_wide_nul(path)?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following
+    // symlinks or reparse points during open, and `verify_handle_not_reparse` inspects the opened
+    // handle to eliminate any path-to-open TOCTOU window.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is an exclusively owned valid Win32 file handle.
+    let file = unsafe { File::from_raw_handle(handle.cast::<c_void>()) };
+    verify_handle_not_reparse(file.as_raw_handle().cast(), false)?;
+    Ok(file)
 }
 
 /// Exclusively creates a brand-new regular file (`CREATE_NEW`, refusing symlinks/reparse points)

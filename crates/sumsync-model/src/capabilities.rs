@@ -338,6 +338,19 @@ impl EndpointCapabilities {
         }
     }
 
+    /// Computes the full remote path length in UTF-8 bytes relative to the remote root
+    /// (used by byte-limited stores such as S3's 1,024-byte object key limit), avoiding an
+    /// off-by-one separator when `root_prefix_len == 0`.
+    #[must_use]
+    pub fn full_remote_utf8_len(&self, path: &RelPath) -> usize {
+        let rel_len = path.as_str().len();
+        if self.root_prefix_len == 0 {
+            rel_len
+        } else {
+            self.root_prefix_len + 1 + rel_len
+        }
+    }
+
     /// Selects a common content-hash algorithm supported by both endpoints, if one exists.
     ///
     /// Prefers `QuickXor` whenever either side prefers it (e.g. OneDrive paired with Local),
@@ -392,5 +405,16 @@ mod tests {
         assert!(!caps.forbids_trailing_space_or_dot);
         assert!(!caps.forbids_windows_reserved_names);
         assert!(!caps.forbids_onedrive_reserved_names);
+    }
+
+    #[test]
+    fn full_remote_utf8_len_counts_bytes_without_off_by_one() {
+        let mut caps = EndpointCapabilities::s3_object_store();
+        let path = RelPath::new("café/a").unwrap(); // "café/a" = 7 UTF-8 bytes, 6 UTF-16 units
+        assert_eq!(caps.full_remote_utf8_len(&path), 7);
+        assert_eq!(caps.full_remote_utf16_len(&path), 6);
+
+        caps.root_prefix_len = "backups/team".len(); // 12 bytes
+        assert_eq!(caps.full_remote_utf8_len(&path), 12 + 1 + 7);
     }
 }
