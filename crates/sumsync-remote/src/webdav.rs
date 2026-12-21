@@ -402,13 +402,18 @@ fn etags_match(expected: &str, actual: &str) -> bool {
 // HTTP error & Retry-After mapping (§8.3.5)
 // ============================================================================
 
-/// Parses an HTTP `Retry-After` header value in delta-seconds form into `u64` seconds.
+/// Parses an HTTP `Retry-After` header value in delta-seconds form into `u64` seconds,
+/// capped at [`crate::common::MAX_RETRY_AFTER_CAP`] (3,600 s).
 ///
 /// Non-numeric values (such as HTTP-date strings) return `None`, falling back to
 /// [`crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS`].
 #[must_use]
 pub fn parse_retry_after_secs(header_value: &str) -> Option<u64> {
-    header_value.trim().parse::<u64>().ok()
+    header_value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|secs| secs.min(crate::common::MAX_RETRY_AFTER_CAP.as_secs()))
 }
 
 /// Maps an `opendal::Error` plus optional captured raw HTTP response metadata into the canonical
@@ -449,7 +454,8 @@ pub(crate) fn map_webdav_error(
         opendal::ErrorKind::RateLimited => StorageError::Throttled {
             retry_after_secs: captured
                 .last_retry_after_secs
-                .unwrap_or(crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS),
+                .unwrap_or(crate::common::DEFAULT_THROTTLE_RETRY_AFTER_SECS)
+                .min(crate::common::MAX_RETRY_AFTER_CAP.as_secs()),
         },
         opendal::ErrorKind::Unsupported => StorageError::Unsupported {
             endpoint: "webdav".to_owned(),
@@ -605,6 +611,10 @@ mod tests {
         assert_eq!(parse_retry_after_secs("120"), Some(120));
         assert_eq!(parse_retry_after_secs(" 5 "), Some(5));
         assert_eq!(parse_retry_after_secs("0"), Some(0));
+        assert_eq!(
+            parse_retry_after_secs("999999"),
+            Some(crate::common::MAX_RETRY_AFTER_CAP.as_secs())
+        );
         assert_eq!(
             parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"),
             None

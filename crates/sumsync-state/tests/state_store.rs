@@ -2470,3 +2470,170 @@ fn windows_state_db_sidecars_and_dirs_strip_inherited_broad_aces() {
     let _hardened = StateStore::open(&weak_db).expect("open & harden pre-existing empty db");
     assert_windows_protected_owner_only_dacl(&weak_db, false);
 }
+
+#[test]
+fn acquire_lease_preserves_monotonicity_when_job_locks_row_missing_and_rejects_overflow_or_corruption()
+ {
+    let tmp = TempDir::new("fencing-hardening");
+    let db_path = tmp.path.join("state.db");
+    let mut store = StateStore::open(&db_path).unwrap();
+    let job = store.create_job(&sample_job("job-mono", "Mono")).unwrap();
+
+    // 1. Seed run + journal at fencing_token = 5, then delete the `job_locks` row.
+    let valid_action_json = serde_json::to_string(&Action::CreateDir {
+        side: Side::Right,
+        path: RelPath::new("a.txt").unwrap(),
+        action_group_id: None,
+    })
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO sync_runs (run_id, job_id, fencing_token, started_at_ms, status)
+             VALUES ('run-5', ?1, 5, 1000, 'running')",
+            [&job.job_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transfer_journal (
+                 run_id, job_id, op_index, op_id, fencing_token, rel_path, action_json,
+                 status, updated_at_ms
+             ) VALUES ('run-5', ?1, 0, 'op-5', 5, 'a.txt', ?2, 'in_progress', 1000)",
+            rusqlite::params![&job.job_id, &valid_action_json],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM job_locks WHERE job_id = ?1", [&job.job_id])
+            .unwrap();
+    }
+
+    // Next lease MUST jump strictly past token 5 -> 6 (never resetting to 1!).
+    let lease = store
+        .acquire_lease(&job.job_id, "host:1:a", DEFAULT_LEASE_TTL_MS, 2000)
+        .unwrap();
+    assert_eq!(lease.fencing_token, 6);
+
+    // `abort_interrupted_runs` and `mark_interrupted_ops_for_reconciliation` MUST now see token 5.
+    let interrupted = store
+        .mark_interrupted_ops_for_reconciliation(&lease, 2001)
+        .unwrap();
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0].op_id, "op-5");
+    let aborted = store
+        .abort_interrupted_runs(&lease, 2002, "reconciled")
+        .unwrap();
+    assert_eq!(aborted, 1);
+    store.release_lease(&lease).unwrap();
+
+    // 2. Only `transfer_journal` has higher token (9) while `job_locks` row is missing -> 10.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO transfer_journal (
+                 run_id, job_id, op_index, op_id, fencing_token, rel_path, action_json,
+                 status, updated_at_ms
+             ) VALUES ('run-5', ?1, 1, 'op-9', 9, 'b.txt', '{}', 'in_progress', 2005)",
+            [&job.job_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM job_locks WHERE job_id = ?1", [&job.job_id])
+            .unwrap();
+    }
+    let lease2 = store
+        .acquire_lease(&job.job_id, "host:1:b", DEFAULT_LEASE_TTL_MS, 3000)
+        .unwrap();
+    assert_eq!(lease2.fencing_token, 10);
+    store.release_lease(&lease2).unwrap();
+
+    // 3. Explicit `i64::MAX` overflow rejection (ValueOutOfRange).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE job_locks SET fencing_token = ?1 WHERE job_id = ?2",
+            rusqlite::params![i64::MAX, &job.job_id],
+        )
+        .unwrap();
+    }
+    let overflow_err = store
+        .acquire_lease(&job.job_id, "host:1:c", DEFAULT_LEASE_TTL_MS, 4000)
+        .expect_err("i64::MAX fencing token must fail closed with explicit overflow error");
+    assert!(
+        matches!(overflow_err, StateError::ValueOutOfRange { .. }),
+        "expected ValueOutOfRange, got {overflow_err:?}"
+    );
+
+    // 4. Corrupted negative fencing token rejection (CorruptData), bypassing SQLite CHECK
+    //    to simulate on-disk corruption.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        conn.execute(
+            "UPDATE job_locks SET fencing_token = -3 WHERE job_id = ?1",
+            [&job.job_id],
+        )
+        .unwrap();
+    }
+    let neg_err = store
+        .acquire_lease(&job.job_id, "host:1:d", DEFAULT_LEASE_TTL_MS, 5000)
+        .expect_err("negative fencing token must fail closed with CorruptData");
+    assert!(
+        matches!(neg_err, StateError::CorruptData(_)),
+        "expected CorruptData for negative token, got {neg_err:?}"
+    );
+
+    // 5. Corrupted non-integer fencing token rejection (CorruptData).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        conn.execute(
+            "UPDATE job_locks SET fencing_token = 'corrupt' WHERE job_id = ?1",
+            [&job.job_id],
+        )
+        .unwrap();
+    }
+    let text_err = store
+        .acquire_lease(&job.job_id, "host:1:e", DEFAULT_LEASE_TTL_MS, 6000)
+        .expect_err("non-integer fencing token must fail closed with CorruptData");
+    assert!(
+        matches!(text_err, StateError::CorruptData(_)),
+        "expected CorruptData for text token, got {text_err:?}"
+    );
+}
+
+#[test]
+fn clear_stale_lease_respects_expiry_and_preserves_fencing_token() {
+    let mut store = StateStore::open_in_memory().unwrap();
+    let job = store.create_job(&sample_job("job-stale", "Stale")).unwrap();
+    let lease = store
+        .acquire_lease(&job.job_id, "dead-host:123:uuid", 10_000, 1_000)
+        .unwrap();
+    assert_eq!(lease.fencing_token, 1);
+
+    // Unexpired lease fails closed when `allow_unexpired = false`.
+    let err = store
+        .clear_stale_lease(&job.job_id, 5_000, false)
+        .expect_err("unexpired lease must not be cleared without allow_unexpired");
+    assert!(matches!(err, StateError::JobLocked { .. }));
+
+    // Expired lease clears cleanly while preserving fencing_token = 1.
+    assert!(store.clear_stale_lease(&job.job_id, 11_000, false).unwrap());
+    let row = store.get_job_lock(&job.job_id).unwrap().unwrap();
+    assert!(row.owner_id.is_none());
+    assert_eq!(row.fencing_token, 1);
+
+    // Clearing again is a no-op returning Ok(false).
+    assert!(!store.clear_stale_lease(&job.job_id, 12_000, false).unwrap());
+
+    // Next lease strictly advances to fencing_token = 2.
+    let lease2 = store
+        .acquire_lease(&job.job_id, "new-host:456:uuid", 10_000, 12_000)
+        .unwrap();
+    assert_eq!(lease2.fencing_token, 2);
+
+    // Forced clear (`allow_unexpired = true`) clears even an unexpired lease, preserving token = 2.
+    assert!(store.clear_stale_lease(&job.job_id, 12_100, true).unwrap());
+    let row2 = store.get_job_lock(&job.job_id).unwrap().unwrap();
+    assert!(row2.owner_id.is_none());
+    assert_eq!(row2.fencing_token, 2);
+}

@@ -364,7 +364,9 @@ impl StorageEndpoint for S3Endpoint {
     }
 
     fn capabilities(&self) -> EndpointCapabilities {
-        EndpointCapabilities::s3_object_store()
+        let mut caps = EndpointCapabilities::s3_object_store();
+        caps.root_prefix_len = self.normalized_root.trim_matches('/').len();
+        caps
     }
 
     async fn probe_root(&self) -> Result<RootInfo, StorageError> {

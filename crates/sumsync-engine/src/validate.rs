@@ -20,7 +20,9 @@ use crate::subtree::{
 /// or `None` if valid (`docs/SPEC.md` §5.2 & §6.6.3).
 ///
 /// Enforces:
-/// - Full decoded UTF-16 path length (`<= max_path_len`, avoiding off-by-one when `root_prefix_len == 0`)
+/// - Full decoded path length (`<= max_path_len`, avoiding off-by-one when `root_prefix_len == 0`;
+///   measured in UTF-16 code units for Windows/OneDrive/SMB/FAT32 endpoints and UTF-8 bytes for
+///   byte-limited endpoints such as S3/WebDAV)
 /// - Per-component length (`<= max_component_len`)
 /// - Disallowed characters & ASCII control characters `0x00..=0x1F`
 /// - Leading whitespace (`forbids_leading_space`) and trailing whitespace/dot (`forbids_trailing_space_or_dot`)
@@ -31,11 +33,16 @@ pub fn validate_remote_path(
     kind: EntryKind,
     caps: &EndpointCapabilities,
 ) -> Option<String> {
+    let use_utf16_len = caps.forbids_windows_reserved_names || caps.forbids_onedrive_reserved_names;
     if let Some(max_path_len) = caps.max_path_len {
-        let full_len = caps.full_remote_utf16_len(path);
+        let (full_len, unit) = if use_utf16_len {
+            (caps.full_remote_utf16_len(path), "UTF-16 code units")
+        } else {
+            (caps.full_remote_utf8_len(path), "UTF-8 bytes")
+        };
         if full_len > max_path_len {
             return Some(format!(
-                "full decoded path length ({full_len} UTF-16 code units) exceeds limit ({max_path_len})"
+                "full decoded path length ({full_len} {unit}) exceeds limit ({max_path_len})"
             ));
         }
     }
@@ -43,8 +50,7 @@ pub fn validate_remote_path(
     let check_control_chars = !caps.disallowed_chars.is_empty()
         || caps.forbids_windows_reserved_names
         || caps.forbids_onedrive_reserved_names;
-    let use_utf16_component_len =
-        caps.forbids_windows_reserved_names || caps.forbids_onedrive_reserved_names;
+    let use_utf16_component_len = use_utf16_len;
     let depth = path.depth();
 
     for (seg_idx, seg) in path.segments().enumerate() {
@@ -733,5 +739,42 @@ fn compute_delete_percent(planned_deletes: usize, baseline_count: usize) -> f32 
         0.0
     } else {
         ((planned_deletes as f64 / baseline_count as f64) * 100.0) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_remote_path_uses_utf8_bytes_for_s3_and_utf16_for_onedrive() {
+        // 'é' is 2 UTF-8 bytes and 1 UTF-16 code unit.
+        // 600 'é' chars = 1,200 UTF-8 bytes (> 1,024 S3 limit), 600 UTF-16 units (< 1,024).
+        let s3_over = RelPath::new("é".repeat(600)).unwrap();
+        let s3_caps = EndpointCapabilities::s3_object_store();
+        let s3_reason = validate_remote_path(&s3_over, EntryKind::File, &s3_caps)
+            .expect("S3 must reject paths exceeding 1,024 UTF-8 bytes");
+        assert!(
+            s3_reason.contains("UTF-8 bytes"),
+            "expected UTF-8 bytes diagnostic, got: {s3_reason}"
+        );
+
+        // S3 `root_prefix_len` counts toward the 1,024 UTF-8 byte budget.
+        let mut s3_prefixed = EndpointCapabilities::s3_object_store();
+        s3_prefixed.root_prefix_len = 1_020;
+        let short = RelPath::new("abcd").unwrap(); // 1020 + 1 + 4 = 1025 > 1024
+        assert!(validate_remote_path(&short, EntryKind::File, &s3_prefixed).is_some());
+        let exact = RelPath::new("abc").unwrap(); // 1020 + 1 + 3 = 1024 == 1024
+        assert!(validate_remote_path(&exact, EntryKind::File, &s3_prefixed).is_none());
+
+        // OneDrive uses UTF-16 code units: 201 emoji ('😀') = 402 UTF-16 units (> 400).
+        let od_caps = EndpointCapabilities::onedrive_business();
+        let od_over = RelPath::new("😀".repeat(201)).unwrap();
+        let od_reason = validate_remote_path(&od_over, EntryKind::File, &od_caps)
+            .expect("OneDrive must reject paths exceeding 400 UTF-16 code units");
+        assert!(
+            od_reason.contains("UTF-16 code units"),
+            "expected UTF-16 code units diagnostic, got: {od_reason}"
+        );
     }
 }

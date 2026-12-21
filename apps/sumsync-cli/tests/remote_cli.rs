@@ -1500,3 +1500,140 @@ async fn smb_job_create_plan_and_sync_wire_backend_and_fail_closed_when_unreacha
         );
     }
 }
+
+#[test]
+fn cli_rejects_reserved_base_path_and_dotdot_endpoint_url() {
+    let env = RemoteCliTestEnv::new("reject-reserved-dotdot");
+
+    let bad_sftp = env.run(&[
+        "remote",
+        "add",
+        "sftp",
+        "--name",
+        "bad-sftp",
+        "--host",
+        "nas.local",
+        "--user",
+        "backup",
+        "--agent",
+        "--base-path",
+        "/data/.sumsync-versions",
+    ]);
+    assert!(
+        !bad_sftp.status.success(),
+        "--base-path /data/.sumsync-versions must be rejected"
+    );
+    assert!(
+        stderr_of(&bad_sftp).contains(".sumsync-versions"),
+        "unexpected stderr: {}",
+        stderr_of(&bad_sftp)
+    );
+
+    let bad_dav = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "bad-dav",
+        "--url",
+        "https://dav.example.com/dav/../admin",
+    ]);
+    assert!(
+        !bad_dav.status.success(),
+        "endpoint URL containing '..' traversal segment must be rejected"
+    );
+    assert!(
+        stderr_of(&bad_dav).contains(".."),
+        "unexpected stderr: {}",
+        stderr_of(&bad_dav)
+    );
+}
+
+#[test]
+fn concurrent_cli_remote_add_preserves_distinct_and_rejects_duplicate_names() {
+    let env = RemoteCliTestEnv::new("concurrent-add");
+    let state_db = env.state_db.clone();
+    let vault = env.vault.clone();
+    let keyfile = env.keyfile.clone();
+
+    // Distinct anonymous WebDAV profiles added concurrently via real CLI processes must all survive.
+    let bin = env!("CARGO_BIN_EXE_sumsync");
+    let distinct_count = 6usize;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..distinct_count)
+            .map(|i| {
+                let db = state_db.clone();
+                let v = vault.clone();
+                let k = keyfile.clone();
+                s.spawn(move || {
+                    let out = Command::new(bin)
+                        .env("SUMSYNC_STATE_DB", &db)
+                        .args([
+                            "remote",
+                            "add",
+                            "webdav",
+                            "--name",
+                            &format!("dav-{i}"),
+                            "--url",
+                            "https://dav.example.com/root",
+                            "--vault",
+                            v.to_str().unwrap(),
+                            "--keyfile",
+                            k.to_str().unwrap(),
+                        ])
+                        .output()
+                        .expect("spawn sumsync remote add");
+                    assert!(
+                        out.status.success(),
+                        "distinct remote add dav-{i} failed: {}",
+                        stderr_of(&out)
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    let listed = env.run(&["remote", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr_of(&listed));
+    let remotes: Vec<Value> = serde_json::from_str(stdout_of(&listed).trim()).unwrap();
+    assert_eq!(remotes.len(), distinct_count);
+
+    // Duplicate remote add across concurrent CLI processes: EXACTLY ONE succeeds.
+    let dup_ok: usize = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let db = state_db.clone();
+                let v = vault.clone();
+                let k = keyfile.clone();
+                s.spawn(move || {
+                    let out = Command::new(bin)
+                        .env("SUMSYNC_STATE_DB", &db)
+                        .args([
+                            "remote",
+                            "add",
+                            "webdav",
+                            "--name",
+                            "dup-cli-dav",
+                            "--url",
+                            "https://dav.example.com/root",
+                            "--vault",
+                            v.to_str().unwrap(),
+                            "--keyfile",
+                            k.to_str().unwrap(),
+                        ])
+                        .output()
+                        .expect("spawn duplicate sumsync remote add");
+                    out.status.success()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum()
+    });
+    assert_eq!(dup_ok, 1, "exactly one duplicate remote add may succeed");
+}

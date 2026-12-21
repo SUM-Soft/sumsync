@@ -35,7 +35,7 @@ use sumsync_runner::{
     plan_job_with_endpoints, resolve_job, resolve_job_conflicts_with_endpoints,
     restore_job_version, sync_job_with_endpoints,
 };
-use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore};
+use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore, is_lease_expired};
 use sumsync_storage::{SecretStore, StorageEndpoint, StorageError};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -67,8 +67,8 @@ use crate::format::{
 };
 use crate::remote_store::{
     KnownHostsPolicy, RemoteConfig, RemoteProfileRecord, S3RemoteConfig, SftpAuthMethod,
-    SftpRemoteConfig, SmbRemoteConfig, WebDavRemoteConfig, find_remote, insert_remote,
-    load_remotes, remove_remote,
+    SftpRemoteConfig, SmbRemoteConfig, WebDavRemoteConfig, acquire_remotes_lock, find_remote,
+    insert_remote_locked, load_remotes, remove_remote,
 };
 use crate::timing::RunTimingObserver;
 
@@ -498,16 +498,22 @@ async fn cmd_job_update(
         return Err(RunnerError::JobNotFound(args.job).into());
     };
 
-    // Layer 2: reject immediately if an active SQLite lease is held.
-    if let Some(owner_id) = store
-        .get_job_lock(&job.job_id)?
-        .and_then(|record| record.owner_id)
+    // Layer 2: reject immediately if an unexpired SQLite lease is held.
+    // While holding `OsJobLock` (proving no local sync process is alive), an expired stale lease
+    // left behind by a crash may be cleared safely once validation and confirmation succeed.
+    let mut clear_expired_lease = false;
+    if let Some(lock_record) = store.get_job_lock(&job.job_id)?
+        && let Some(owner_id) = lock_record.owner_id.clone()
     {
-        return Err(StateError::JobLocked {
-            job_id: job.job_id,
-            owner_id,
+        if os_lock.is_some() && is_lease_expired(&lock_record, current_unix_ms()) {
+            clear_expired_lease = true;
+        } else {
+            return Err(StateError::JobLocked {
+                job_id: job.job_id,
+                owner_id,
+            }
+            .into());
         }
-        .into());
     }
 
     let new_name = args.name.clone().unwrap_or_else(|| job.name.clone());
@@ -527,6 +533,10 @@ async fn cmd_job_update(
 
     if cancel.is_cancelled() {
         return Err(CliError::Cancelled);
+    }
+
+    if clear_expired_lease {
+        let _ = store.clear_stale_lease(&job.job_id, current_unix_ms(), false)?;
     }
 
     // Endpoints remain strictly immutable; pass persisted endpoint JSON verbatim.
@@ -765,16 +775,24 @@ async fn cmd_job_delete(
         return Err(RunnerError::JobNotFound(args.job.clone()).into());
     };
 
-    // Layer 2: reject immediately if an active SQLite lease is held (never bypassed by `--force`).
-    if let Some(owner_id) = store
-        .get_job_lock(&job.job_id)?
-        .and_then(|record| record.owner_id)
+    // Layer 2: reject immediately if an active, unexpired SQLite lease is held (unless `--force`
+    // is passed while holding `OsJobLock`). An expired stale lease left behind after a crash
+    // (e.g., when a local root disappeared before `sync` could reconcile) may be cleared safely
+    // under `OsJobLock` (which proves no local sync process is alive).
+    let mut clear_stale_lease = false;
+    if let Some(lock_record) = store.get_job_lock(&job.job_id)?
+        && let Some(owner_id) = lock_record.owner_id.clone()
     {
-        return Err(StateError::JobLocked {
-            job_id: job.job_id,
-            owner_id,
+        let expired = is_lease_expired(&lock_record, current_unix_ms());
+        if os_lock.is_some() && (args.force || expired) {
+            clear_stale_lease = true;
+        } else {
+            return Err(StateError::JobLocked {
+                job_id: job.job_id,
+                owner_id,
+            }
+            .into());
         }
-        .into());
     }
 
     // Crash-recovery guard: refuse deletion when unfinished journal recovery rows exist
@@ -813,6 +831,10 @@ async fn cmd_job_delete(
             store.count_sync_runs(&job.job_id)?,
         )
     };
+
+    if clear_stale_lease {
+        let _ = store.clear_stale_lease(&job.job_id, current_unix_ms(), args.force)?;
+    }
 
     // Perform metadata-only SQLite cascading delete (atomically re-verifies no active SQLite lease).
     let deleted = store.delete_job(&job.job_id)?;
@@ -880,8 +902,9 @@ async fn cmd_plan(
         None,
     )
     .await?;
+    let effective_non_interactive = args.non_interactive || !io::stdin().is_terminal();
     let plan_options = PlanOptions {
-        unattended: args.non_interactive,
+        unattended: effective_non_interactive,
         verbose_decisions: args.verbose,
     };
     let outcome = match plan_job_with_endpoints(
@@ -933,16 +956,18 @@ async fn cmd_sync(
     args: SyncArgs,
     cancel: CancellationToken,
 ) -> Result<String, CliError> {
+    let effective_non_interactive = args.non_interactive || !io::stdin().is_terminal();
+
     // Reject forbidden flag combinations upfront, even in `--dry-run`.
-    if args.non_interactive && args.force_delete_override {
+    if effective_non_interactive && args.force_delete_override {
         return Err(CliError::Usage(
-            "--force-delete-override is interactive-only and cannot be combined with --non-interactive"
+            "--force-delete-override is interactive-only and cannot be used with --non-interactive or non-TTY stdin"
                 .to_owned(),
         ));
     }
-    if args.non_interactive && args.confirm_empty_root {
+    if effective_non_interactive && args.confirm_empty_root {
         return Err(CliError::Usage(
-            "--confirm-empty-root is interactive-only and cannot be combined with --non-interactive"
+            "--confirm-empty-root is interactive-only and cannot be used with --non-interactive or non-TTY stdin"
                 .to_owned(),
         ));
     }
@@ -955,7 +980,7 @@ async fn cmd_sync(
             state_db_path,
             PlanArgs {
                 job: args.job,
-                non_interactive: args.non_interactive,
+                non_interactive: effective_non_interactive,
                 verbose: args.verbose,
                 vault: args.vault,
                 keyfile: args.keyfile,
@@ -986,7 +1011,7 @@ async fn cmd_sync(
     let shared_store = Arc::new(Mutex::new(store));
 
     let options = SyncOptions {
-        non_interactive: args.non_interactive,
+        non_interactive: effective_non_interactive,
         force_delete_override: args.force_delete_override,
         confirm_empty_root: args.confirm_empty_root,
         verbose_decisions: args.verbose,
@@ -1075,9 +1100,10 @@ async fn cmd_conflicts_resolve(
     args: ConflictsResolveArgs,
     cancel: CancellationToken,
 ) -> Result<String, CliError> {
-    if args.non_interactive && args.force_delete_override {
+    let effective_non_interactive = args.non_interactive || !io::stdin().is_terminal();
+    if effective_non_interactive && args.force_delete_override {
         return Err(CliError::Usage(
-            "--force-delete-override is interactive-only and cannot be combined with --non-interactive"
+            "--force-delete-override is interactive-only and cannot be used with --non-interactive or non-TTY stdin"
                 .to_owned(),
         ));
     }
@@ -1127,7 +1153,7 @@ async fn cmd_conflicts_resolve(
     };
 
     let mut options = ResolveConflictsOptions::new(selection, args.choose.into());
-    options.non_interactive = args.non_interactive;
+    options.non_interactive = effective_non_interactive;
     options.force_delete_override = args.force_delete_override;
     options.cancel = cancel;
     options.emitter = emitter;
@@ -1588,22 +1614,62 @@ async fn finalize_remote_add(
     config: RemoteConfig,
     secret: Option<(RemoteSecretField, SecretString)>,
 ) -> Result<String, CliError> {
-    // Callers pair each protocol enum with its matching config variant; catch mismatches in
-    // debug builds so the persisted record and secret keys can never diverge.
-    debug_assert_eq!(config.protocol_id(), protocol.as_str());
-
     let resolved = resolve_secret_store(
         state_db_path,
         common.vault.as_deref(),
         common.keyfile.as_deref(),
     )?;
+    finalize_remote_add_with_inserter(
+        state_db_path,
+        common,
+        protocol,
+        config,
+        secret,
+        &resolved,
+        insert_remote_locked,
+    )
+    .await
+}
+
+async fn finalize_remote_add_with_inserter<F>(
+    state_db_path: &Path,
+    common: &RemoteAddCommonArgs,
+    protocol: RemoteProtocol,
+    config: RemoteConfig,
+    secret: Option<(RemoteSecretField, SecretString)>,
+    resolved: &ResolvedSecretStore,
+    insert_fn: F,
+) -> Result<String, CliError>
+where
+    F: FnOnce(&Path, RemoteProfileRecord) -> Result<(), CliError>,
+{
+    // Callers pair each protocol enum with its matching config variant; catch mismatches in
+    // debug builds so the persisted record and secret keys can never diverge.
+    debug_assert_eq!(config.protocol_id(), protocol.as_str());
+
+    // Hold `<state_dir>/remotes.lock` across the duplicate-name check, secret write, and atomic
+    // `remotes.json` insert so concurrent `remote add` calls with the same `--name` can never
+    // clobber each other's secret, and concurrent calls with distinct names never lose updates.
+    let _remotes_lock = acquire_remotes_lock(state_db_path)?;
+    if load_remotes(state_db_path)?
+        .iter()
+        .any(|r| r.name == common.name)
+    {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' already exists; remove it first with `sumsync remote remove {}` or choose a different --name",
+            common.name, common.name
+        )));
+    }
 
     let secret_stored = secret.is_some();
-    if let Some((field, secret)) = secret {
+    let stored_secret_key = if let Some((field, secret)) = secret {
         let key =
             remote_secret_key(protocol, field, &common.name).map_err(CliError::RemoteConfig)?;
         resolved.store.set_secret(&key, secret).await?;
-    }
+        Some(key)
+    } else {
+        None
+    };
 
     let record = RemoteProfileRecord {
         name: common.name.clone(),
@@ -1614,7 +1680,19 @@ async fn finalize_remote_add(
         created_at_ms: current_unix_ms(),
         config,
     };
-    insert_remote(state_db_path, record.clone())?;
+    if let Err(err) = insert_fn(state_db_path, record.clone()) {
+        // Compensating rollback: never leave an orphaned secret behind if persisting
+        // `remotes.json` fails.
+        if let Some(key) = stored_secret_key
+            && let Err(rollback_err) = resolved.store.delete_secret(&key).await
+        {
+            eprintln!(
+                "warning: failed to roll back secret after remotes.json write failure for profile '{}': {rollback_err}",
+                common.name
+            );
+        }
+        return Err(err);
+    }
 
     let report = RemoteAddReport {
         name: record.name.clone(),
@@ -1929,8 +2007,15 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 args.vault.as_deref(),
                 args.keyfile.as_deref(),
             )?;
-            let endpoint =
-                build_sftp_endpoint(state_db_path, &record, None, None, &resolved, None)?;
+            let endpoint = build_sftp_endpoint(
+                state_db_path,
+                &record.name,
+                &record,
+                None,
+                None,
+                &resolved,
+                None,
+            )?;
             // Fails closed (non-zero exit) with the canonical storage error when the root is
             // unreachable, host-key verification fails, or the root is missing.
             endpoint.probe_root().await?;
@@ -1968,7 +2053,8 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
             } else {
                 Arc::new(sumsync_storage::MemorySecretStore::new())
             };
-            let endpoint = build_webdav_endpoint(&record, None, None, store_arc, None)?;
+            let endpoint =
+                build_webdav_endpoint(&record.name, &record, None, None, store_arc, None)?;
             endpoint.probe_root().await?;
             let caps = endpoint.capabilities();
             let probe = RemoteProbeReport {
@@ -1995,7 +2081,8 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 args.keyfile.as_deref(),
             )?;
             ensure_secret_backend_matches(&record, resolved.backend_name)?;
-            let endpoint = build_s3_endpoint(&record, None, None, resolved.store, None)?;
+            let endpoint =
+                build_s3_endpoint(&record.name, &record, None, None, resolved.store, None)?;
             endpoint.probe_root().await?;
             let caps = endpoint.capabilities();
             let probe = RemoteProbeReport {
@@ -2022,7 +2109,8 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 args.keyfile.as_deref(),
             )?;
             ensure_secret_backend_matches(&record, resolved.backend_name)?;
-            let endpoint = build_smb_endpoint(&record, None, None, resolved.store, None)?;
+            let endpoint =
+                build_smb_endpoint(&record.name, &record, None, None, resolved.store, None)?;
             endpoint.probe_root().await?;
             let caps = endpoint.capabilities();
             let probe = RemoteProbeReport {
@@ -2409,6 +2497,7 @@ fn build_single_endpoint(
                 .ok_or_else(|| remote_not_found_error(profile))?;
             let endpoint = build_sftp_endpoint(
                 state_db_path,
+                endpoint_id,
                 &record,
                 root_path.clone(),
                 Some(job),
@@ -2424,6 +2513,7 @@ fn build_single_endpoint(
                 ensure_secret_backend_matches(&record, resolved_store.backend_name)?;
             }
             let endpoint = build_webdav_endpoint(
+                endpoint_id,
                 &record,
                 root_path.clone(),
                 Some(job),
@@ -2437,6 +2527,7 @@ fn build_single_endpoint(
                 .ok_or_else(|| remote_not_found_error(profile))?;
             ensure_secret_backend_matches(&record, resolved_store.backend_name)?;
             let endpoint = build_s3_endpoint(
+                endpoint_id,
                 &record,
                 root_path.clone(),
                 Some(job),
@@ -2450,6 +2541,7 @@ fn build_single_endpoint(
                 .ok_or_else(|| remote_not_found_error(profile))?;
             ensure_secret_backend_matches(&record, resolved_store.backend_name)?;
             let endpoint = build_smb_endpoint(
+                endpoint_id,
                 &record,
                 root_path.clone(),
                 Some(job),
@@ -2469,6 +2561,7 @@ fn build_single_endpoint(
 /// job id + symlink policy for `plan` / `sync` / `conflicts resolve` / `versions`.
 fn build_sftp_endpoint(
     state_db_path: &Path,
+    endpoint_id: &str,
     record: &RemoteProfileRecord,
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
@@ -2528,7 +2621,7 @@ fn build_sftp_endpoint(
         secret_store: resolved_store.store.clone(),
     };
 
-    let mut endpoint = SftpEndpoint::new(record.name.clone(), config)?;
+    let mut endpoint = SftpEndpoint::new(endpoint_id, config)?;
     if let Some(max_concurrency) = max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2539,12 +2632,18 @@ fn build_sftp_endpoint(
     endpoint = endpoint
         .with_job_id(job_id)
         .with_symlink_policy(symlink_policy);
+    if let Some(job) = job
+        && let Some(folder) = job.config.versioning.trash_folder_name()
+    {
+        endpoint = endpoint.with_version_folder(folder);
+    }
     Ok(endpoint)
 }
 
 /// Builds a live [`WebDavEndpoint`] for a persisted `webdav` remote profile record
 /// (`docs/specs/remote.md` §8.2.2, §8.4.2).
 fn build_webdav_endpoint(
+    endpoint_id: &str,
     record: &RemoteProfileRecord,
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
@@ -2566,7 +2665,7 @@ fn build_webdav_endpoint(
         allow_insecure_http: dav_cfg.allow_insecure_http,
         secret_store,
     };
-    let mut endpoint = WebDavEndpoint::new(record.name.clone(), config)?;
+    let mut endpoint = WebDavEndpoint::new(endpoint_id, config)?;
     if let Some(max_concurrency) = max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2583,6 +2682,7 @@ fn build_webdav_endpoint(
 /// Builds a live [`S3Endpoint`] for a persisted `s3` remote profile record
 /// (`docs/specs/remote.md` §8.2.2, §8.4.3).
 fn build_s3_endpoint(
+    endpoint_id: &str,
     record: &RemoteProfileRecord,
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
@@ -2607,7 +2707,7 @@ fn build_s3_endpoint(
         allow_insecure_http: s3_cfg.allow_insecure_http,
         secret_store,
     };
-    let mut endpoint = S3Endpoint::new(record.name.clone(), config)?;
+    let mut endpoint = S3Endpoint::new(endpoint_id, config)?;
     if let Some(max_concurrency) = max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2624,6 +2724,7 @@ fn build_s3_endpoint(
 /// Builds a live [`SmbEndpoint`] for a persisted `smb` remote profile record
 /// (`docs/specs/remote.md` §8.2.2, §8.4.4).
 fn build_smb_endpoint(
+    endpoint_id: &str,
     record: &RemoteProfileRecord,
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
@@ -2649,7 +2750,7 @@ fn build_smb_endpoint(
         require_signing: smb_cfg.require_signing,
         secret_store,
     };
-    let mut endpoint = SmbEndpoint::new(record.name.clone(), config)?;
+    let mut endpoint = SmbEndpoint::new(endpoint_id, config)?;
     if let Some(max_concurrency) = max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2818,5 +2919,247 @@ mod tests {
         assert!(msg.contains(".sumsync.case.*"));
         assert!(msg.contains("resumable upload sessions"));
         assert!(msg.contains("--force"));
+    }
+
+    #[tokio::test]
+    async fn finalize_remote_add_rolls_back_secret_on_insert_failure() {
+        use std::sync::Arc;
+
+        use secrecy::SecretString;
+        use sumsync_remote::RemoteProtocol;
+        use sumsync_remote::common::{RemoteSecretField, remote_secret_key};
+        use sumsync_storage::{MemorySecretStore, SecretStore};
+
+        let root = std::env::temp_dir().join(format!("sumsync-rollback-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let db_path = state_dir.join("state.db");
+
+        let mem_store = Arc::new(MemorySecretStore::new());
+        let resolved = crate::auth_store::ResolvedSecretStore {
+            store: Arc::clone(&mem_store) as Arc<dyn SecretStore>,
+            backend_name: "memory-test",
+        };
+        let common = crate::cli::RemoteAddCommonArgs {
+            name: "rollback-s3".to_owned(),
+            vault: None,
+            keyfile: None,
+            json: false,
+        };
+        let config = crate::remote_store::RemoteConfig::S3(crate::remote_store::S3RemoteConfig {
+            endpoint_url: None,
+            region: "us-east-1".to_owned(),
+            bucket: "my-bucket".to_owned(),
+            base_prefix: None,
+            access_key_id: "AKIAEXAMPLE".to_owned(),
+            path_style: false,
+            allow_insecure_http: false,
+        });
+        let err = super::finalize_remote_add_with_inserter(
+            &db_path,
+            &common,
+            RemoteProtocol::S3,
+            config,
+            Some((
+                RemoteSecretField::SecretAccessKey,
+                SecretString::new("super-secret-value".into()),
+            )),
+            &resolved,
+            |_, _| {
+                Err(CliError::Io(std::io::Error::other(
+                    "simulated remotes.json write failure",
+                )))
+            },
+        )
+        .await
+        .expect_err("failed insert must propagate original error");
+
+        assert!(
+            err.to_string()
+                .contains("simulated remotes.json write failure"),
+            "original error must not be masked by rollback: {err}"
+        );
+        let key = remote_secret_key(
+            RemoteProtocol::S3,
+            RemoteSecretField::SecretAccessKey,
+            "rollback-s3",
+        )
+        .unwrap();
+        assert!(
+            mem_store.get_secret(&key).await.unwrap().is_none(),
+            "secret MUST be rolled back when insert_remote fails"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn remote_endpoint_builders_assign_side_endpoint_id_and_sftp_version_folder() {
+        use std::sync::Arc;
+
+        use sumsync_model::{JobConfig, VersioningPolicy};
+        use sumsync_storage::{MemorySecretStore, SecretStore, StorageEndpoint};
+
+        let root = std::env::temp_dir().join(format!("sumsync-ep-ids-{}", uuid::Uuid::new_v4()));
+        let db_path = root.join("state.db");
+        let secret_store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let resolved = crate::auth_store::ResolvedSecretStore {
+            store: Arc::clone(&secret_store),
+            backend_name: "os-keyring",
+        };
+        let cfg = JobConfig {
+            versioning: VersioningPolicy::MoveToTrashFolder {
+                folder_name: ".my-trash".to_owned(),
+                retention_days: 7,
+            },
+            ..JobConfig::default()
+        };
+        let job = sumsync_state::JobRecord {
+            job_id: "job-123".to_owned(),
+            name: "TwoSubpaths".to_owned(),
+            config: cfg,
+            left_endpoint_json: String::new(),
+            right_endpoint_json: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        let sftp_rec = crate::remote_store::RemoteProfileRecord {
+            name: "shared-nas".to_owned(),
+            protocol: "sftp".to_owned(),
+            secret_backend: "os-keyring".to_owned(),
+            created_at_ms: 0,
+            config: crate::remote_store::RemoteConfig::Sftp(
+                crate::remote_store::SftpRemoteConfig {
+                    host: "nas.local".to_owned(),
+                    port: 22,
+                    username: "u".to_owned(),
+                    base_path: None,
+                    auth_method: crate::remote_store::SftpAuthMethod::SshAgent,
+                    private_key_path: None,
+                    known_hosts_policy: crate::remote_store::KnownHostsPolicy::Strict,
+                    known_hosts_path: None,
+                },
+            ),
+        };
+        let left_sftp = super::build_sftp_endpoint(
+            &db_path,
+            "left",
+            &sftp_rec,
+            None,
+            Some(&job),
+            &resolved,
+            None,
+        )
+        .unwrap();
+        let right_sftp = super::build_sftp_endpoint(
+            &db_path,
+            "right",
+            &sftp_rec,
+            None,
+            Some(&job),
+            &resolved,
+            None,
+        )
+        .unwrap();
+        assert_eq!(left_sftp.id(), "left");
+        assert_eq!(right_sftp.id(), "right");
+        assert!(
+            format!("{left_sftp:?}").contains(".my-trash"),
+            "build_sftp_endpoint must wire .with_version_folder: {left_sftp:?}"
+        );
+
+        let dav_rec = crate::remote_store::RemoteProfileRecord {
+            name: "shared-dav".to_owned(),
+            protocol: "webdav".to_owned(),
+            secret_backend: "os-keyring".to_owned(),
+            created_at_ms: 0,
+            config: crate::remote_store::RemoteConfig::WebDav(
+                crate::remote_store::WebDavRemoteConfig {
+                    endpoint_url: "https://dav.example.com".to_owned(),
+                    username: None,
+                    base_path: None,
+                    allow_insecure_http: false,
+                },
+            ),
+        };
+        assert_eq!(
+            super::build_webdav_endpoint(
+                "left",
+                &dav_rec,
+                None,
+                Some(&job),
+                Arc::clone(&secret_store),
+                None
+            )
+            .unwrap()
+            .id(),
+            "left"
+        );
+        assert_eq!(
+            super::build_webdav_endpoint(
+                "right",
+                &dav_rec,
+                None,
+                Some(&job),
+                Arc::clone(&secret_store),
+                None
+            )
+            .unwrap()
+            .id(),
+            "right"
+        );
+
+        let s3_rec = crate::remote_store::RemoteProfileRecord {
+            name: "shared-s3".to_owned(),
+            protocol: "s3".to_owned(),
+            secret_backend: "os-keyring".to_owned(),
+            created_at_ms: 0,
+            config: crate::remote_store::RemoteConfig::S3(crate::remote_store::S3RemoteConfig {
+                endpoint_url: None,
+                region: "us-east-1".to_owned(),
+                bucket: "b".to_owned(),
+                base_prefix: None,
+                access_key_id: "AKIA".to_owned(),
+                path_style: false,
+                allow_insecure_http: false,
+            }),
+        };
+        assert_eq!(
+            super::build_s3_endpoint(
+                "left",
+                &s3_rec,
+                None,
+                Some(&job),
+                Arc::clone(&secret_store),
+                None
+            )
+            .unwrap()
+            .id(),
+            "left"
+        );
+
+        let smb_rec = crate::remote_store::RemoteProfileRecord {
+            name: "shared-smb".to_owned(),
+            protocol: "smb".to_owned(),
+            secret_backend: "os-keyring".to_owned(),
+            created_at_ms: 0,
+            config: crate::remote_store::RemoteConfig::Smb(crate::remote_store::SmbRemoteConfig {
+                host: "nas.local".to_owned(),
+                port: 445,
+                share: "data".to_owned(),
+                domain: None,
+                username: "u".to_owned(),
+                base_path: None,
+                require_encryption: false,
+                require_signing: true,
+            }),
+        };
+        assert_eq!(
+            super::build_smb_endpoint("right", &smb_rec, None, Some(&job), secret_store, None)
+                .unwrap()
+                .id(),
+            "right"
+        );
     }
 }

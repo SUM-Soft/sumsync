@@ -669,7 +669,9 @@ pub fn classify_remote_failure(
             )),
         },
         RemoteFailureKind::Throttled => StorageError::Throttled {
-            retry_after_secs: retry_after_secs.unwrap_or(DEFAULT_THROTTLE_RETRY_AFTER_SECS),
+            retry_after_secs: retry_after_secs
+                .unwrap_or(DEFAULT_THROTTLE_RETRY_AFTER_SECS)
+                .min(MAX_RETRY_AFTER_CAP.as_secs()),
         },
         RemoteFailureKind::Transient => StorageError::Transient(detail),
         RemoteFailureKind::InvalidConfig => StorageError::Permanent(detail),
@@ -821,6 +823,15 @@ pub fn validate_remote_endpoint_url(
     if rest.contains('\\') {
         return Err(reject("must use '/' path separators (not '\\')".to_owned()));
     }
+    if let Some((_, raw_path)) = rest.split_once('/') {
+        for segment in raw_path.split('/') {
+            if segment == "." || segment == ".." {
+                return Err(reject(format!(
+                    "must not contain traversal segment '{segment}'"
+                )));
+            }
+        }
+    }
 
     // Strip an optional `:port` (only when it parses as a port), then IPv6 brackets, for the
     // loopback check. The authority is guaranteed credential-free at this point.
@@ -884,6 +895,15 @@ pub fn validate_remote_base_path(path: &str) -> Result<(), RemoteConfigError> {
             if segment == "." || segment == ".." {
                 return Err(reject(format!(
                     "must not contain traversal segment '{segment}'"
+                )));
+            }
+            if segment == DEFAULT_VERSIONS_FOLDER
+                || SYSTEM_TEMP_PREFIXES
+                    .iter()
+                    .any(|prefix| segment.starts_with(*prefix))
+            {
+                return Err(reject(format!(
+                    "must not target reserved SumSync system path segment '{segment}'"
                 )));
             }
         }
@@ -1609,6 +1629,11 @@ mod tests {
         assert!(validate_remote_endpoint_url("https://user:pass@dav.example.com", false).is_err());
         assert!(validate_remote_endpoint_url("https://dav.example.com?q=1", false).is_err());
         assert!(validate_remote_endpoint_url("https://dav.example.com#f", false).is_err());
+        assert!(validate_remote_endpoint_url("https://dav.example.com/./dav", false).is_err());
+        assert!(
+            validate_remote_endpoint_url("https://dav.example.com/dav/../admin", false).is_err()
+        );
+        assert!(validate_remote_endpoint_url("https://dav.example.com/..", false).is_err());
     }
 
     #[test]
@@ -1626,5 +1651,34 @@ mod tests {
         assert!(validate_remote_base_path("a\\b").is_err());
         assert!(validate_remote_base_path("a\0b").is_err());
         assert!(validate_remote_base_path("a\nb").is_err());
+        assert!(validate_remote_base_path("/data/.sumsync-versions").is_err());
+        assert!(validate_remote_base_path(".sumsync-versions").is_err());
+        assert!(validate_remote_base_path("/data/.sumsync.tmp.12345678.op").is_err());
+        assert!(validate_remote_base_path("/data/.sumsync.case.abc").is_err());
+        assert!(validate_remote_base_path("/data/.sumsync.swap.abc").is_err());
+    }
+
+    #[test]
+    fn classify_remote_failure_caps_retry_after_secs() {
+        let err = classify_remote_failure(
+            RemoteFailureKind::Throttled,
+            "too many requests",
+            None,
+            Some(999_999),
+        );
+        assert!(matches!(
+            err,
+            StorageError::Throttled {
+                retry_after_secs
+            } if retry_after_secs == MAX_RETRY_AFTER_CAP.as_secs()
+        ));
+
+        let err_default = classify_remote_failure(RemoteFailureKind::Throttled, "429", None, None);
+        assert!(matches!(
+            err_default,
+            StorageError::Throttled {
+                retry_after_secs
+            } if retry_after_secs == DEFAULT_THROTTLE_RETRY_AFTER_SECS
+        ));
     }
 }

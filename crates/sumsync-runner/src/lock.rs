@@ -399,22 +399,22 @@ fn spawn_heartbeat_with_fn<F>(
     monitor: LeaseMonitor,
     stop: CancellationToken,
     emitter: EventEmitter,
-    mut heartbeat_fn: F,
+    heartbeat_fn: F,
 ) -> JoinHandle<()>
 where
-    F: FnMut(i64) -> Result<(), StateError> + Send + 'static,
+    F: Fn(i64) -> Result<(), StateError> + Send + Sync + 'static,
 {
     let lease_ttl_ms = monitor.lease().lease_ttl_ms.max(1);
     let interval =
         Duration::from_millis(u64::try_from((lease_ttl_ms / 3).max(10)).unwrap_or(10_000));
     let ttl = Duration::from_millis(u64::try_from(lease_ttl_ms).unwrap_or(30_000));
+    let heartbeat_fn = Arc::new(heartbeat_fn);
 
     tokio::spawn(async move {
         let mut last_refresh = Instant::now();
         let mut next_tick = last_refresh + interval;
         loop {
-            let deadline = last_refresh + ttl;
-            let wake_at = next_tick.min(deadline);
+            let wake_at = next_tick.min(last_refresh + ttl);
             tokio::select! {
                 () = stop.cancelled() => break,
                 () = tokio::time::sleep_until(wake_at) => {
@@ -422,56 +422,147 @@ where
                         break;
                     }
                     let attempt_started = Instant::now();
-                    let now_ms = current_unix_ms();
-                    match heartbeat_fn(now_ms) {
-                        Ok(()) => {
-                            last_refresh = attempt_started;
-                            next_tick = Instant::now() + interval;
-                        }
-                        Err(StateError::LeaseLost { job_id, fencing_token }) => {
-                            if stop.is_cancelled() {
-                                break;
-                            }
-                            monitor.mark_lost(job_id, fencing_token, &emitter);
-                            break;
-                        }
-                        Err(err) => {
-                            if stop.is_cancelled() {
-                                break;
-                            }
-                            let elapsed = last_refresh.elapsed();
-                            let lease = monitor.lease();
-                            if elapsed >= ttl {
-                                tracing::error!(
-                                    job_id = %lease.job_id,
-                                    fencing_token = lease.fencing_token,
-                                    elapsed_ms = elapsed.as_millis(),
-                                    lease_ttl_ms = lease.lease_ttl_ms,
-                                    error = %err,
-                                    "persistent transient lease heartbeat errors exceeded lease_ttl_ms; self-fencing"
-                                );
-                                monitor.mark_lost(
-                                    lease.job_id.clone(),
-                                    lease.fencing_token,
-                                    &emitter,
-                                );
-                                break;
-                            }
-                            tracing::warn!(
-                                job_id = %lease.job_id,
-                                fencing_token = lease.fencing_token,
-                                elapsed_ms = elapsed.as_millis(),
-                                lease_ttl_ms = lease.lease_ttl_ms,
-                                error = %err,
-                                "transient lease heartbeat error"
-                            );
-                            next_tick = Instant::now() + interval;
-                        }
+                    let stall_elapsed = attempt_started.saturating_duration_since(last_refresh);
+                    if stall_elapsed >= ttl {
+                        self_fence_heartbeat(
+                            &monitor,
+                            &emitter,
+                            stall_elapsed,
+                            "lease heartbeat scheduling stall exceeded lease_ttl_ms; self-fencing",
+                        );
+                        break;
                     }
+
+                    let remaining = ttl.saturating_sub(stall_elapsed);
+                    let now_ms = current_unix_ms();
+                    let hb_fn = Arc::clone(&heartbeat_fn);
+                    let mut blocking_task = tokio::task::spawn_blocking(move || hb_fn(now_ms));
+
+                    let timed_res = tokio::select! {
+                        () = stop.cancelled() => break,
+                        res = tokio::time::timeout(remaining, &mut blocking_task) => res,
+                    };
+                    if stop.is_cancelled() {
+                        break;
+                    }
+                    if !handle_heartbeat_result(
+                        timed_res,
+                        &monitor,
+                        &emitter,
+                        &mut last_refresh,
+                        attempt_started,
+                        remaining,
+                        ttl,
+                    ) {
+                        break;
+                    }
+                    next_tick = Instant::now() + interval;
                 }
             }
         }
     })
+}
+
+fn self_fence_heartbeat(
+    monitor: &LeaseMonitor,
+    emitter: &EventEmitter,
+    elapsed: Duration,
+    msg: &'static str,
+) {
+    let lease = monitor.lease();
+    tracing::error!(
+        job_id = %lease.job_id,
+        fencing_token = lease.fencing_token,
+        elapsed_ms = elapsed.as_millis(),
+        lease_ttl_ms = lease.lease_ttl_ms,
+        "{msg}"
+    );
+    monitor.mark_lost(lease.job_id.clone(), lease.fencing_token, emitter);
+}
+
+fn handle_heartbeat_result(
+    timed_res: Result<
+        Result<Result<(), StateError>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    monitor: &LeaseMonitor,
+    emitter: &EventEmitter,
+    last_refresh: &mut Instant,
+    attempt_started: Instant,
+    remaining: Duration,
+    ttl: Duration,
+) -> bool {
+    match timed_res {
+        Ok(Ok(Ok(()))) => {
+            let elapsed_after = Instant::now().saturating_duration_since(*last_refresh);
+            if elapsed_after >= ttl {
+                self_fence_heartbeat(
+                    monitor,
+                    emitter,
+                    elapsed_after,
+                    "lease heartbeat succeeded only after lease_ttl_ms elapsed; self-fencing",
+                );
+                return false;
+            }
+            *last_refresh = attempt_started;
+            true
+        }
+        Ok(Ok(Err(StateError::LeaseLost {
+            job_id,
+            fencing_token,
+        }))) => {
+            monitor.mark_lost(job_id, fencing_token, emitter);
+            false
+        }
+        Ok(Ok(Err(err))) => {
+            let elapsed = last_refresh.elapsed();
+            let lease = monitor.lease();
+            if elapsed >= ttl {
+                tracing::error!(
+                    job_id = %lease.job_id,
+                    fencing_token = lease.fencing_token,
+                    elapsed_ms = elapsed.as_millis(),
+                    lease_ttl_ms = lease.lease_ttl_ms,
+                    error = %err,
+                    "persistent transient lease heartbeat errors exceeded lease_ttl_ms; self-fencing"
+                );
+                monitor.mark_lost(lease.job_id.clone(), lease.fencing_token, emitter);
+                return false;
+            }
+            tracing::warn!(
+                job_id = %lease.job_id,
+                fencing_token = lease.fencing_token,
+                elapsed_ms = elapsed.as_millis(),
+                lease_ttl_ms = lease.lease_ttl_ms,
+                error = %err,
+                "transient lease heartbeat error"
+            );
+            true
+        }
+        Ok(Err(join_err)) => {
+            let lease = monitor.lease();
+            tracing::error!(
+                job_id = %lease.job_id,
+                fencing_token = lease.fencing_token,
+                error = %join_err,
+                "lease heartbeat blocking task failed; self-fencing"
+            );
+            monitor.mark_lost(lease.job_id.clone(), lease.fencing_token, emitter);
+            false
+        }
+        Err(_timeout) => {
+            let lease = monitor.lease();
+            tracing::error!(
+                job_id = %lease.job_id,
+                fencing_token = lease.fencing_token,
+                lease_ttl_ms = lease.lease_ttl_ms,
+                remaining_ms = remaining.as_millis(),
+                "lease heartbeat timed out waiting for SQLite; self-fencing"
+            );
+            monitor.mark_lost(lease.job_id.clone(), lease.fencing_token, emitter);
+            false
+        }
+    }
 }
 
 fn resolve_locks_dir(
@@ -692,6 +783,106 @@ mod tests {
                 ev,
                 ExecutionEvent::LeaseLost {
                     fencing_token: 9,
+                    ..
+                }
+            ) {
+                lease_lost_events += 1;
+            }
+        }
+        assert_eq!(lease_lost_events, 1);
+    }
+
+    #[tokio::test]
+    async fn blocking_heartbeat_exceeding_ttl_self_fences_within_ttl() {
+        let lease = JobLease {
+            job_id: "job-blocking".to_owned(),
+            owner_id: "host:1:owner".to_owned(),
+            fencing_token: 11,
+            acquired_at_ms: 1_000,
+            lease_ttl_ms: 90,
+        };
+        let cancel = CancellationToken::new();
+        let monitor = LeaseMonitor::new(lease, cancel.clone());
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emitter = EventEmitter::from_channel(tx);
+
+        let started = Instant::now();
+        let handle = spawn_heartbeat_with_fn(monitor.clone(), stop.clone(), emitter, |_| {
+            std::thread::sleep(Duration::from_millis(250));
+            Ok(())
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("heartbeat blocking longer than lease_ttl_ms must self-fence");
+        let elapsed = started.elapsed();
+        handle.await.unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "heartbeat must self-fence promptly at TTL instead of waiting for blocked DB call: elapsed={elapsed:?}"
+        );
+        assert_eq!(monitor.lost_lease(), Some(("job-blocking".to_owned(), 11)));
+        let mut lease_lost_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                ExecutionEvent::LeaseLost {
+                    fencing_token: 11,
+                    ..
+                }
+            ) {
+                lease_lost_events += 1;
+            }
+        }
+        assert_eq!(lease_lost_events, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scheduling_stall_exceeding_ttl_before_ok_self_fences() {
+        let lease = JobLease {
+            job_id: "job-stall".to_owned(),
+            owner_id: "host:1:owner".to_owned(),
+            fencing_token: 12,
+            acquired_at_ms: 1_000,
+            lease_ttl_ms: 90,
+        };
+        let cancel = CancellationToken::new();
+        let monitor = LeaseMonitor::new(lease, cancel.clone());
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emitter = EventEmitter::from_channel(tx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+
+        let handle = spawn_heartbeat_with_fn(monitor.clone(), stop.clone(), emitter, move |_| {
+            calls_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        });
+
+        // Let the heartbeat task run its initial poll (`last_refresh = Instant::now()` + sleep_until).
+        tokio::task::yield_now().await;
+        // Simulate a real scheduling stall longer than `lease_ttl_ms` (90ms) on the runtime thread.
+        std::thread::sleep(Duration::from_millis(130));
+        handle.await.unwrap();
+
+        assert!(
+            cancel.is_cancelled(),
+            "scheduling stall >= lease_ttl_ms must self-fence even when heartbeat_fn returns Ok(())"
+        );
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "stalled heartbeat past TTL should self-fence without calling DB"
+        );
+        assert_eq!(monitor.lost_lease(), Some(("job-stall".to_owned(), 12)));
+        let mut lease_lost_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                ExecutionEvent::LeaseLost {
+                    fencing_token: 12,
                     ..
                 }
             ) {

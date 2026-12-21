@@ -372,9 +372,26 @@ async fn i4_non_atomic_webdav_blocks_overwrite_without_versioning_and_recovers_c
             .expect("insert Case C journal entry");
     }
 
-    // Authorize non-atomic overwrite via versioning + explicit opt-in.
+    // Authorize non-atomic overwrite via versioning + explicit opt-in (persisted in SQLite).
+    // Clear the simulated dead seed lease first (the interrupted `in_progress` row remains).
     let mut job_v = job.clone();
     job_v.config = job_config(VersioningPolicy::default(), true);
+    {
+        let mut guard = store.lock().unwrap();
+        let _ = guard
+            .clear_stale_lease(&job_v.job_id, case_c_started_ms + 1_000, true)
+            .unwrap();
+        guard
+            .update_job(
+                &job_v.job_id,
+                &job_v.name,
+                &job_v.config,
+                &job_v.left_endpoint_json,
+                &job_v.right_endpoint_json,
+                case_c_started_ms + 1_000,
+            )
+            .unwrap();
+    }
     let recovered = sync_job_with_endpoints(
         Arc::clone(&store),
         &job_v,

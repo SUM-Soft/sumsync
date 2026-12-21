@@ -174,8 +174,24 @@ pub fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        if dir.exists() {
-            return Ok(());
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to use symlinked directory '{}'", dir.display()),
+                    ));
+                }
+                if meta.is_dir() {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "target directory path exists and is not a directory",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         fs::DirBuilder::new()
             .recursive(true)
@@ -242,14 +258,31 @@ pub fn open_owner_only_lock_file(path: &Path) -> io::Result<(File, bool)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let existed = path.exists();
+        let existed = fs::symlink_metadata(path).is_ok();
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(path)?;
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to follow symlink at '{}'", path.display()),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected regular file for lock, found directory or special file",
+            ));
+        }
         Ok((file, existed))
     }
 
@@ -263,6 +296,98 @@ pub fn open_owner_only_lock_file(path: &Path) -> io::Result<(File, bool)> {
             .write(true)
             .open(path)?;
         Ok((file, existed))
+    }
+}
+
+/// Opens an existing regular file for reading without following symlinks or reparse points
+/// (`O_NOFOLLOW` on Unix; `FILE_FLAG_OPEN_REPARSE_POINT` + handle verification on Windows).
+pub fn open_no_follow_regular_file_read(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        crate::win_dacl::open_no_follow_regular_file_read(path)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to follow symlink at '{}'", path.display()),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected regular file, found directory or special file",
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to follow symlink at '{}'", path.display()),
+            ));
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected regular file, found directory or special file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Checks whether `dir` exists as a symlink or Windows reparse point (returning
+/// [`io::ErrorKind::PermissionDenied`] if so). Returns `Ok(true)` if `dir` is a real directory,
+/// `Ok(false)` if `dir` does not exist, or an error otherwise.
+pub fn check_not_symlink_or_reparse_dir(dir: &Path) -> io::Result<bool> {
+    if dir.as_os_str().is_empty() {
+        return Ok(true);
+    }
+
+    #[cfg(windows)]
+    {
+        crate::win_dacl::check_not_symlink_or_reparse_dir(dir)
+    }
+
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to use symlinked directory '{}'", dir.display()),
+                    ));
+                }
+                if meta.is_dir() {
+                    Ok(true)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "target directory path exists and is not a directory",
+                    ))
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 

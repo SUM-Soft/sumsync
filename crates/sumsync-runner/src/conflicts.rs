@@ -338,7 +338,6 @@ async fn resolve_endpoints_inner(
     let exec_result = run_conflict_resolution_under_lease(
         &store,
         &monitor,
-        job,
         left,
         right,
         local_roots,
@@ -376,7 +375,6 @@ async fn resolve_endpoints_inner(
 async fn run_conflict_resolution_under_lease(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
-    job: &JobRecord,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
     local_roots: (Option<PathBuf>, Option<PathBuf>),
@@ -390,6 +388,18 @@ async fn run_conflict_resolution_under_lease(
     if options.cancel.is_cancelled() {
         return Err(RunnerError::Cancelled);
     }
+
+    // Re-read the persisted JobRecord immediately under lock so any concurrent `job update`
+    // (e.g., tightening SafetyPolicy, filters, conflict/verify policy) that committed before
+    // `FencedJobLock::acquire` is strictly enforced (Invariant I12).
+    let refreshed_job = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get_job(&lease.job_id)
+            .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?
+            .ok_or_else(|| RunnerError::JobNotFound(lease.job_id.clone()))?
+    };
+    let job = &refreshed_job;
 
     // Probe both endpoints before Startup Reconciliation so reconciliation observes dynamic
     // protocol capabilities (`supports_atomic_rename`, `case_folding`, etc.) rather than

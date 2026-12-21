@@ -11,13 +11,16 @@
 //! active `SecretStore` under versioned keys
 //! (`sumsync:remote:<proto>:<field>:v1:<name>`, see `sumsync_remote::common::remote_secret_key`).
 
-use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use sumsync_remote::RemoteProtocol;
-use sumsync_state::permissions::{create_new_owner_only_file_handle, ensure_owner_only_dir};
+use sumsync_state::permissions::{
+    check_not_symlink_or_reparse_dir, create_new_owner_only_file_handle, ensure_owner_only_dir,
+    open_no_follow_regular_file_read, open_owner_only_lock_file, restrict_open_file_permissions,
+};
 use uuid::Uuid;
 
 use crate::auth_store::state_dir_for_db;
@@ -25,6 +28,9 @@ use crate::commands::CliError;
 
 /// Filename of the non-secret remote profile registry inside the state directory.
 pub const REMOTES_FILENAME: &str = "remotes.json";
+
+/// Filename of the exclusive OS lockfile serializing `remotes.json` read-modify-write sequences.
+pub const REMOTES_LOCK_FILENAME: &str = "remotes.lock";
 
 /// Default SFTP port (`docs/specs/remote.md` §8.2.2).
 pub const DEFAULT_SFTP_PORT: u16 = 22;
@@ -280,25 +286,49 @@ pub fn remotes_registry_path(state_db_path: &Path) -> PathBuf {
     state_dir_for_db(state_db_path).join(REMOTES_FILENAME)
 }
 
+/// Acquires the exclusive OS lockfile (`<state_dir>/remotes.lock`) serializing `remotes.json`
+/// read-modify-write operations and duplicate-name checks across processes and threads.
+pub fn acquire_remotes_lock(state_db_path: &Path) -> Result<File, CliError> {
+    let state_dir = state_dir_for_db(state_db_path);
+    ensure_owner_only_dir(&state_dir)?;
+    let lock_path = state_dir.join(REMOTES_LOCK_FILENAME);
+    let (file, existed) = open_owner_only_lock_file(&lock_path)?;
+    file.lock()?;
+    if existed || cfg!(unix) {
+        restrict_open_file_permissions(&file)?;
+    }
+    Ok(file)
+}
+
 /// Loads all non-secret remote profile records from `<state_dir>/remotes.json`.
+///
+/// Opens `remotes.json` directly without following symlinks or reparse points (`O_NOFOLLOW` on
+/// Unix; `FILE_FLAG_OPEN_REPARSE_POINT` + handle verification on Windows) to eliminate any
+/// `lstat` -> read TOCTOU window.
 pub fn load_remotes(state_db_path: &Path) -> Result<Vec<RemoteProfileRecord>, CliError> {
-    let path = remotes_registry_path(state_db_path);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(CliError::Io(err)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(CliError::Io(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "refusing to read symlinked remotes registry at '{}'",
-                path.display()
-            ),
-        )));
+    let state_dir = state_dir_for_db(state_db_path);
+    if !check_not_symlink_or_reparse_dir(&state_dir)? {
+        return Ok(Vec::new());
     }
 
-    let raw = fs::read_to_string(&path)?;
+    let path = state_dir.join(REMOTES_FILENAME);
+    let mut file = match open_no_follow_regular_file_read(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err(CliError::Io(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to read symlinked or inaccessible remotes registry at '{}': {err}",
+                    path.display()
+                ),
+            )));
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
     let file: RemotesRegistryFile = serde_json::from_str(&raw)?;
     if file.version != REGISTRY_FORMAT_VERSION {
         return Err(CliError::Usage(format!(
@@ -310,13 +340,29 @@ pub fn load_remotes(state_db_path: &Path) -> Result<Vec<RemoteProfileRecord>, Cl
     Ok(file.remotes)
 }
 
-/// Inserts a new remote profile record atomically in `<state_dir>/remotes.json`.
+/// Inserts a new remote profile record atomically in `<state_dir>/remotes.json` while holding
+/// the exclusive `<state_dir>/remotes.lock` OS lockfile.
 ///
 /// Profile names are unique across protocols (so `remote show/remove/test <name>` is
-/// unambiguous); callers MUST verify no record with the same name exists first via
-/// [`find_remote`].
+/// unambiguous); duplicate names are rejected under the lock.
+#[cfg(test)]
 pub fn insert_remote(state_db_path: &Path, entry: RemoteProfileRecord) -> Result<(), CliError> {
+    let _lock = acquire_remotes_lock(state_db_path)?;
+    insert_remote_locked(state_db_path, entry)
+}
+
+/// Inserts a new remote profile record while the caller ALREADY holds [`acquire_remotes_lock`].
+pub(crate) fn insert_remote_locked(
+    state_db_path: &Path,
+    entry: RemoteProfileRecord,
+) -> Result<(), CliError> {
     let mut remotes = load_remotes(state_db_path)?;
+    if remotes.iter().any(|r| r.name == entry.name) {
+        return Err(CliError::Usage(format!(
+            "remote profile '{}' already exists; remove it first with `sumsync remote remove {}` or choose a different --name",
+            entry.name, entry.name
+        )));
+    }
     remotes.push(entry);
     remotes.sort_by(|a, b| a.name.cmp(&b.name));
     save_remotes_atomic(state_db_path, &remotes)
@@ -332,10 +378,12 @@ pub fn find_remote(
         .find(|record| record.name == name))
 }
 
-/// Removes a remote profile record atomically from `<state_dir>/remotes.json`.
+/// Removes a remote profile record atomically from `<state_dir>/remotes.json` while holding
+/// the exclusive `<state_dir>/remotes.lock` OS lockfile.
 ///
 /// Returns `true` if a record was removed, or `false` if no matching record existed.
 pub fn remove_remote(state_db_path: &Path, name: &str) -> Result<bool, CliError> {
+    let _lock = acquire_remotes_lock(state_db_path)?;
     let mut remotes = load_remotes(state_db_path)?;
     let before = remotes.len();
     remotes.retain(|record| record.name != name);
@@ -390,6 +438,12 @@ fn save_remotes_atomic(
     if let Err(err) = fs::rename(&temp_path, &target) {
         let _ = fs::remove_file(&temp_path);
         return Err(CliError::Io(err));
+    }
+
+    #[cfg(unix)]
+    {
+        let dir_handle = fs::File::open(&state_dir)?;
+        dir_handle.sync_all()?;
     }
 
     Ok(())
@@ -451,5 +505,131 @@ mod tests {
         let mut json2 = serde_json::to_value(sample_record("x", "sftp")).unwrap();
         json2["protocol"] = serde_json::Value::from("smb");
         assert!(serde_json::from_value::<RemoteProfileRecord>(json2).is_err());
+    }
+
+    #[test]
+    fn concurrent_insert_remote_preserves_distinct_and_rejects_duplicate_names() {
+        let dir = std::env::temp_dir().join(format!("sumsync-remote-lock-{}", Uuid::new_v4()));
+        let db_path = dir.join("state.db");
+
+        // Distinct names written concurrently must ALL survive.
+        let count = 12usize;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..count)
+                .map(|idx| {
+                    let db = db_path.clone();
+                    s.spawn(move || {
+                        insert_remote(&db, sample_record(&format!("nas-{idx:02}"), "sftp"))
+                            .expect("distinct concurrent insert_remote must succeed");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let loaded = load_remotes(&db_path).unwrap();
+        assert_eq!(loaded.len(), count);
+
+        // Duplicate name inserts run concurrently: EXACTLY ONE succeeds, rest fail closed.
+        let dup_results: Vec<bool> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let db = db_path.clone();
+                    s.spawn(move || insert_remote(&db, sample_record("dup-nas", "sftp")).is_ok())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(dup_results.iter().filter(|ok| **ok).count(), 1);
+        let final_loaded = load_remotes(&db_path).unwrap();
+        assert_eq!(
+            final_loaded.iter().filter(|r| r.name == "dup-nas").count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_remotes_rejects_truncated_or_corrupted_json() {
+        let dir = std::env::temp_dir().join(format!("sumsync-remote-corrupt-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        fs::write(
+            dir.join(REMOTES_FILENAME),
+            b"{\"version\":1,\"remotes\":[{\"name\":\"a",
+        )
+        .unwrap();
+
+        assert!(load_remotes(&db_path).is_err());
+        assert!(insert_remote(&db_path, sample_record("b", "sftp")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_remotes_json_and_state_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("sumsync-remote-sym-{}", Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let real_dir = root.join("real");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        // Symlinked `remotes.json` must fail closed on read and insert.
+        let decoy = real_dir.join("decoy.json");
+        fs::write(&decoy, r#"{"version":1,"remotes":[]}"#).unwrap();
+        symlink(&decoy, state_dir.join(REMOTES_FILENAME)).unwrap();
+        let db_path = state_dir.join("state.db");
+        assert!(load_remotes(&db_path).is_err());
+        assert!(insert_remote(&db_path, sample_record("x", "sftp")).is_err());
+
+        // Symlinked `state_dir` must fail closed on read and insert.
+        let linked_state = root.join("linked-state");
+        symlink(&real_dir, &linked_state).unwrap();
+        let linked_db = linked_state.join("state.db");
+        assert!(load_remotes(&linked_db).is_err());
+        assert!(insert_remote(&linked_db, sample_record("x", "sftp")).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_state_dir_on_windows() {
+        let root = std::env::temp_dir().join(format!("sumsync-remote-junc-{}", Uuid::new_v4()));
+        let real_dir = root.join("real");
+        let junction_dir = root.join("junction-state");
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let db_path = junction_dir.join("state.db");
+        let err_load = load_remotes(&db_path).expect_err("junction state_dir must fail on load");
+        assert!(
+            err_load.to_string().contains("reparse") || err_load.to_string().contains("symlink")
+        );
+        let err_insert = insert_remote(&db_path, sample_record("x", "sftp"))
+            .expect_err("junction state_dir must fail on insert");
+        assert!(
+            err_insert.to_string().contains("reparse")
+                || err_insert.to_string().contains("symlink")
+        );
+
+        let _ = fs::remove_dir(&junction_dir);
+        let _ = fs::remove_dir_all(&root);
     }
 }

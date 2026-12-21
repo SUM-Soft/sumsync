@@ -3611,6 +3611,7 @@ async fn regression_c4_b1_swap_leg2_failure_rolls_back_evacuated_swap_entry() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn regression_c5_b1_record_baseline_only_does_not_inherit_stale_baseline_hash() {
     let left = Arc::new(MemoryEndpoint::new(
         "left",
@@ -3662,6 +3663,18 @@ async fn regression_c5_b1_record_baseline_only_does_not_inherit_stale_baseline_h
         .unwrap();
     let mut job_time_size = job.clone();
     job_time_size.config.compare_method = CompareMethod::TimeAndSize;
+    store
+        .lock()
+        .unwrap()
+        .update_job(
+            &job_time_size.job_id,
+            &job_time_size.name,
+            &job_time_size.config,
+            &job_time_size.left_endpoint_json,
+            &job_time_size.right_endpoint_json,
+            1_700_000_005_000,
+        )
+        .unwrap();
 
     let r2 = sync_endpoints(
         Arc::clone(&store),
@@ -3690,6 +3703,18 @@ async fn regression_c5_b1_record_baseline_only_does_not_inherit_stale_baseline_h
 
     // 3. Switch back to HashIfAvailable and edit Left back to "AAAAAAAAAA" while Right stays
     //    "BBBBBBBBBB". Runner MUST detect Left changed and propagate it (no silent divergence!).
+    store
+        .lock()
+        .unwrap()
+        .update_job(
+            &job.job_id,
+            &job.name,
+            &job.config,
+            &job.left_endpoint_json,
+            &job.right_endpoint_json,
+            1_700_000_010_000,
+        )
+        .unwrap();
     left.seed_file(&f, b"AAAAAAAAAA".as_slice(), 1_700_000_010_000)
         .unwrap();
     let r3 = sync_endpoints(
@@ -4070,5 +4095,73 @@ async fn version_retention_cleanup_is_skipped_on_failed_run() {
     assert!(
         !old_file.exists(),
         "expired version bucket must be pruned after a clean Completed run"
+    );
+}
+
+#[tokio::test]
+async fn sync_reloads_job_safety_policy_after_acquiring_fenced_lock() {
+    let ws = TempWorkspace::new("reload-job-under-lock");
+    let store = ws.open_store();
+
+    // Create a Mirror job with permissive delete limit initially (`max_delete_count: None`).
+    let initial_cfg = JobConfig {
+        mode: SyncMode::Mirror,
+        safety: SafetyPolicy {
+            max_delete_count: None,
+            ..SafetyPolicy::default()
+        },
+        ..JobConfig::default()
+    };
+    let job = ws.create_local_job(&store, "reload-job", initial_cfg);
+
+    // Seed an anchor file and an extraneous file on Right that Mirror would delete.
+    write_file(&ws.left, "keep.txt", b"keep");
+    write_file(&ws.right, "keep.txt", b"keep");
+    write_file(&ws.right, "extra.txt", b"extra");
+
+    // Simulate a concurrent `job update` committing `max_delete_count: Some(0)` AFTER the caller
+    // loaded the stale `JobRecord` (`job`) and BEFORE `sync_endpoints` acquires `FencedJobLock`.
+    let mut tightened_cfg = job.config.clone();
+    tightened_cfg.safety.max_delete_count = Some(0);
+    {
+        let mut guard = store.lock().unwrap();
+        guard
+            .update_job(
+                &job.job_id,
+                &job.name,
+                &tightened_cfg,
+                &job.left_endpoint_json,
+                &job.right_endpoint_json,
+                1_700_000_010_000,
+            )
+            .unwrap();
+    }
+
+    let left = Arc::new(sumsync_storage::LocalEndpoint::new("left", &ws.left).unwrap());
+    let right = Arc::new(sumsync_storage::LocalEndpoint::new("right", &ws.right).unwrap());
+
+    // Pass the STALE pre-update `job` handle: `run_under_lease` MUST reload from SQLite and block
+    // the delete with `DeleteThresholdExceeded`!
+    let err = sumsync_runner::sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        left,
+        right,
+        SyncOptions::default(),
+    )
+    .await
+    .expect_err("tightened max_delete_count committed before lock acquire must block sync");
+
+    assert!(
+        matches!(
+            err,
+            RunnerError::SafetyBlocked { ref violations, .. }
+                if violations.iter().any(|v| matches!(v, SafetyViolation::DeleteThresholdExceeded { max_count: Some(0), .. }))
+        ),
+        "expected DeleteThresholdExceeded(max_count=Some(0)), got {err:?}"
+    );
+    assert!(
+        ws.right.join("extra.txt").exists(),
+        "extraneous file must NOT be deleted when reloaded SafetyPolicy blocks it"
     );
 }

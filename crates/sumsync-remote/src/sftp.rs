@@ -120,6 +120,7 @@ pub struct SftpEndpoint {
     pub(crate) spec: Arc<SessionSpec>,
     pub(crate) pool: SftpPool,
     pub(crate) job8: String,
+    pub(crate) version_folder: String,
     pub(crate) symlink_policy: SymlinkPolicy,
     pub(crate) base_path: Option<String>,
     pub(crate) root_path: Option<RelPath>,
@@ -133,6 +134,7 @@ impl fmt::Debug for SftpEndpoint {
         f.debug_struct("SftpEndpoint")
             .field("id", &self.id)
             .field("job8", &self.job8)
+            .field("version_folder", &self.version_folder)
             .field("symlink_policy", &self.symlink_policy)
             .field("base_path", &self.base_path)
             .field("root_path", &self.root_path)
@@ -226,6 +228,7 @@ impl SftpEndpoint {
             spec,
             pool,
             job8: job_prefix("default0"),
+            version_folder: sumsync_model::policy::DEFAULT_VERSIONS_FOLDER.to_owned(),
             symlink_policy: SymlinkPolicy::Skip,
             base_path,
             root_path: config.root_path,
@@ -243,6 +246,17 @@ impl SftpEndpoint {
     #[must_use]
     pub fn with_job_id(mut self, job_id: &str) -> Self {
         self.job8 = job_prefix(job_id);
+        self
+    }
+
+    /// Sets the version folder name skipped during `scan()` and temp cleanup
+    /// (defaults to `.sumsync-versions`).
+    #[must_use]
+    pub fn with_version_folder(mut self, folder: impl Into<String>) -> Self {
+        let folder = folder.into();
+        if !folder.is_empty() {
+            self.version_folder = folder;
+        }
         self
     }
 
@@ -841,5 +855,13 @@ mod tests {
             "moving into the NFD directory must re-home under the real (NFD) wire parent"
         );
         assert!(endpoint.raw_rel_override(&src_dir).is_none());
+    }
+
+    #[test]
+    fn with_version_folder_updates_configured_folder() {
+        let endpoint = unit_endpoint().with_version_folder(".custom-trash");
+        assert_eq!(endpoint.version_folder, ".custom-trash");
+        let unchanged = endpoint.with_version_folder("");
+        assert_eq!(unchanged.version_folder, ".custom-trash");
     }
 }

@@ -544,9 +544,22 @@ async fn removing_an_exclude_immediately_sees_previously_excluded_remote_files()
         );
     }
 
-    // Run 2: same job with the exclude removed, driven by an incremental delta scan.
+    // Run 2: same job with the exclude removed (persisted via update_job), driven by an
+    // incremental delta scan.
     let mut unfiltered = h.job.clone();
     unfiltered.config.filters = FilterRules::default();
+    h.store
+        .lock()
+        .unwrap()
+        .update_job(
+            &unfiltered.job_id,
+            &unfiltered.name,
+            &unfiltered.config,
+            &unfiltered.left_endpoint_json,
+            &unfiltered.right_endpoint_json,
+            T0 + 2_000,
+        )
+        .unwrap();
     let second = sync_endpoints(
         Arc::clone(&h.store),
         &unfiltered,

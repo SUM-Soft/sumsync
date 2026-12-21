@@ -58,7 +58,7 @@ Per [`security.md`](security.md) §9.1, **ZERO credentials, passwords, access ke
 
 ### 8.2.2 Non-Secret Profile Registry (`<state_dir>/remotes.json`)
 
-Non-secret connection metadata is stored atomically in owner-only `<state_dir>/remotes.json` (`0600` on Unix; protected owner-only DACL on Windows, using the same `create_new_owner_only_file_handle` + atomic rename pattern as `accounts.json`), keeping `accounts.json` (OAuth accounts) 100% backward-compatible:
+Non-secret connection metadata is stored atomically in owner-only `<state_dir>/remotes.json` (`0600` on Unix; protected owner-only DACL on Windows, using the same `create_new_owner_only_file_handle` + atomic rename pattern as `accounts.json`, plus parent-dir `fsync` on Unix), serialized by an exclusive OS lockfile (`<state_dir>/remotes.lock`) around read-modify-write sequences and duplicate-name checks (with compensating `delete_secret` rollback on registry write failure). `state_dir` rejects symlinks/junctions/reparse points, and `remotes.json` is opened without following symlinks/reparse points (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` + handle verification). `accounts.json` (OAuth accounts) stays 100% backward-compatible. `validate_remote_base_path` rejects reserved SumSync system segments (`.sumsync-versions`, `.sumsync.tmp.*`, `.sumsync.case.*`, `.sumsync.swap.*`), and `validate_remote_endpoint_url` rejects `.`/`..` traversal segments.
 
 ```json
 {
@@ -171,7 +171,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 | Auth failure, invalid/mismatched SSH host key, HTTP `401`/`403`, SMB `STATUS_ACCESS_DENIED` / `STATUS_LOGON_FAILURE` | `PermissionDenied` |
 | HTTP `412 Precondition Failed`, `expected_target` / `expected_source` mismatch, unexpected existing file on no-clobber | `PreconditionFailed` |
 | HTTP `423 Locked` (WebDAV), SMB `STATUS_SHARING_VIOLATION` / `STATUS_LOCK_CONFLICT` | `TargetLocked` |
-| HTTP `429 Too Many Requests` / `503 Service Unavailable` (honoring `Retry-After`) | `Throttled { retry_after_secs }` |
+| HTTP `429 Too Many Requests` / `503 Service Unavailable` (honoring `Retry-After`, capped at `MAX_RETRY_AFTER_CAP` = 3,600 s) | `Throttled { retry_after_secs }` |
 | TCP reset, timeout, TLS/SSH disconnect, HTTP `500`/`502`/`504`, SFTP channel EOF | `Transient` |
 | Hash mismatch on `VerifyReadBack`, byte-count mismatch | `VerificationMismatch` |
 | Unsupported symlink / unsupported operation | `Unsupported` |
@@ -220,7 +220,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
   - `supports_atomic_rename = true` (`PutObject` / `CompleteMultipartUpload` are atomically visible on commit)
   - `supports_server_side_move = true` (single-file `CopyObject` + `DeleteObject` for objects `<= 5 GiB`, enabling fast `.sumsync-versions` preservation and single-file renames; larger objects fail over or use multipart copy cleanly)
   - `supports_dir_move = false` (S3 has no atomic directory rename; `sumsync-engine` & `sumsync-runner` already implement full `!supports_dir_move` per-file versioning and Startup Reconciliation fallback!)
-  - `supports_delta_scan = false`, `preserves_mtime = false`, `mtime_granularity_ms = 1_000`, `supports_symlinks = false`, `preferred_hash = None`, `supported_hashes = []`, `max_path_len = Some(1_024)` (UTF-8 byte limit for S3 object keys), `max_component_len = None`.
+  - `supports_delta_scan = false`, `preserves_mtime = false`, `mtime_granularity_ms = 1_000`, `supports_symlinks = false`, `preferred_hash = None`, `supported_hashes = []`, `max_path_len = Some(1_024)` (UTF-8 byte limit for S3 object keys), `root_prefix_len` set to the trimmed prefix length in UTF-8 bytes, `max_component_len = None`.
 - **Virtual Directories & Empty-Folder Markers:**
   - `scan()` lists objects under `<base_prefix>/<root_path>/` (excluding `<version_folder>/` prefix and `.sumsync.tmp.*` keys), synthesizes intermediate `EntryKind::Directory` entries for nested keys, and recognizes explicit 0-byte trailing-`/` directory marker objects created by `create_dir_all()`.
   - `delete_entry_if_unchanged` on an empty directory deletes its 0-byte `dir/` marker if present (verifying no child keys remain underneath first — failing closed with `PreconditionFailed` if children exist).
