@@ -1122,12 +1122,11 @@ pub struct RemoteTestReport {
     /// otherwise `"missing"` (with the offending field names in `missing_secret_fields`).
     pub secret_status: String,
     pub missing_secret_fields: Vec<String>,
-    /// `true` when the protocol backend is implemented and `probe_root()` connectivity
-    /// probing ran; `false` for protocols whose backend is not yet available.
+    /// `true` when the protocol backend executed `probe_root()` connectivity and capability
+    /// probing (`true` for all supported remote backends: SFTP, WebDAV, S3, and SMB2/3).
     pub backend_implemented: bool,
     /// Connectivity/capability probe payload for `sumsync remote test --json`
-    /// (`docs/specs/remote.md` §8.2.3). Always serialized — `null` when the protocol
-    /// backend is not yet available (stable JSON schema for consumers).
+    /// (`docs/specs/remote.md` §8.2.3). Always serialized (stable JSON schema for consumers).
     pub probe: Option<RemoteProbeReport>,
     pub message: String,
 }

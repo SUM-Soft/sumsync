@@ -1,5 +1,4 @@
-//! Pure-Rust WebDAV backend (`WebDavEndpoint`) — SumSync Step 8c (`docs/specs/remote.md` §8.1,
-//! §8.3, §8.4.2).
+//! Pure-Rust WebDAV backend (`WebDavEndpoint`) (`docs/specs/remote.md` §8.1, §8.3, §8.4.2).
 //!
 //! Implements [`sumsync_storage::StorageEndpoint`] + [`sumsync_storage::CaseProbeOps`] over
 //! RFC 4918 WebDAV using `opendal 0.57` (`services-webdav`, `reqwest-rustls-no-provider-tls`,

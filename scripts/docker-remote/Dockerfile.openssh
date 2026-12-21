@@ -1,0 +1,26 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache openssh-server openssh-sftp-server \
+    && addgroup -g 1000 syncuser \
+    && adduser -D -u 1000 -G syncuser -s /bin/sh syncuser \
+    && echo 'syncuser:SumSyncSftpTestPass1!' | chpasswd \
+    && mkdir -p /home/syncuser/.ssh /data/root /data/barrier/unreadable /run/sshd \
+    && chown -R syncuser:syncuser /home/syncuser/.ssh /data/root \
+    && chown root:root /data/barrier/unreadable \
+    && chmod 0755 /data/barrier \
+    && chmod 0700 /data/barrier/unreadable \
+    && chown syncuser:syncuser /data/barrier \
+    && chmod 0700 /home/syncuser/.ssh \
+    && ssh-keygen -A \
+    && printf '%s\n' \
+        'Port 22' \
+        'PasswordAuthentication yes' \
+        'PubkeyAuthentication yes' \
+        'PermitRootLogin no' \
+        'AllowUsers syncuser' \
+        'Subsystem sftp internal-sftp' \
+        'LogLevel INFO' \
+        > /etc/ssh/sshd_config
+
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]

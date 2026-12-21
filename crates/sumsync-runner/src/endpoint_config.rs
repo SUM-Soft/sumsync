@@ -36,7 +36,7 @@ pub enum EndpointConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drive_id: Option<String>,
     },
-    /// SFTP endpoint (`sftp://<profile>[/<root_path>]`, Step 8b backend).
+    /// SFTP endpoint (`sftp://<profile>[/<root_path>]`, pure-Rust `russh-sftp` backend).
     Sftp {
         /// Non-secret remote profile name configured via `sumsync remote add sftp --name <profile>`.
         profile: String,
@@ -44,7 +44,7 @@ pub enum EndpointConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_path: Option<RelPath>,
     },
-    /// WebDAV endpoint (`webdav://<profile>[/<root_path>]`, Step 8c backend).
+    /// WebDAV endpoint (`webdav://<profile>[/<root_path>]`, pure-Rust `opendal` WebDAV backend).
     WebDav {
         /// Non-secret remote profile name configured via `sumsync remote add webdav --name <profile>`.
         profile: String,
@@ -52,7 +52,7 @@ pub enum EndpointConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_path: Option<RelPath>,
     },
-    /// S3-compatible object-storage endpoint (`s3://<profile>[/<root_path>]`, Step 8d backend).
+    /// S3-compatible object-storage endpoint (`s3://<profile>[/<root_path>]`, pure-Rust `opendal` S3 backend).
     S3 {
         /// Non-secret remote profile name configured via `sumsync remote add s3 --name <profile>`.
         profile: String,
@@ -60,7 +60,7 @@ pub enum EndpointConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_path: Option<RelPath>,
     },
-    /// SMB2/3 file-share endpoint (`smb://<profile>[/<root_path>]`, Step 8e backend).
+    /// SMB2/3 file-share endpoint (`smb://<profile>[/<root_path>]`, pure-Rust `smb2` backend).
     Smb {
         /// Non-secret remote profile name configured via `sumsync remote add smb --name <profile>`.
         profile: String,

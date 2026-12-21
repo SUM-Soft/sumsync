@@ -1,0 +1,46 @@
+FROM httpd:2.4-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/local/apache2/dav/root /usr/local/apache2/dav/barrier/forbidden /usr/local/apache2/var \
+    && AP_USER="$(awk '/^User /{print $2; exit}' /usr/local/apache2/conf/httpd.conf)" \
+    && AP_GROUP="$(awk '/^Group /{print $2; exit}' /usr/local/apache2/conf/httpd.conf)" \
+    && chown -R "${AP_USER:-daemon}:${AP_GROUP:-daemon}" /usr/local/apache2/dav /usr/local/apache2/var \
+    && chmod 0755 /usr/local/apache2/dav /usr/local/apache2/dav/root /usr/local/apache2/dav/barrier \
+    && htpasswd -cbB /usr/local/apache2/conf/dav.htpasswd syncuser 'SumSyncDavTestPass1!' \
+    && printf '%s\n' \
+        'ServerName 127.0.0.1' \
+        'LoadModule dav_module modules/mod_dav.so' \
+        'LoadModule dav_fs_module modules/mod_dav_fs.so' \
+        'LoadModule dav_lock_module modules/mod_dav_lock.so' \
+        'DavLockDB "/usr/local/apache2/var/DavLock"' \
+        'Alias /dav "/usr/local/apache2/dav/root"' \
+        '<Directory "/usr/local/apache2/dav/root">' \
+        '    Dav On' \
+        '    Options Indexes FollowSymLinks' \
+        '    AllowOverride None' \
+        '    Require all granted' \
+        '</Directory>' \
+        'Alias /dav-auth "/usr/local/apache2/dav/root"' \
+        '<Location "/dav-auth">' \
+        '    Dav On' \
+        '    AuthType Basic' \
+        '    AuthName "SumSync WebDAV"' \
+        '    AuthUserFile "/usr/local/apache2/conf/dav.htpasswd"' \
+        '    Require valid-user' \
+        '</Location>' \
+        'Alias /dav-barrier "/usr/local/apache2/dav/barrier"' \
+        '<Directory "/usr/local/apache2/dav/barrier">' \
+        '    Dav On' \
+        '    Options Indexes' \
+        '    AllowOverride None' \
+        '    Require all granted' \
+        '</Directory>' \
+        '<Location "/dav-barrier/forbidden">' \
+        '    Require all denied' \
+        '</Location>' \
+        > /usr/local/apache2/conf/extra/webdav.conf \
+    && echo 'Include conf/extra/webdav.conf' >> /usr/local/apache2/conf/httpd.conf
+
+EXPOSE 80

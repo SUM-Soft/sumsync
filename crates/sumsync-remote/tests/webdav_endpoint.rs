@@ -567,3 +567,224 @@ async fn mid_stream_put_drop_returns_error_without_corrupting_target() {
         Some(&b"intact-v1"[..])
     );
 }
+
+/// Optional real Apache/Nextcloud WebDAV integration test.
+/// Run with:
+/// `SUMSYNC_WEBDAV_URL=http://127.0.0.1:8088/dav cargo test -p sumsync-remote --test webdav_endpoint -- --ignored`
+#[tokio::test]
+#[ignore = "requires live WebDAV server via SUMSYNC_WEBDAV_* env vars"]
+#[allow(clippy::too_many_lines)]
+async fn real_webdav_probe_atomic_auth_and_barrier() {
+    let Ok(base_url) = std::env::var("SUMSYNC_WEBDAV_URL") else {
+        eprintln!("skipping real_webdav_probe_atomic_auth_and_barrier: SUMSYNC_WEBDAV_URL unset");
+        return;
+    };
+    if base_url.trim().is_empty() {
+        return;
+    }
+
+    let prefix = format!("sumsync-dav-it-{}", std::process::id());
+    let ep = WebDavEndpoint::new(
+        "live-dav",
+        WebDavEndpointConfig {
+            profile_name: "live-dav".to_owned(),
+            endpoint_url: base_url.clone(),
+            username: None,
+            base_path: None,
+            root_path: None,
+            allow_insecure_http: true,
+            secret_store: Arc::new(MemorySecretStore::new()),
+        },
+    )
+    .expect("build live WebDavEndpoint")
+    .with_job_id("dav-live-it");
+
+    let info = ep.probe_root().await.expect("live WebDAV probe_root");
+    assert_ne!(info.fingerprint, "");
+    let caps = ep.capabilities();
+    assert!(!caps.preserves_mtime);
+    assert!(caps.supports_atomic_rename);
+
+    let dir = rel(&prefix);
+    let file = rel(&format!("{prefix}/sample.txt"));
+    let moved = rel(&format!("{prefix}/moved.txt"));
+    ep.create_dir_all(&dir).await.expect("create_dir_all");
+
+    let v1 = b"webdav live v1";
+    let r1 = ep
+        .write_stream(
+            "dav-op1",
+            &file,
+            v1.len() as u64,
+            1_700_000_000_000,
+            reader_of(v1),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(v1, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("write v1");
+
+    // PreCommitHook abort must leave v1 untouched.
+    let err = ep
+        .write_stream(
+            "dav-op-abort",
+            &file,
+            4,
+            1_700_000_000_000,
+            reader_of(b"nope"),
+            Some(&ExpectedEntryState::from_entry(&r1.entry)),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(|| async {
+                Err(StorageError::PreconditionFailed {
+                    path: rel("sample.txt"),
+                    reason: "simulated source mutation".to_owned(),
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+
+    // Atomic overwrite v2 succeeds.
+    let v2 = b"webdav live v2 overwritten";
+    let r2 = ep
+        .write_stream(
+            "dav-op2",
+            &file,
+            v2.len() as u64,
+            1_700_000_001_000,
+            reader_of(v2),
+            Some(&ExpectedEntryState::from_entry(&r1.entry)),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(v2, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("atomic overwrite v2");
+
+    let mut rd = ep.read_stream(&file, 0).await.expect("read_stream");
+    let mut got = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut rd, &mut got)
+        .await
+        .expect("read_to_end");
+    assert_eq!(got, v2);
+
+    // Server-side MOVE + cleanup.
+    let moved_entry = ep
+        .move_entry_if_unchanged(
+            &file,
+            &moved,
+            &ExpectedEntryState::from_entry(&r2.entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("move_entry_if_unchanged");
+    ep.delete_entry_if_unchanged(&moved, &ExpectedEntryState::from_entry(&moved_entry))
+        .await
+        .expect("delete moved");
+    let dir_entry = ep.stat(&dir).await.expect("stat dir").expect("dir exists");
+    ep.delete_entry_if_unchanged(&dir, &ExpectedEntryState::from_entry(&dir_entry))
+        .await
+        .expect("delete dir");
+
+    // Optional Basic Auth check.
+    if let (Ok(auth_url), Ok(user), Ok(pass)) = (
+        std::env::var("SUMSYNC_WEBDAV_AUTH_URL"),
+        std::env::var("SUMSYNC_WEBDAV_USER"),
+        std::env::var("SUMSYNC_WEBDAV_PASSWORD"),
+    ) {
+        let store = Arc::new(MemorySecretStore::new());
+        let key = remote_secret_key(
+            RemoteProtocol::WebDav,
+            RemoteSecretField::Password,
+            "live-dav-auth",
+        )
+        .unwrap();
+        store
+            .set_secret(&key, SecretString::from(pass))
+            .await
+            .unwrap();
+        let auth_ep = WebDavEndpoint::new(
+            "live-dav-auth",
+            WebDavEndpointConfig {
+                profile_name: "live-dav-auth".to_owned(),
+                endpoint_url: auth_url.clone(),
+                username: Some(user.clone()),
+                base_path: None,
+                root_path: None,
+                allow_insecure_http: true,
+                secret_store: store,
+            },
+        )
+        .expect("build auth WebDavEndpoint");
+        auth_ep
+            .probe_root()
+            .await
+            .expect("valid Basic Auth probe_root");
+
+        let bad_store = Arc::new(MemorySecretStore::new());
+        let bad_key = remote_secret_key(
+            RemoteProtocol::WebDav,
+            RemoteSecretField::Password,
+            "live-dav-bad",
+        )
+        .unwrap();
+        bad_store
+            .set_secret(&bad_key, SecretString::from("wrong-password"))
+            .await
+            .unwrap();
+        let bad_ep = WebDavEndpoint::new(
+            "live-dav-bad",
+            WebDavEndpointConfig {
+                profile_name: "live-dav-bad".to_owned(),
+                endpoint_url: auth_url,
+                username: Some(user),
+                base_path: None,
+                root_path: None,
+                allow_insecure_http: true,
+                secret_store: bad_store,
+            },
+        )
+        .expect("build bad WebDavEndpoint");
+        assert!(matches!(
+            bad_ep.probe_root().await,
+            Err(StorageError::PermissionDenied(_))
+        ));
+    }
+
+    // Optional HTTP 403 directory barrier check (I10).
+    if let Ok(barrier_url) = std::env::var("SUMSYNC_WEBDAV_BARRIER_URL") {
+        let barrier_ep = WebDavEndpoint::new(
+            "live-dav-barrier",
+            WebDavEndpointConfig {
+                profile_name: "live-dav-barrier".to_owned(),
+                endpoint_url: barrier_url,
+                username: None,
+                base_path: None,
+                root_path: None,
+                allow_insecure_http: true,
+                secret_store: Arc::new(MemorySecretStore::new()),
+            },
+        )
+        .expect("build barrier WebDavEndpoint");
+        let ScanResult::Full { snapshot, .. } = barrier_ep.scan(None).await.expect("barrier scan")
+        else {
+            panic!("expected Full scan");
+        };
+        assert!(
+            snapshot.issues.iter().any(|i| matches!(
+                i,
+                ScanIssue::PermissionDenied { path, is_directory: true, .. }
+                    if path == &rel("forbidden")
+            )),
+            "expected PermissionDenied barrier on 'forbidden', got {:?}",
+            snapshot.issues
+        );
+    }
+}

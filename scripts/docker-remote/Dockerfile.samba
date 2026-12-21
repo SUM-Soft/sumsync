@@ -1,0 +1,15 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache samba \
+    && addgroup -g 1000 syncuser \
+    && adduser -D -u 1000 -G syncuser -s /sbin/nologin syncuser \
+    && printf '%s\n%s\n' 'SumSyncSmbTestPass1!' 'SumSyncSmbTestPass1!' | smbpasswd -s -a syncuser \
+    && mkdir -p /shares/cs/barrier/unreadable /shares/ci /run/samba /var/log/samba /var/lib/samba/private \
+    && chown -R syncuser:syncuser /shares/cs /shares/ci \
+    && chown root:root /shares/cs/barrier/unreadable \
+    && chmod 0700 /shares/cs/barrier/unreadable
+
+COPY smb.conf /etc/samba/smb.conf
+
+EXPOSE 445
+CMD ["smbd", "--foreground", "--no-process-group", "--configfile=/etc/samba/smb.conf"]

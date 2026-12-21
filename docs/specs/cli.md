@@ -43,8 +43,10 @@ sumsync auth login onedrive --name server --device-code
 sumsync auth status [--name <name>] [--provider onedrive] [--json]
 sumsync auth logout onedrive --name home [--json]
 
-# Manage NAS/cloud remote profiles (v0.4 Step 8a; secrets via hidden prompt or piped stdin only)
+# Manage NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3; secrets via hidden prompt or piped stdin only)
 sumsync remote add sftp --name home-nas --host nas.local --user backup --key ~/.ssh/id_ed25519
+sumsync remote add webdav --name nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --user alice --password-stdin
+sumsync remote add s3 --name archive --bucket my-bucket --region us-east-1 --access-key-id <id> --secret-stdin
 sumsync remote add smb --name home-nas --host nas.local --share data --user backup --password-stdin
 sumsync remote list [--protocol sftp|webdav|s3|smb] [--json]
 sumsync remote show home-nas [--json]
@@ -344,7 +346,7 @@ After `sumsync plan`, `sumsync sync`, and `sumsync sync --dry-run` (which delega
   - `sumsync sync --json` (`SyncReport`): wraps the runner's `SyncOutcome` verbatim via `#[serde(flatten)]` — preserving every existing top-level key (`run`, `plan`, `actions_executed`, `actions_skipped_concurrent`, `actions_failed`, `versions_pruned`, `history_runs_pruned`) — and appends `duration_ms` and `timings`.
   - In `--json` mode, `stdout` remains strictly valid JSON and `stderr` stays free of progress lines and timing footers (timing collection is still active so the additive fields are populated).
 
-### 11.8 Remote NAS/Cloud Profile Management (`sumsync remote`, v0.4 Step 8a)
+### 11.8 Remote NAS/Cloud Profile Management (`sumsync remote`)
 
 ```bash
 # Configure non-secret profiles + store secrets via interactive hidden prompt or piped stdin
@@ -366,7 +368,7 @@ The normative contract (URI grammar, `remotes.json` wire format, per-protocol no
 - **Owner-Only Registry Writes:** `remotes.json` is written atomically via the shared `create_new_owner_only_file_handle` + rename pattern (`0600` Unix / protected owner-only DACL Windows, `docs/specs/security.md` §9.4), refuses symlinked registries, and keeps `accounts.json` 100% backward-compatible (remote commands never touch it). Profile names are unique across protocols; duplicates fail closed.
 - **Job Wiring Validation:** `sumsync job create` parses `sftp://<profile>[/<root>]`, `webdav://...`, `s3://...`, and `smb://...` URIs (rejecting embedded `user:pass@` credentials, traversal segments, queries/fragments, and invalid profile names — never echoing credentials in errors) and validates BEFORE persisting the job row that `<profile>` exists in `remotes.json` AND its registered protocol matches the URI scheme. Only non-secret `{"kind":"sftp|webdav|s3|smb","profile":"...","root_path":"..."}` metadata is stored in `jobs.{left,right}_endpoint_json` — ZERO secrets in SQLite.
 - **Executable Remote Backends:** All four remote protocols (`sftp://`, `webdav://`, `s3://`, and `smb://`) are executable across `job create`, `plan`, `sync`, `conflicts resolve`, and `remote test`, probing root reachability and dynamic capabilities with zero secrets in output.
-- **No Internal Roadmap References in User-Facing Text:** `--help` text, error/status messages, and JSON `message` fields MUST describe current behavior (e.g. "not yet available in this version of SumSync") and MUST NOT mention internal milestones such as `Step 8d` or `v0.4` — they are meaningless to users and go stale when the milestone ships. Enforced for `--help` by the `help_text_has_no_internal_roadmap_references` unit test in `apps/sumsync-cli/src/cli.rs`; each backend milestone MUST update the affected help text, messages, and this spec when it lands.
+- **No Internal Roadmap References in User-Facing Text:** `--help` text, error/status messages, and JSON `message` fields MUST describe current behavior and MUST NOT mention internal milestones (such as `Step 8d` or `v0.4`) or describe shipped backends as unavailable. Enforced by `help_text_has_no_internal_roadmap_references` and `runtime_messages_have_no_internal_roadmap_references` in `apps/sumsync-cli/src/cli.rs`.
 - **Safe Removal:** `sumsync remote remove <name>` deletes all protocol secrets for the profile from the active `SecretStore` FIRST (fail-closed: the registry is only touched after every secret is deleted), then atomically removes the profile record; it fails closed while any existing job references the profile unless `--force` is passed (the `--force` report lists the referencing jobs).
 
 
