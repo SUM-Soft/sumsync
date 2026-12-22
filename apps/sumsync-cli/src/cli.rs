@@ -25,7 +25,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level CLI subcommands for local, OneDrive Personal, and NAS/cloud remote sync.
+/// Top-level CLI subcommands for local, NAS, and cloud synchronization.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Manage persisted sync job definitions.
@@ -49,13 +49,12 @@ pub enum Command {
         #[command(subcommand)]
         action: VersionsCommand,
     },
-    /// Authenticate, inspect, and sign out of cloud storage accounts (e.g., OneDrive).
+    /// Authenticate, inspect, and sign out of OAuth cloud storage accounts (e.g., OneDrive).
     Auth {
         #[command(subcommand)]
         action: AuthCommand,
     },
-    /// Manage non-secret NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3) and their
-    /// `SecretStore` secrets.
+    /// Manage NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3) and stored credentials.
     Remote {
         #[command(subcommand)]
         action: RemoteCommand,
@@ -562,11 +561,11 @@ pub struct JobCreateArgs {
     #[arg(long, value_enum, default_value_t = ModeArg::TwoWay)]
     pub mode: ModeArg,
 
-    /// Left endpoint URI (e.g. `local:///path/to/left` or `onedrive://home/Docs`).
+    /// Left endpoint URI (`local://`, `sftp://`, `webdav://`, `s3://`, `smb://`, `onedrive://`; e.g. `local:///path/to/left`).
     #[arg(long, value_name = "URI")]
     pub left: String,
 
-    /// Right endpoint URI (e.g. `local:///path/to/right` or `onedrive://home/Docs`).
+    /// Right endpoint URI (`local://`, `sftp://`, `webdav://`, `s3://`, `smb://`, `onedrive://`; e.g. `local:///path/to/right` or `sftp://home-nas/Docs`).
     #[arg(long, value_name = "URI")]
     pub right: String,
 
@@ -838,7 +837,7 @@ pub struct PlanArgs {
     #[arg(long)]
     pub verbose: bool,
 
-    /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
+    /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
 
@@ -887,7 +886,7 @@ pub struct SyncArgs {
     )]
     pub concurrency: usize,
 
-    /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
+    /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
 
@@ -970,7 +969,7 @@ pub struct ConflictsResolveArgs {
     )]
     pub concurrency: usize,
 
-    /// Path to an encrypted local secret vault file (for remote/OneDrive jobs).
+    /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
 
