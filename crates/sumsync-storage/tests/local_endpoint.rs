@@ -3497,7 +3497,9 @@ async fn windows_vhd_local_endpoint_fat32_and_exfat_contract() {
 
         // Do NOT force fat32_usb() or volatile_file_ids(true) — exercise real
         // `GetVolumeInformationW` auto-detection inside `LocalEndpoint::probe_root()`.
-        let ep = LocalEndpoint::new("vhd", &root).expect("LocalEndpoint on VHD");
+        let ep = LocalEndpoint::new("vhd", &root)
+            .expect("LocalEndpoint on VHD")
+            .with_job_id("vhd-contract");
         let probe = ep.probe_root().await.expect("probe_root on VHD");
         assert_ne!(probe.fingerprint, "");
 
@@ -3576,6 +3578,16 @@ async fn windows_vhd_local_endpoint_fat32_and_exfat_contract() {
         ep.delete_entry_if_unchanged(&b, &ExpectedEntryState::from_entry(&moved))
             .await
             .expect("cleanup on VHD");
+
+        // Also exercise contained temp-file cleanup (`remove_temp_entry_contained`) on FAT32/exFAT.
+        let orphan_tmp = root.join(temp_file_name(&job_prefix("vhd-contract"), "vhd_orphan"));
+        fs::write(&orphan_tmp, b"tmp").expect("seed orphan temp on VHD");
+        let removed = ep
+            .cleanup_temp_files(Some("vhd_orphan"))
+            .await
+            .expect("cleanup_temp_files on VHD");
+        assert_eq!(removed, 1, "{expected_fs} VHD must remove orphan temp file");
+        assert!(!orphan_tmp.exists());
     }
 }
 
