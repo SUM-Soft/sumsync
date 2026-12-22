@@ -28,8 +28,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use opendal::Operator;
 use opendal::layers::HttpClientLayer;
 use opendal::raw::HttpClient;
@@ -48,12 +48,20 @@ use crate::common::{
 mod http;
 mod ops;
 mod probe_ops;
+mod propfind;
 
 pub(crate) use self::http::ensure_rustls_ring_provider;
 use self::http::{CapturedHttpResponse, WebDavHttpFetch};
+pub(crate) use self::propfind::decode_xml_entities;
 
 /// Default maximum number of concurrent WebDAV operations.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+
+/// Maximum bounded in-memory buffer for small non-atomic WebDAV `PUT` writes (`8 MiB`).
+///
+/// Atomic WebDAV writes (temp `PUT` + `MOVE`) and non-atomic writes larger than this threshold
+/// stream directly in `64 KiB` chunks with `<= 256 KiB` in flight (`docs/SPEC.md` §13).
+pub const WEBDAV_STREAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 /// Non-secret WebDAV connection metadata plus the [`SecretStore`] resolving an optional password
 /// (`docs/specs/remote.md` §8.2.2, §8.4.2).
@@ -114,6 +122,7 @@ pub struct WebDavEndpoint {
     pub(crate) max_concurrency: usize,
     pub(crate) normalized_root: String,
     pub(crate) operator: tokio::sync::OnceCell<Operator>,
+    pub(crate) stream_client: tokio::sync::OnceCell<reqwest::Client>,
     pub(crate) state: RwLock<RuntimeState>,
 }
 
@@ -166,6 +175,7 @@ impl WebDavEndpoint {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             normalized_root,
             operator: tokio::sync::OnceCell::new(),
+            stream_client: tokio::sync::OnceCell::new(),
             state: RwLock::new(RuntimeState {
                 capabilities: EndpointCapabilities::non_atomic_webdav(),
                 root_fingerprint: None,
@@ -267,6 +277,111 @@ impl WebDavEndpoint {
                 Ok(op)
             })
             .await
+    }
+
+    /// Lazily initializes the pure-Rust `reqwest` (`rustls` `ring`) streaming client used for
+    /// bounded-memory `PUT` uploads, `PROPFIND`, and RFC 4918 conditional `MOVE`.
+    pub(crate) async fn stream_client(&self) -> Result<&reqwest::Client, StorageError> {
+        self.stream_client
+            .get_or_try_init(|| async {
+                ensure_rustls_ring_provider();
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|err| {
+                        StorageError::Transient(format!(
+                            "failed to initialize streaming HTTP/TLS client for WebDAV: {err}"
+                        ))
+                    })
+            })
+            .await
+    }
+
+    /// Resolves the HTTP `Authorization: Basic ...` header value from `SecretStore` when
+    /// `config.username` is configured. Zeroizes all plaintext intermediates and returns a
+    /// `SecretString` so credentials are never logged or leaked (`docs/specs/remote.md` §8.2.2).
+    pub(crate) async fn basic_auth_header(
+        &self,
+    ) -> Result<Option<secrecy::SecretString>, StorageError> {
+        let Some(ref username) = self.config.username else {
+            return Ok(None);
+        };
+        let key = remote_secret_key(
+            RemoteProtocol::WebDav,
+            RemoteSecretField::Password,
+            &self.config.profile_name,
+        )
+        .map_err(|err| StorageError::Permanent(err.to_string()))?;
+        let password = self
+            .config
+            .secret_store
+            .get_secret(&key)
+            .await
+            .map_err(|err| {
+                StorageError::PermissionDenied(format!(
+                    "failed to read WebDAV password from secret store for profile '{}': {err}",
+                    self.config.profile_name
+                ))
+            })?
+            .ok_or_else(|| {
+                StorageError::PermissionDenied(format!(
+                    "WebDAV password not found in secret store for profile '{}' (expected key '{key}')",
+                    self.config.profile_name
+                ))
+            })?;
+        let userpass = zeroize::Zeroizing::new(format!("{username}:{}", password.expose_secret()));
+        let encoded = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(userpass.as_bytes()),
+        );
+        let header = zeroize::Zeroizing::new(format!("Basic {}", encoded.as_str()));
+        Ok(Some(secrecy::SecretString::from(header.to_string())))
+    }
+
+    /// Converts a `SecretString` `Authorization` value into a sensitive `reqwest::header::HeaderValue`.
+    pub(crate) fn sensitive_auth_header(
+        auth: &secrecy::SecretString,
+    ) -> Result<reqwest::header::HeaderValue, StorageError> {
+        let mut val =
+            reqwest::header::HeaderValue::from_str(auth.expose_secret()).map_err(|_| {
+                StorageError::Permanent(
+                    "invalid characters in WebDAV Authorization header".to_owned(),
+                )
+            })?;
+        val.set_sensitive(true);
+        Ok(val)
+    }
+
+    /// Returns the absolute rooted path (unencoded) for a root-relative wire path (e.g.
+    /// `"/dav/sub/file.txt"` or `"/dav/"`).
+    pub(crate) fn rooted_abs_path(&self, rel_wire: &str) -> String {
+        let root = self.normalized_root.trim_matches('/');
+        let rel = rel_wire.trim_matches('/');
+        let trailing_slash = rel_wire.ends_with('/');
+        match (root.is_empty(), rel.is_empty()) {
+            (true, true) => "/".to_owned(),
+            (true, false) => {
+                if trailing_slash {
+                    format!("/{rel}/")
+                } else {
+                    format!("/{rel}")
+                }
+            }
+            (false, true) => format!("/{root}/"),
+            (false, false) => {
+                if trailing_slash {
+                    format!("/{root}/{rel}/")
+                } else {
+                    format!("/{root}/{rel}")
+                }
+            }
+        }
+    }
+
+    /// Returns the full percent-encoded HTTP(S) URL for a root-relative wire path.
+    pub(crate) fn full_url_for_wire(&self, rel_wire: &str) -> String {
+        let (origin, _) = split_url_origin_and_path(&self.config.endpoint_url);
+        let abs = self.rooted_abs_path(rel_wire);
+        format!("{origin}{}", percent_encode_url_path(&abs))
     }
 
     /// Resolves a normalized [`RelPath`] to its on-wire relative path inside the WebDAV root,
@@ -416,6 +531,49 @@ pub fn parse_retry_after_secs(header_value: &str) -> Option<u64> {
         .map(|secs| secs.min(crate::common::MAX_RETRY_AFTER_CAP.as_secs()))
 }
 
+/// Maps a raw HTTP status code from a direct WebDAV request (`PROPFIND`, streaming `PUT`, `MOVE`)
+/// into the canonical [`StorageError`] variant (`docs/specs/remote.md` §8.3.5).
+pub(crate) fn map_webdav_http_status(
+    status: u16,
+    detail: &str,
+    path: Option<&RelPath>,
+    retry_after_secs: Option<u64>,
+    is_root_op: bool,
+) -> StorageError {
+    if status == 404 && is_root_op {
+        return StorageError::RootUnavailable(format!(
+            "WebDAV root is missing or unreachable (HTTP 404): {detail}"
+        ));
+    }
+    if status == 404 && !is_root_op {
+        return StorageError::Transient(format!("WebDAV resource not found (HTTP 404): {detail}"));
+    }
+    let kind = RemoteFailureKind::from_http_status(status);
+    classify_remote_failure(
+        kind,
+        format!("HTTP {status}: {detail}"),
+        path.cloned(),
+        retry_after_secs,
+    )
+}
+
+/// Percent-encodes a WebDAV URL path while preserving `/` separators (RFC 3986 unreserved set).
+pub(crate) fn percent_encode_url_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
 /// Maps an `opendal::Error` plus optional captured raw HTTP response metadata into the canonical
 /// [`StorageError`] variant (`docs/specs/remote.md` §8.3.5).
 pub(crate) fn map_webdav_error(
@@ -426,26 +584,16 @@ pub(crate) fn map_webdav_error(
 ) -> StorageError {
     let detail = err.to_string();
 
-    if let Some(status) = captured.last_status {
-        if status == 404 && is_root_op {
-            return StorageError::RootUnavailable(format!(
-                "WebDAV root is missing or unreachable (HTTP 404): {detail}"
-            ));
-        }
-        if status == 404 && !is_root_op {
-            return StorageError::Transient(format!(
-                "WebDAV resource not found (HTTP 404): {detail}"
-            ));
-        }
-        if status >= 400 {
-            let kind = RemoteFailureKind::from_http_status(status);
-            return classify_remote_failure(
-                kind,
-                format!("HTTP {status}: {detail}"),
-                path.cloned(),
-                captured.last_retry_after_secs,
-            );
-        }
+    if let Some(status) = captured.last_status
+        && status >= 400
+    {
+        return map_webdav_http_status(
+            status,
+            &detail,
+            path,
+            captured.last_retry_after_secs,
+            is_root_op,
+        );
     }
 
     // Fallback when no HTTP response was received (DNS/TCP/TLS connect failure, timeout, reset).
@@ -464,51 +612,6 @@ pub(crate) fn map_webdav_error(
         opendal::ErrorKind::ConfigInvalid => StorageError::Permanent(detail),
         _ if is_root_op => StorageError::RootUnavailable(detail),
         _ => StorageError::Transient(detail),
-    }
-}
-
-/// Converts `opendal::Metadata` into a [`FileEntry`] without ever populating `FileEntry.hash`
-/// from the WebDAV `ETag` (§8.4.2).
-pub(crate) fn entry_from_metadata(
-    path: &RelPath,
-    meta: &opendal::Metadata,
-    override_etag: Option<&str>,
-) -> FileEntry {
-    let kind = if meta.is_dir() {
-        EntryKind::Directory
-    } else {
-        EntryKind::File
-    };
-    let size = if kind == EntryKind::Directory {
-        0
-    } else {
-        meta.content_length()
-    };
-    let mtime_ms = meta.last_modified().map_or(0, opendal_timestamp_to_ms);
-    let etag = meta
-        .etag()
-        .map(str::to_owned)
-        .or_else(|| override_etag.map(str::to_owned));
-
-    FileEntry {
-        path: path.clone(),
-        kind,
-        size,
-        mtime_ms,
-        file_id: None,
-        etag,
-        ctag: None,
-        hash: None,
-        symlink_target: None,
-        unix_mode: None,
-    }
-}
-
-fn opendal_timestamp_to_ms(ts: opendal::raw::Timestamp) -> i64 {
-    let system: SystemTime = ts.into_inner().into();
-    match system.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
     }
 }
 

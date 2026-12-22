@@ -69,6 +69,7 @@ impl Default for MockWebDavConfig {
 struct Node {
     is_dir: bool,
     data: Vec<u8>,
+    reported_len: Option<usize>,
     etag: Option<String>,
     mtime_secs: u64,
     /// Preserved original casing of the entry path.
@@ -89,6 +90,19 @@ struct ServerState {
     drop_put_matching: Option<String>,
     /// Records every `If-Match` header seen by the server for assertions.
     seen_if_match: Vec<(String, String)>,
+    /// Records every `If-None-Match` header seen by the server for assertions.
+    seen_if_none_match: Vec<(String, String)>,
+    /// Records every RFC 4918 `If` header seen by the server for assertions.
+    seen_if_headers: Vec<(String, String)>,
+    /// Per-path raw `PROPFIND` XML override (`rel -> body bytes`).
+    raw_propfind_body: BTreeMap<String, Vec<u8>>,
+    /// Per-path forced `PROPFIND` HTTP status override (`rel -> status`).
+    propfind_status_override: BTreeMap<String, u16>,
+    /// When set, forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
+    force_next_range_416: bool,
+    /// When `true`, `PUT` reads the full request body from the socket but only retains length
+    /// metadata (keeps the 33 MiB `stream_budget` test lightweight in RAM).
+    discard_large_put_bodies: bool,
 }
 
 impl ServerState {
@@ -100,6 +114,7 @@ impl ServerState {
             Node {
                 is_dir: true,
                 data: Vec::new(),
+                reported_len: None,
                 etag: None,
                 mtime_secs: now_secs(),
                 canonical_path: "/".to_owned(),
@@ -116,6 +131,12 @@ impl ServerState {
             fail_next_put: None,
             drop_put_matching: None,
             seen_if_match: Vec::new(),
+            seen_if_none_match: Vec::new(),
+            seen_if_headers: Vec::new(),
+            raw_propfind_body: BTreeMap::new(),
+            propfind_status_override: BTreeMap::new(),
+            force_next_range_416: false,
+            discard_large_put_bodies: false,
         }
     }
 
@@ -388,6 +409,48 @@ impl TestWebDavServer {
         self.state.lock().await.seen_if_match.clone()
     }
 
+    /// Returns all `(method, if_none_match_value)` pairs observed by the server.
+    pub async fn seen_if_none_match(&self) -> Vec<(String, String)> {
+        self.state.lock().await.seen_if_none_match.clone()
+    }
+
+    /// Returns all `(method, if_header_value)` pairs observed by the server.
+    pub async fn seen_if_headers(&self) -> Vec<(String, String)> {
+        self.state.lock().await.seen_if_headers.clone()
+    }
+
+    /// Overrides the raw XML body returned for `PROPFIND` requests targeting `rel`.
+    pub async fn set_raw_propfind_body(&self, rel: &str, body: impl Into<Vec<u8>>) {
+        let mut st = self.state.lock().await;
+        let k = st.key(rel);
+        st.raw_propfind_body.insert(k, body.into());
+    }
+
+    /// Clears a raw `PROPFIND` XML override for `rel`.
+    pub async fn clear_raw_propfind_body(&self, rel: &str) {
+        let mut st = self.state.lock().await;
+        let k = st.key(rel);
+        st.raw_propfind_body.remove(&k);
+    }
+
+    /// Forces `PROPFIND` on `rel` to return `status` (e.g. `404` on a subdirectory).
+    pub async fn set_propfind_status(&self, rel: &str, status: u16) {
+        let mut st = self.state.lock().await;
+        let k = st.key(rel);
+        st.propfind_status_override.insert(k, status);
+    }
+
+    /// Forces the next ranged `GET` request to return HTTP `416 Range Not Satisfiable`.
+    pub async fn force_next_range_416(&self) {
+        self.state.lock().await.force_next_range_416 = true;
+    }
+
+    /// When enabled, `PUT` bodies larger than 1 MiB are streamed & discarded server-side after
+    /// counting bytes (keeps streaming budget tests lightweight).
+    pub async fn set_discard_large_put_bodies(&self, discard: bool) {
+        self.state.lock().await.discard_large_put_bodies = discard;
+    }
+
     /// Seeds a directory directly inside the mock server state.
     pub async fn seed_dir(&self, rel: &str) {
         let mut st = self.state.lock().await;
@@ -399,6 +462,7 @@ impl TestWebDavServer {
             Node {
                 is_dir: true,
                 data: Vec::new(),
+                reported_len: None,
                 etag: None,
                 mtime_secs: now_secs(),
                 canonical_path: canon,
@@ -418,6 +482,7 @@ impl TestWebDavServer {
             Node {
                 is_dir: false,
                 data: data.to_vec(),
+                reported_len: None,
                 etag: etag.clone(),
                 mtime_secs: now_secs(),
                 canonical_path: canon,
@@ -470,11 +535,16 @@ struct HttpRequest {
     target: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    body_len: usize,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+#[allow(clippy::too_many_lines)]
+async fn read_http_request(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<ServerState>>,
+) -> std::io::Result<Option<HttpRequest>> {
     let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let mut tmp = [0u8; 8192];
     let header_end;
     loop {
         let n = stream.read(&mut tmp).await?;
@@ -514,25 +584,92 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
         }
     }
 
-    let mut body = buf[header_end + 4..].to_vec();
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
+    let discard_large = state.lock().await.discard_large_put_bodies && method == "PUT";
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let initial = buf[header_end + 4..].to_vec();
+
+    let (body, body_len) = if is_chunked {
+        let mut out = Vec::new();
+        let mut acc = initial;
+        let mut total_len = 0usize;
+        loop {
+            while !acc.windows(2).any(|w| w == b"\r\n") {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&tmp[..n]);
+            }
+            let Some(line_end) = acc.windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let size_str = String::from_utf8_lossy(&acc[..line_end]);
+            let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("0").trim(), 16)
+                .unwrap_or(0);
+            acc.drain(..line_end + 2);
+            if size == 0 {
+                break;
+            }
+            while acc.len() < size + 2 {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&tmp[..n]);
+            }
+            let take = size.min(acc.len());
+            if !discard_large {
+                out.extend_from_slice(&acc[..take]);
+            }
+            total_len += take;
+            let drain = (size + 2).min(acc.len());
+            acc.drain(..drain);
         }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_len);
+        (out, total_len)
+    } else {
+        let content_len = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if discard_large && content_len > 1024 * 1024 {
+            let mut got = initial.len().min(content_len);
+            while got < content_len {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "client aborted streaming request body before Content-Length",
+                    ));
+                }
+                got = got.saturating_add(n).min(content_len);
+            }
+            (Vec::new(), got)
+        } else {
+            let mut body = initial;
+            while body.len() < content_len {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "client aborted request body before Content-Length",
+                    ));
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(content_len);
+            let len = body.len();
+            (body, len)
+        }
+    };
 
     Ok(Some(HttpRequest {
         method,
         target,
         headers,
         body,
+        body_len,
     }))
 }
 
@@ -569,7 +706,7 @@ async fn handle_connection(
     state: Arc<Mutex<ServerState>>,
     counter: Arc<AtomicU64>,
 ) -> std::io::Result<()> {
-    let Some(req) = read_http_request(&mut stream).await? else {
+    let Some(req) = read_http_request(&mut stream, &state).await? else {
         return Ok(());
     };
     counter.fetch_add(1, Ordering::SeqCst);
@@ -623,6 +760,14 @@ async fn handle_connection(
     if let Some(im) = req.headers.get("if-match") {
         st.seen_if_match.push((req.method.clone(), im.clone()));
     }
+    if let Some(inm) = req.headers.get("if-none-match") {
+        st.seen_if_none_match
+            .push((req.method.clone(), inm.clone()));
+    }
+    if let Some(if_hdr) = req.headers.get("if") {
+        st.seen_if_headers
+            .push((req.method.clone(), if_hdr.clone()));
+    }
 
     // 3. Forbidden / Locked checks.
     if st.is_forbidden(&rel) {
@@ -638,6 +783,22 @@ async fn handle_connection(
         "PROPFIND" => {
             let depth = req.headers.get("depth").map_or("0", String::as_str);
             let k = st.key(&rel);
+            if let Some(forced_status) = st.propfind_status_override.get(&k).copied() {
+                drop(st);
+                return write_response(&mut stream, forced_status, "Forced Error", &[], b"err")
+                    .await;
+            }
+            if let Some(raw_xml) = st.raw_propfind_body.get(&k).cloned() {
+                drop(st);
+                return write_response(
+                    &mut stream,
+                    207,
+                    "Multi-Status",
+                    &[("Content-Type", "application/xml; charset=utf-8".to_owned())],
+                    &raw_xml,
+                )
+                .await;
+            }
             let Some(node) = st.nodes.get(&k).cloned() else {
                 drop(st);
                 return write_response(&mut stream, 404, "Not Found", &[], b"not found").await;
@@ -689,11 +850,37 @@ async fn handle_connection(
                 drop(st);
                 return write_response(&mut stream, 405, "Method Not Allowed", &[], b"").await;
             }
+            if st.config.enforce_if_match
+                && let Some(im) = req.headers.get("if-match")
+                && node.etag.as_deref() != Some(im.as_str())
+            {
+                drop(st);
+                return write_response(
+                    &mut stream,
+                    412,
+                    "Precondition Failed",
+                    &[],
+                    b"etag mismatch on GET",
+                )
+                .await;
+            }
             let mut hdrs = vec![("Last-Modified", format_http_date(node.mtime_secs))];
             if let Some(ref etag) = node.etag {
                 hdrs.push(("ETag", etag.clone()));
             }
             let (status, reason, slice) = if let Some(range) = req.headers.get("range") {
+                if st.force_next_range_416 {
+                    st.force_next_range_416 = false;
+                    drop(st);
+                    return write_response(
+                        &mut stream,
+                        416,
+                        "Range Not Satisfiable",
+                        &[("Content-Range", format!("bytes */{}", node.data.len()))],
+                        b"",
+                    )
+                    .await;
+                }
                 if let Some((start, end)) = parse_byte_range(range, node.data.len()) {
                     hdrs.push((
                         "Content-Range",
@@ -767,7 +954,12 @@ async fn handle_connection(
                 .await;
             }
 
-            let etag = st.next_etag(req.body.len());
+            let reported_len = if req.body.is_empty() && req.body_len > 0 {
+                Some(req.body_len)
+            } else {
+                None
+            };
+            let etag = st.next_etag(req.body_len);
             let mtime = now_secs();
             let existed = existing.is_some();
             st.nodes.insert(
@@ -775,6 +967,7 @@ async fn handle_connection(
                 Node {
                     is_dir: false,
                     data: req.body,
+                    reported_len,
                     etag: etag.clone(),
                     mtime_secs: mtime,
                     canonical_path: rel,
@@ -804,6 +997,7 @@ async fn handle_connection(
                 Node {
                     is_dir: true,
                     data: Vec::new(),
+                    reported_len: None,
                     etag: None,
                     mtime_secs: now_secs(),
                     canonical_path: rel,
@@ -869,7 +1063,8 @@ async fn handle_connection(
             }
 
             let overwrite = req.headers.get("overwrite").map_or("T", String::as_str);
-            let dst_exists = st.nodes.contains_key(&dst_k);
+            let dst_node = st.nodes.get(&dst_k).cloned();
+            let dst_exists = dst_node.is_some();
             if dst_exists
                 && (overwrite.eq_ignore_ascii_case("F") || !st.config.atomic_move_overwrite)
             {
@@ -880,6 +1075,21 @@ async fn handle_connection(
                     "Precondition Failed",
                     &[],
                     b"destination exists / overwrite refused",
+                )
+                .await;
+            }
+            if st.config.enforce_if_match
+                && let Some(if_hdr) = req.headers.get("if")
+                && let Some(expected_dst_etag) = extract_if_header_etag(if_hdr)
+                && dst_node.as_ref().and_then(|n| n.etag.as_deref()) != Some(expected_dst_etag)
+            {
+                drop(st);
+                return write_response(
+                    &mut stream,
+                    412,
+                    "Precondition Failed",
+                    &[],
+                    b"destination etag mismatch in If header",
                 )
                 .await;
             }
@@ -954,6 +1164,13 @@ async fn handle_connection(
     }
 }
 
+fn extract_if_header_etag(header: &str) -> Option<&str> {
+    // Parse RFC 4918 §10.4.2 tagged-list `If: <uri> (["etag"])`.
+    let start = header.find('[')?;
+    let end = header[start + 1..].find(']')?;
+    Some(header[start + 1..start + 1 + end].trim())
+}
+
 fn extract_url_path(url: &str) -> &str {
     if let Some((_, rest)) = url.split_once("://") {
         rest.find('/').map_or("/", |idx| &rest[idx..])
@@ -1009,7 +1226,7 @@ fn build_propfind_response(root_prefix: &str, node: &Node) -> String {
     } else {
         format!(
             "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getlastmodified>{last_mod}</D:getlastmodified>{etag_xml}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-            node.data.len()
+            node.reported_len.unwrap_or(node.data.len())
         )
     }
 }

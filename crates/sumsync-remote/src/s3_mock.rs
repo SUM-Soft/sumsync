@@ -78,6 +78,7 @@ struct MultipartSession {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServerState {
     config: MockS3Config,
     objects: BTreeMap<String, StoredObject>,
@@ -93,7 +94,26 @@ struct ServerState {
     fail_next_upload_part: Option<u16>,
     fail_next_complete: Option<u16>,
     fail_next_delete: Option<u16>,
+    fail_next_delete_key: Option<(String, u16)>,
     requests: Vec<RecordedS3Request>,
+    /// Optional override for `max-keys` page size on `ListObjectsV2`.
+    list_page_size_override: Option<usize>,
+    /// Number of `ListObjectsV2` pages served so far.
+    list_page_count: u64,
+    /// When set to `(page_num, status)`, fails that 1-based `ListObjectsV2` page with `status`.
+    fail_list_page: Option<(u64, u16)>,
+    /// When `true`, omits `<NextContinuationToken>` even while `<IsTruncated>true</IsTruncated>`.
+    omit_next_continuation_token: bool,
+    /// When `true`, repeats the same `<NextContinuationToken>` on every truncated page.
+    repeat_continuation_token: bool,
+    /// When set, forces the next `HEAD` response to return this `ETag`.
+    override_next_head_etag: Option<String>,
+    /// When `true`, forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
+    force_next_range_416: bool,
+    /// Forces the next `CopyObject` request to return HTTP `200 OK` with an in-body `<Error>` XML.
+    copy_returns_200_error: bool,
+    /// Optional forced HTTP status for the next `CopyObject` request (e.g. `307`).
+    fail_next_copy_status: Option<u16>,
     /// Optional deterministic clock offset for `Last-Modified` timestamps (seconds).
     clock_offset_secs: u64,
 }
@@ -115,7 +135,17 @@ impl ServerState {
             fail_next_upload_part: None,
             fail_next_complete: None,
             fail_next_delete: None,
+            fail_next_delete_key: None,
             requests: Vec::new(),
+            list_page_size_override: None,
+            list_page_count: 0,
+            fail_list_page: None,
+            omit_next_continuation_token: false,
+            repeat_continuation_token: false,
+            override_next_head_etag: None,
+            force_next_range_416: false,
+            copy_returns_200_error: false,
+            fail_next_copy_status: None,
             clock_offset_secs: 0,
         }
     }
@@ -302,6 +332,58 @@ impl TestS3Server {
     /// Injects a failure HTTP status on the next `DeleteObject`.
     pub async fn fail_next_delete(&self, status: u16) {
         self.state.lock().await.fail_next_delete = Some(status);
+    }
+
+    /// Injects a failure HTTP status on the next `DeleteObject` targeting `key` specifically
+    /// (ignoring `probe_root()`'s `.condprobe-*` cleanup deletes).
+    pub async fn fail_next_delete_key(&self, key: &str, status: u16) {
+        self.state.lock().await.fail_next_delete_key =
+            Some((key.trim_start_matches('/').to_owned(), status));
+    }
+
+    /// Forces `ListObjectsV2` to cap each page at `page_size` keys.
+    pub async fn set_list_page_size(&self, page_size: Option<usize>) {
+        self.state.lock().await.list_page_size_override = page_size;
+    }
+
+    /// Forces 1-based `ListObjectsV2` page `page_num` to fail with HTTP `status`.
+    pub async fn fail_list_page(&self, page_num: u64, status: u16) {
+        self.state.lock().await.fail_list_page = Some((page_num, status));
+    }
+
+    /// Configures `ListObjectsV2` to emit `<IsTruncated>true</IsTruncated>` with no token.
+    pub async fn set_omit_next_continuation_token(&self, omit: bool) {
+        self.state.lock().await.omit_next_continuation_token = omit;
+    }
+
+    /// Configures `ListObjectsV2` to repeat the same `<NextContinuationToken>` forever.
+    pub async fn set_repeat_continuation_token(&self, repeat: bool) {
+        self.state.lock().await.repeat_continuation_token = repeat;
+    }
+
+    /// Forces the next `HEAD` response to report a mismatched `ETag`.
+    pub async fn override_next_head_etag(&self, etag: String) {
+        self.state.lock().await.override_next_head_etag = Some(etag);
+    }
+
+    /// Forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
+    pub async fn force_next_range_416(&self) {
+        self.state.lock().await.force_next_range_416 = true;
+    }
+
+    /// Forces the next `CopyObject` request to return `200 OK` with an S3 in-body `<Error>`.
+    pub async fn set_copy_returns_200_error(&self, enabled: bool) {
+        self.state.lock().await.copy_returns_200_error = enabled;
+    }
+
+    /// Forces the next `CopyObject` request to return `status` (e.g. `307`).
+    pub async fn fail_next_copy_status(&self, status: u16) {
+        self.state.lock().await.fail_next_copy_status = Some(status);
+    }
+
+    /// Returns the number of `ListObjectsV2` pages served.
+    pub async fn list_page_count(&self) -> u64 {
+        self.state.lock().await.list_page_count
     }
 }
 
@@ -765,7 +847,21 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
             xml.push_str("</ListMultipartUploadsResult>");
             HttpResp::xml(200, "OK", xml)
         }
-        ("GET", true) => handle_list_objects_v2(&st, &bucket, &params),
+        ("GET", true) => {
+            st.list_page_count += 1;
+            if let Some((page_num, status)) = st.fail_list_page
+                && st.list_page_count == page_num
+            {
+                st.fail_list_page = None;
+                return HttpResp::s3_error(
+                    status,
+                    "Internal Server Error",
+                    "InternalError",
+                    "injected ListObjectsV2 page failure",
+                );
+            }
+            handle_list_objects_v2(&st, &bucket, &params)
+        }
         ("POST", true) if params.contains_key("delete") => {
             let body = String::from_utf8_lossy(&req.body);
             let mut deleted = String::new();
@@ -792,26 +888,49 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
         }
 
         // --- Object-level operations ---
-        ("HEAD", false) => match st.objects.get(&key) {
-            Some(obj) => HttpResp {
-                status: 200,
-                reason: "OK",
-                headers: vec![
-                    ("Content-Length".to_owned(), obj.data.len().to_string()),
-                    ("ETag".to_owned(), obj.etag.clone()),
-                    ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
-                ],
-                body: Vec::new(),
-            },
+        ("HEAD", false) => match st.objects.get(&key).cloned() {
+            Some(obj) => {
+                let etag = st.override_next_head_etag.take().unwrap_or(obj.etag);
+                HttpResp {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![
+                        ("Content-Length".to_owned(), obj.data.len().to_string()),
+                        ("ETag".to_owned(), etag),
+                        ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
+                    ],
+                    body: Vec::new(),
+                }
+            }
             None => HttpResp::s3_error(404, "Not Found", "NoSuchKey", "key not found"),
         },
         ("GET", false) => match st.objects.get(&key) {
             Some(obj) => {
+                if st.config.enforce_conditionals
+                    && let Some(im) = req.headers.get("if-match")
+                    && obj.etag != im.trim()
+                {
+                    return HttpResp::s3_error(
+                        412,
+                        "Precondition Failed",
+                        "PreconditionFailed",
+                        "ETag mismatch on GET",
+                    );
+                }
                 if let Some(range) = req.headers.get("range")
                     && let Some(spec) = range.strip_prefix("bytes=")
                     && let Some((start_s, end_s)) = spec.split_once('-')
                     && let Ok(start) = start_s.parse::<usize>()
                 {
+                    if st.force_next_range_416 {
+                        st.force_next_range_416 = false;
+                        return HttpResp::s3_error(
+                            416,
+                            "Range Not Satisfiable",
+                            "InvalidRange",
+                            "injected mid-stream truncation 416",
+                        );
+                    }
                     let total = obj.data.len();
                     if start >= total && total > 0 {
                         return HttpResp::s3_error(
@@ -964,6 +1083,18 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
             HttpResp::empty(204, "No Content")
         }
         ("PUT", false) if req.headers.contains_key("x-amz-copy-source") => {
+            if let Some(status) = st.fail_next_copy_status.take() {
+                return HttpResp::empty(status, "Redirect");
+            }
+            if st.copy_returns_200_error {
+                st.copy_returns_200_error = false;
+                return HttpResp::s3_error(
+                    200,
+                    "OK",
+                    "InternalError",
+                    "simulated 200 OK copy error",
+                );
+            }
             let raw_src = req.headers["x-amz-copy-source"].trim_start_matches('/');
             let (_, src_key) =
                 extract_bucket_and_key(&format!("/{raw_src}"), None, &st.config.bucket);
@@ -1039,6 +1170,17 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
             }
         }
         ("DELETE", false) => {
+            if let Some((ref target_key, status)) = st.fail_next_delete_key
+                && target_key == &key
+            {
+                st.fail_next_delete_key = None;
+                return HttpResp::s3_error(
+                    status,
+                    "Error",
+                    "InternalError",
+                    "injected delete failure",
+                );
+            }
             if let Some(status) = st.fail_next_delete.take() {
                 return HttpResp::s3_error(
                     status,
@@ -1064,10 +1206,13 @@ fn handle_list_objects_v2(
 ) -> HttpResp {
     let prefix = params.get("prefix").map_or("", String::as_str);
     let delimiter = params.get("delimiter").map_or("", String::as_str);
-    let max_keys: usize = params
+    let mut max_keys: usize = params
         .get("max-keys")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_000);
+    if let Some(cap) = st.list_page_size_override {
+        max_keys = max_keys.min(cap);
+    }
     let continuation = params.get("continuation-token").map_or("", String::as_str);
 
     let mut contents = Vec::new();
@@ -1077,7 +1222,7 @@ fn handle_list_objects_v2(
         if !k.starts_with(prefix) {
             continue;
         }
-        if !continuation.is_empty() && k.as_str() <= continuation {
+        if !continuation.is_empty() && k.as_str() <= continuation && !st.repeat_continuation_token {
             continue;
         }
         if !delimiter.is_empty() {
@@ -1094,7 +1239,13 @@ fn handle_list_objects_v2(
     let is_truncated = contents.len() > max_keys;
     let next_token = if is_truncated {
         contents.truncate(max_keys);
-        contents.last().map(|(k, _)| (*k).clone())
+        if st.omit_next_continuation_token {
+            None
+        } else if st.repeat_continuation_token {
+            Some("stuck-token".to_owned())
+        } else {
+            contents.last().map(|(k, _)| (*k).clone())
+        }
     } else {
         None
     };

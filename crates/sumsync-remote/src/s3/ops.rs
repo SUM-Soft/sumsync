@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use opendal::raw::oio::List as _;
-use opendal::raw::{Access as _, OpList, normalize_path};
+use opendal::raw::{Access as _, HttpClient, OpList, normalize_path};
 use opendal::{Metadata, Operator};
 use sumsync_model::{
     ContentHash, DirectoryPruneDecision, EndpointCapabilities, EndpointSnapshot, EntryKind,
@@ -17,17 +17,19 @@ use sumsync_model::{
 };
 use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ResumeContext, ScanOptions,
-    ScanResult, StorageEndpoint, StorageError, WriteReceipt, is_matching_temp_file,
+    ScanResult, StorageEndpoint, StorageError, WriteReceipt, is_matching_temp_file, temp_file_name,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 
 use super::http::{CapturedS3HttpResponse, S3HttpRequestOverrides, with_s3_http_context};
+use super::sigv4::{SignedCopyObjectParams, build_signed_copy_object_request};
 use super::{
-    S3_MULTIPART_PART_SIZE, S3Endpoint, entry_from_metadata, map_s3_error, verify_expected_state,
+    S3_MULTIPART_PART_SIZE, S3Endpoint, entry_from_metadata, map_s3_error, multipart_part_size_for,
+    verify_expected_state,
 };
 use crate::common::{is_system_scan_entry, normalize_sibling_names};
-use crate::webdav::strong_if_match_value;
+use crate::webdav::{parse_retry_after_secs, strong_if_match_value};
 
 /// Bounded streaming chunk size (`64 KiB`).
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -162,6 +164,93 @@ fn synthetic_dir_entry(path: &RelPath) -> FileEntry {
         symlink_target: None,
         unix_mode: None,
     }
+}
+
+/// Probes S3 conditional `PutObject If-None-Match: *` and `DeleteObject If-Match` enforcement
+/// using a CSPRNG nonce-scoped `.sumsync.tmp.<job8>.condprobe-<nonce>` key with guaranteed
+/// cleanup (`docs/specs/remote.md` §8.3.2, §8.4.3).
+///
+/// Returns `true` ONLY when BOTH conditional overwrite rejection (`412`/`409`) AND conditional
+/// delete rejection (`412`/`409`) are enforced by the server. Never fails `probe_root()`.
+async fn probe_s3_conditionals(endpoint: &S3Endpoint, op: &Operator) -> bool {
+    let mut nonce_bytes = [0u8; 16];
+    if getrandom::fill(&mut nonce_bytes).is_err() {
+        return false;
+    }
+    let mut nonce = String::with_capacity(32);
+    for b in nonce_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(nonce, "{b:02x}");
+    }
+    let probe_name = temp_file_name(&endpoint.job8, &format!("condprobe-{nonce}"));
+    let Ok(probe_rel) = RelPath::new(probe_name) else {
+        return false;
+    };
+    let wire = probe_rel.as_str().to_owned();
+    let bogus_etag = format!("\"sumsync-condprobe-bogus-{nonce}\"");
+
+    let (put1_res, put1_cap) = with_s3_http_context(
+        S3HttpRequestOverrides::default(),
+        op.write_with(&wire, Bytes::from_static(b"sumsync-condprobe-v1"))
+            .if_not_exists(true),
+    )
+    .await;
+    if put1_res.is_err() {
+        return false;
+    }
+    let mut latest_etag = strong_if_match_value(put1_cap.last_etag.as_deref());
+
+    // Step 1: verify `PutObject If-None-Match: *` rejects overwriting the existing probe key.
+    let (put2_res, put2_cap) = with_s3_http_context(
+        S3HttpRequestOverrides::default(),
+        op.write_with(&wire, Bytes::from_static(b"sumsync-condprobe-v2"))
+            .if_not_exists(true),
+    )
+    .await;
+    let put_enforced = match put2_res {
+        Ok(_) => {
+            // Server ignored `If-None-Match: *` and clobbered the probe object.
+            if let Some(new_etag) = strong_if_match_value(put2_cap.last_etag.as_deref()) {
+                latest_etag = Some(new_etag);
+            }
+            false
+        }
+        Err(_) => matches!(put2_cap.last_status, Some(409 | 412)),
+    };
+
+    // Step 2: verify `DeleteObject If-Match: <bogus>` rejects deleting the probe key.
+    let (del_bogus_res, del_bogus_cap) = with_s3_http_context(
+        S3HttpRequestOverrides {
+            delete_if_match: Some(bogus_etag),
+            ..S3HttpRequestOverrides::default()
+        },
+        op.delete(&wire),
+    )
+    .await;
+    let mut already_deleted = false;
+    let delete_enforced = match del_bogus_res {
+        Ok(()) => {
+            // Server ignored `DeleteObject If-Match` and deleted our probe key!
+            already_deleted = true;
+            false
+        }
+        Err(_) => matches!(del_bogus_cap.last_status, Some(409 | 412)),
+    };
+
+    // Guaranteed cleanup of the nonce-scoped probe key.
+    if !already_deleted {
+        let cleanup_if_match = if delete_enforced { latest_etag } else { None };
+        let _ = with_s3_http_context(
+            S3HttpRequestOverrides {
+                delete_if_match: cleanup_if_match,
+                ..S3HttpRequestOverrides::default()
+            },
+            op.delete(&wire),
+        )
+        .await;
+    }
+
+    put_enforced && delete_enforced
 }
 
 /// Checks exact object key, explicit 0-byte `dir/` marker, and virtual prefix existence.
@@ -366,6 +455,7 @@ impl StorageEndpoint for S3Endpoint {
     fn capabilities(&self) -> EndpointCapabilities {
         let mut caps = EndpointCapabilities::s3_object_store();
         caps.root_prefix_len = self.normalized_root.trim_matches('/').len();
+        caps.supports_atomic_rename = self.read_state().supports_atomic_rename;
         caps
     }
 
@@ -399,6 +489,12 @@ impl StorageEndpoint for S3Endpoint {
                 cap.last_retry_after_secs,
             ));
         }
+
+        // Probe conditional `PutObject If-None-Match: *` and `DeleteObject If-Match` enforcement
+        // using a nonce-scoped `.sumsync.tmp.<job8>.condprobe-<nonce>` key with guaranteed cleanup
+        // (§8.3.2, §8.4.3, I2/I12). Downgrade `supports_atomic_rename = false` when absent.
+        let conditionals_ok = probe_s3_conditionals(self, op).await;
+        self.set_supports_atomic_rename(conditionals_ok);
 
         let endpoint_label = self
             .config
@@ -534,6 +630,17 @@ impl StorageEndpoint for S3Endpoint {
                 }
 
                 let is_dir = tree.is_dir(&raw_rel_str);
+                let is_file = tree.files.contains_key(&raw_rel_str);
+                if is_dir && is_file {
+                    // File + prefix collision (e.g. both `"foo"` and `"foo/bar.txt"` exist in S3):
+                    // emit a ScanIssue and omit BOTH conflicting forms so neither silently hides
+                    // or deletes the other.
+                    issues.push(ScanIssue::NormalizationCollision {
+                        normalized_path: rel_path.clone(),
+                        raw_names: vec![raw_rel_str.clone(), format!("{raw_rel_str}/")],
+                    });
+                    continue;
+                }
                 if is_dir {
                     let dir_entry = if let Some(meta) = tree.dir_markers.get(&raw_rel_str) {
                         let mut e = entry_from_metadata(&rel_path, meta, None);
@@ -588,6 +695,7 @@ impl StorageEndpoint for S3Endpoint {
             with_s3_http_context(S3HttpRequestOverrides::default(), op.stat(&wire)).await;
         let meta = stat_res.map_err(|err| map_s3_error(&err, &stat_cap, Some(path), false))?;
         let total_size = meta.content_length();
+        let strong_etag = strong_if_match_value(meta.etag().or(stat_cap.last_etag.as_deref()));
 
         let (reader_res, cap) =
             with_s3_http_context(S3HttpRequestOverrides::default(), op.reader(&wire)).await;
@@ -600,13 +708,20 @@ impl StorageEndpoint for S3Endpoint {
             let mut pos = offset;
             while pos < total_size {
                 let end = pos.saturating_add(STREAM_CHUNK_SIZE as u64).min(total_size);
-                let (res, cap) =
-                    with_s3_http_context(S3HttpRequestOverrides::default(), reader.read(pos..end))
-                        .await;
+                let overrides = S3HttpRequestOverrides {
+                    get_if_match: strong_etag.clone(),
+                    ..S3HttpRequestOverrides::default()
+                };
+                let (res, cap) = with_s3_http_context(overrides, reader.read(pos..end)).await;
                 match res {
                     Ok(buf) => {
                         let bytes = buf.to_bytes();
                         if bytes.is_empty() {
+                            let _ = tx
+                                .send(Err(StorageError::Transient(format!(
+                                    "premature empty read on S3 object '{path_owned}' at offset {pos}/{total_size}"
+                                ))))
+                                .await;
                             break;
                         }
                         pos = pos.saturating_add(bytes.len() as u64);
@@ -615,7 +730,16 @@ impl StorageEndpoint for S3Endpoint {
                         }
                     }
                     Err(err) => {
+                        // Never treat HTTP 416 mid-stream as clean EOF (concurrent truncation!).
                         if cap.last_status == Some(416) {
+                            let _ = tx
+                                .send(Err(StorageError::PreconditionFailed {
+                                    path: path_owned,
+                                    reason: format!(
+                                        "HTTP 416 Range Not Satisfiable at offset {pos}/{total_size} (remote object shrank or mutated)"
+                                    ),
+                                }))
+                                .await;
                             break;
                         }
                         let _ = tx
@@ -670,7 +794,7 @@ impl StorageEndpoint for S3Endpoint {
             }
         }
 
-        let (bytes_written, stream_hash, source_hash) = if total_size
+        let (bytes_written, stream_hash, source_hash, committed_etag) = if total_size
             <= S3_MULTIPART_PART_SIZE as u64
         {
             // --- Single-part PutObject (`<= 8 MiB`) ---
@@ -695,13 +819,11 @@ impl StorageEndpoint for S3Endpoint {
                 with_s3_http_context(S3HttpRequestOverrides::default(), fut).await;
             put_res.map_err(|err| map_s3_error(&err, &put_cap, Some(path), false))?;
 
-            (bytes_written, stream_hash, source_hash)
+            (bytes_written, stream_hash, source_hash, put_cap.last_etag)
         } else {
-            // --- Multipart Upload (`> 8 MiB`, `8 MiB` parts) ---
-            let mut w_fut = op
-                .writer_with(&target_wire)
-                .chunk(S3_MULTIPART_PART_SIZE)
-                .concurrent(1);
+            // --- Multipart Upload (`> 8 MiB`, dynamically scaled >= 8 MiB parts for > 80 GiB) ---
+            let part_size = multipart_part_size_for(total_size);
+            let mut w_fut = op.writer_with(&target_wire).chunk(part_size).concurrent(1);
             if if_not_exists {
                 w_fut = w_fut.if_not_exists(true);
             } else if let Some(ref etag) = if_match {
@@ -715,7 +837,7 @@ impl StorageEndpoint for S3Endpoint {
             let mut stream = stream;
             let mut hasher = ContentHasher::new(HashAlgorithm::Blake3);
             let mut read_buf = vec![0u8; STREAM_CHUNK_SIZE];
-            let mut part_buf = BytesMut::with_capacity(S3_MULTIPART_PART_SIZE);
+            let mut part_buf = BytesMut::with_capacity(part_size.min(S3_MULTIPART_PART_SIZE));
             let mut bytes_written: u64 = 0;
 
             loop {
@@ -732,17 +854,27 @@ impl StorageEndpoint for S3Endpoint {
                     break;
                 }
 
+                let next_total = bytes_written.saturating_add(n as u64);
+                if next_total > total_size {
+                    guard.abort_now().await;
+                    return Err(StorageError::VerificationMismatch {
+                        path: path.clone(),
+                        expected: format!("{total_size} bytes"),
+                        actual: format!(">{total_size} bytes"),
+                    });
+                }
+
                 let mut remaining = &read_buf[..n];
                 hasher.update(remaining);
-                bytes_written = bytes_written.saturating_add(n as u64);
+                bytes_written = next_total;
 
                 while !remaining.is_empty() {
-                    let space = S3_MULTIPART_PART_SIZE - part_buf.len();
+                    let space = part_size - part_buf.len();
                     let take = space.min(remaining.len());
                     part_buf.extend_from_slice(&remaining[..take]);
                     remaining = &remaining[take..];
 
-                    if part_buf.len() == S3_MULTIPART_PART_SIZE {
+                    if part_buf.len() == part_size {
                         let part = part_buf.split().freeze();
                         let write_res = {
                             let mut locked = guard.slot.lock().await;
@@ -803,7 +935,7 @@ impl StorageEndpoint for S3Endpoint {
                 }
             };
 
-            let close_res = {
+            let (close_res, close_cap) = {
                 let mut locked = guard.slot.lock().await;
                 if let Some(ref mut w) = *locked {
                     with_s3_http_context(S3HttpRequestOverrides::default(), w.close()).await
@@ -811,13 +943,14 @@ impl StorageEndpoint for S3Endpoint {
                     unreachable!("multipart writer unexpectedly missing")
                 }
             };
-            if let (Err(err), cap) = close_res {
+            if let Err(err) = close_res {
                 guard.abort_now().await;
-                return Err(map_s3_error(&err, &cap, Some(path), false));
+                return Err(map_s3_error(&err, &close_cap, Some(path), false));
             }
 
             guard.disarm();
-            (bytes_written, stream_hash, source_hash)
+            let committed_etag = close_cap.last_complete_etag.or(close_cap.last_etag);
+            (bytes_written, stream_hash, source_hash, committed_etag)
         };
 
         if verify == VerifyPolicy::VerifyReadBack {
@@ -840,6 +973,16 @@ impl StorageEndpoint for S3Endpoint {
                     "S3 object '{path}' vanished immediately after write"
                 ))
             })?;
+
+        // Fail closed if a concurrent writer replaced the object between commit and post-write stat.
+        if let Some(ref expected_etag) = committed_etag
+            && let Some(ref actual_etag) = entry.etag
+            && expected_etag.trim() != actual_etag.trim()
+        {
+            return Err(StorageError::Transient(format!(
+                "S3 object '{path}' ETag changed between commit ({expected_etag}) and post-write stat ({actual_etag})"
+            )));
+        }
 
         let verified_hash = match verify {
             VerifyPolicy::SizeOnly => None,
@@ -916,29 +1059,86 @@ impl StorageEndpoint for S3Endpoint {
                 .or(src_entry.etag.as_deref()),
         );
 
-        let mut copy_fut = op.copy_with(&from_wire, &to_wire);
-        if expected_target.exists {
-            if let Some(dst_etag) = strong_if_match_value(
+        let dst_if_match = if expected_target.exists {
+            strong_if_match_value(
                 expected_target
                     .etag
                     .as_deref()
                     .or_else(|| dst_actual.as_ref().and_then(|e| e.etag.as_deref())),
-            ) {
-                copy_fut = copy_fut.if_match(&dst_etag);
-            }
+            )
         } else {
-            copy_fut = copy_fut.if_not_exists(true);
-        }
+            None
+        };
 
-        // Rely on the pre-op `stat_wire` + `verify_expected_state` above for source verification
-        // rather than injecting an unsigned post-signing `x-amz-copy-source-if-match` header.
-        let (copy_res, copy_cap) =
-            with_s3_http_context(S3HttpRequestOverrides::default(), copy_fut).await;
-        copy_res.map_err(|err| map_s3_error(&err, &copy_cap, Some(to), false))?;
+        // Sign `CopyObject` directly with AWS SigV4 so `x-amz-copy-source-if-match` is included in
+        // `SignedHeaders` (avoiding 403 SignatureDoesNotMatch and closing the source TOCTOU gap,
+        // **I12**).
+        let secret_key = self.secret_access_key().await?;
+        let from_bucket_key = self.bucket_relative_key(&from_wire);
+        let to_bucket_key = self.bucket_relative_key(&to_wire);
+        let copy_req = build_signed_copy_object_request(&SignedCopyObjectParams {
+            endpoint_url: self.config.endpoint_url.as_deref(),
+            region: &self.config.region,
+            bucket: &self.config.bucket,
+            path_style: self.config.path_style,
+            access_key_id: &self.config.access_key_id,
+            secret_access_key: &secret_key,
+            from_key: &from_bucket_key,
+            to_key: &to_bucket_key,
+            copy_source_if_match: src_if_match.as_deref(),
+            dest_if_match: dst_if_match.as_deref(),
+            dest_if_not_exists: !expected_target.exists,
+        })
+        .map_err(|err| StorageError::Permanent(format!("failed to sign S3 CopyObject: {err}")))?;
+
+        let http_client = HttpClient::new().map_err(|err| {
+            StorageError::Transient(format!(
+                "failed to create HTTP client for CopyObject: {err}"
+            ))
+        })?;
+        let copy_resp = http_client.send(copy_req).await.map_err(|err| {
+            StorageError::Transient(format!("S3 CopyObject '{from}' -> '{to}' failed: {err}"))
+        })?;
+        let copy_status = copy_resp.status().as_u16();
+        let copy_retry_after = copy_resp
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after_secs);
+        if copy_status >= 400 {
+            let cap = CapturedS3HttpResponse {
+                last_status: Some(copy_status),
+                last_retry_after_secs: copy_retry_after,
+                ..CapturedS3HttpResponse::default()
+            };
+            let op_err = opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                format!("S3 CopyObject returned HTTP {copy_status}"),
+            );
+            return Err(map_s3_error(&op_err, &cap, Some(to), false));
+        }
+        if !(200..300).contains(&copy_status) {
+            return Err(StorageError::Transient(format!(
+                "S3 CopyObject '{from}' -> '{to}' returned unexpected non-2xx HTTP {copy_status}"
+            )));
+        }
+        // S3 `CopyObject` can report failures inside a `200 OK` XML `<Error>` body; verify
+        // `<CopyObjectResult>` is present before deleting `from_wire` (**I2**).
+        let copy_body_bytes = copy_resp.into_body().to_bytes();
+        let copy_body = String::from_utf8_lossy(&copy_body_bytes);
+        if copy_body.contains("<Error>")
+            || copy_body.contains(":Error>")
+            || !(copy_body.contains("<CopyObjectResult") || copy_body.contains(":CopyObjectResult"))
+        {
+            return Err(StorageError::Transient(format!(
+                "S3 CopyObject '{from}' -> '{to}' returned 2xx without valid CopyObjectResult (refusing to delete source)"
+            )));
+        }
 
         let (del_res, del_cap) = with_s3_http_context(
             S3HttpRequestOverrides {
                 delete_if_match: src_if_match,
+                ..S3HttpRequestOverrides::default()
             },
             op.delete(&from_wire),
         )
@@ -1037,9 +1237,14 @@ impl StorageEndpoint for S3Endpoint {
 
         let delete_if_match =
             strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()));
-        let (del_res, del_cap) =
-            with_s3_http_context(S3HttpRequestOverrides { delete_if_match }, op.delete(&wire))
-                .await;
+        let (del_res, del_cap) = with_s3_http_context(
+            S3HttpRequestOverrides {
+                delete_if_match,
+                ..S3HttpRequestOverrides::default()
+            },
+            op.delete(&wire),
+        )
+        .await;
         match del_res {
             Ok(()) => {
                 self.forget_raw_rel(path);

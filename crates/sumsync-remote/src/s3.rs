@@ -48,15 +48,37 @@ use crate::common::{
 };
 
 mod http;
+mod list_guard;
 mod ops;
+mod sigv4;
 
 use self::http::{CapturedS3HttpResponse, S3HttpFetch};
 
 /// Default maximum number of concurrent S3 operations.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 
-/// Single-part upload threshold and multipart upload part size (`8 MiB`, §8.4.3).
+/// Single-part upload threshold and minimum multipart upload part size (`8 MiB`, §8.4.3).
 pub const S3_MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// Maximum number of parts allowed by AWS S3 Multipart Upload.
+pub const S3_MAX_MULTIPART_PARTS: u64 = 10_000;
+
+/// Computes the multipart upload part size for `total_size` bytes.
+///
+/// Uses [`S3_MULTIPART_PART_SIZE`] (`8 MiB`) for objects up to `80 GiB` and scales upward in
+/// `1 MiB` increments above `80 GiB` so the total part count never exceeds
+/// [`S3_MAX_MULTIPART_PARTS`] (10,000).
+#[must_use]
+pub fn multipart_part_size_for(total_size: u64) -> usize {
+    let min_part = S3_MULTIPART_PART_SIZE as u64;
+    if total_size <= min_part.saturating_mul(S3_MAX_MULTIPART_PARTS) {
+        return S3_MULTIPART_PART_SIZE;
+    }
+    let mib = 1024 * 1024u64;
+    let raw = total_size.div_ceil(S3_MAX_MULTIPART_PARTS);
+    let rounded = raw.div_ceil(mib).saturating_mul(mib);
+    usize::try_from(rounded.max(min_part)).unwrap_or(usize::MAX)
+}
 
 /// Non-secret S3 connection metadata plus the [`SecretStore`] resolving `secret_access_key`
 /// (`docs/specs/remote.md` §8.2.2, §8.4.3).
@@ -105,12 +127,26 @@ impl fmt::Debug for S3EndpointConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct RuntimeState {
     pub root_fingerprint: Option<String>,
+    /// Probed conditional write/delete support (`If-None-Match: *` + `DeleteObject If-Match`).
+    /// Starts `true` and is downgraded to `false` by `probe_root()` when the server ignores
+    /// conditional headers (`docs/specs/remote.md` §8.3.2, §8.4.3).
+    pub supports_atomic_rename: bool,
     /// Sparse NFC `RelPath` -> raw on-wire relative key overrides for entries whose server key
     /// differs from its NFC form (§8.3.3).
     pub raw_rel: HashMap<RelPath, String>,
+}
+
+impl Default for RuntimeState {
+    fn default() -> Self {
+        Self {
+            root_fingerprint: None,
+            supports_atomic_rename: true,
+            raw_rel: HashMap::new(),
+        }
+    }
 }
 
 /// Pure-Rust S3 [`sumsync_storage::StorageEndpoint`] over `opendal 0.57` + `rustls` (`ring`).
@@ -226,6 +262,44 @@ impl S3Endpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Fetches the S3 `secret_access_key` strictly from [`SecretStore`] as a `SecretString`.
+    pub(crate) async fn secret_access_key(&self) -> Result<secrecy::SecretString, StorageError> {
+        let key = remote_secret_key(
+            RemoteProtocol::S3,
+            RemoteSecretField::SecretAccessKey,
+            &self.config.profile_name,
+        )
+        .map_err(|err| StorageError::Permanent(err.to_string()))?;
+        self.config
+            .secret_store
+            .get_secret(&key)
+            .await
+            .map_err(|err| {
+                StorageError::PermissionDenied(format!(
+                    "failed to read S3 secret access key from secret store for profile '{}': {err}",
+                    self.config.profile_name
+                ))
+            })?
+            .ok_or_else(|| {
+                StorageError::PermissionDenied(format!(
+                    "S3 secret access key not found in secret store for profile '{}' (expected key '{key}')",
+                    self.config.profile_name
+                ))
+            })
+    }
+
+    /// Joins `normalized_root` and a root-relative wire key into a bucket-relative key (no
+    /// leading `/`).
+    pub(crate) fn bucket_relative_key(&self, rel_wire: &str) -> String {
+        let root = self.normalized_root.trim_matches('/');
+        let rel = rel_wire.trim_matches('/');
+        match (root.is_empty(), rel.is_empty()) {
+            (true, _) => rel.to_owned(),
+            (false, true) => root.to_owned(),
+            (false, false) => format!("{root}/{rel}"),
+        }
+    }
+
     /// Lazily initializes the `opendal::Operator` over `services-s3` with `rustls` (`ring`).
     ///
     /// Retrieves `secret_access_key` strictly from [`SecretStore`] and disables implicit AWS
@@ -233,29 +307,7 @@ impl S3Endpoint {
     pub(crate) async fn operator(&self) -> Result<&Operator, StorageError> {
         self.operator
             .get_or_try_init(|| async {
-                let key = remote_secret_key(
-                    RemoteProtocol::S3,
-                    RemoteSecretField::SecretAccessKey,
-                    &self.config.profile_name,
-                )
-                .map_err(|err| StorageError::Permanent(err.to_string()))?;
-                let secret_key = self
-                    .config
-                    .secret_store
-                    .get_secret(&key)
-                    .await
-                    .map_err(|err| {
-                        StorageError::PermissionDenied(format!(
-                            "failed to read S3 secret access key from secret store for profile '{}': {err}",
-                            self.config.profile_name
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        StorageError::PermissionDenied(format!(
-                            "S3 secret access key not found in secret store for profile '{}' (expected key '{key}')",
-                            self.config.profile_name
-                        ))
-                    })?;
+                let secret_key = self.secret_access_key().await?;
 
                 let mut builder = S3::default()
                     .bucket(&self.config.bucket)
@@ -325,6 +377,10 @@ impl S3Endpoint {
 
     pub(crate) fn set_root_fingerprint(&self, fingerprint: String) {
         self.write_state().root_fingerprint = Some(fingerprint);
+    }
+
+    pub(crate) fn set_supports_atomic_rename(&self, supported: bool) {
+        self.write_state().supports_atomic_rename = supported;
     }
 }
 
@@ -461,6 +517,9 @@ pub(crate) fn map_s3_error(
             op: detail,
         },
         opendal::ErrorKind::ConfigInvalid => StorageError::Permanent(detail),
+        _ if err.is_temporary() && captured.last_status.is_some() => {
+            StorageError::Transient(detail)
+        }
         _ if is_root_op => StorageError::RootUnavailable(detail),
         _ => StorageError::Transient(detail),
     }
