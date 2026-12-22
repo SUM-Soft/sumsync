@@ -80,6 +80,17 @@ pub struct MockFaults {
     /// WRITE ordinal counter, RESET on every `arm_fail_write_on_nth` so the armed Nth write is
     /// deterministic regardless of prior server traffic (e.g. `probe_root` case-probe writes).
     write_ordinal: AtomicUsize,
+    /// One-shot CRASH-01 fault: perform the next `rename` / `posix-rename` on disk, then drop
+    /// the SSH/TCP session BEFORE sending `SSH_FXP_STATUS OK` back to the client.
+    drop_after_rename_commit: AtomicBool,
+    /// One-shot transport fault: drop the SSH/TCP session immediately when the next SFTP op
+    /// arrives (without executing it), exercising pool reconnect.
+    drop_next_transport_op: AtomicBool,
+    /// When non-zero, the Nth `readdir` call (1-based, reset on `arm_fail_readdir_on_nth_call`)
+    /// fails with `StatusCode::Failure` — for multi-batch `readdir` drop testing.
+    fail_readdir_on_nth_call: AtomicUsize,
+    /// Ordinal counter for `readdir` calls.
+    readdir_ordinal: AtomicUsize,
 }
 
 impl MockFaults {
@@ -97,6 +108,48 @@ impl MockFaults {
     #[must_use]
     pub fn fail_rename_armed(&self) -> bool {
         self.fail_rename.load(Ordering::SeqCst)
+    }
+
+    /// Arms one-shot CRASH-01: the next `rename` / `posix-rename` commits on disk and then
+    /// immediately tears down the active SSH/TCP session before returning `SSH_FXP_STATUS OK`.
+    pub fn arm_drop_after_rename_commit(&self) {
+        self.drop_after_rename_commit.store(true, Ordering::SeqCst);
+    }
+
+    fn take_drop_after_rename_commit(&self) -> bool {
+        self.drop_after_rename_commit.swap(false, Ordering::SeqCst)
+    }
+
+    /// Arms a one-shot transport drop on the next SFTP op (`read`, `write`, `lstat`, `rename`,
+    /// `opendir`, or `readdir`).
+    pub fn arm_drop_next_transport_op(&self) {
+        self.drop_next_transport_op.store(true, Ordering::SeqCst);
+    }
+
+    fn take_drop_next_transport_op(&self) -> bool {
+        self.drop_next_transport_op.swap(false, Ordering::SeqCst)
+    }
+
+    /// Arms a `readdir` failure on the `n`th `readdir` call after arming (1-based).
+    pub fn arm_fail_readdir_on_nth_call(&self, n: usize) {
+        debug_assert!(n >= 1, "fail_readdir_on_nth_call must be >= 1");
+        self.fail_readdir_on_nth_call
+            .store(n.max(1), Ordering::SeqCst);
+        self.readdir_ordinal.store(0, Ordering::SeqCst);
+    }
+
+    /// Disarms `fail_readdir_on_nth_call`.
+    pub fn disarm_fail_readdir_on_nth_call(&self) {
+        self.fail_readdir_on_nth_call.store(0, Ordering::SeqCst);
+    }
+
+    fn should_fail_readdir_call(&self) -> bool {
+        let nth = self.fail_readdir_on_nth_call.load(Ordering::SeqCst);
+        if nth == 0 {
+            return false;
+        }
+        let ordinal = self.readdir_ordinal.fetch_add(1, Ordering::SeqCst) + 1;
+        ordinal >= nth
     }
 
     /// Arms the mid-stream write drop: the `n`th `WRITE` request AFTER ARMING fails with
@@ -158,6 +211,15 @@ struct ServerShared {
     fail_readdir_dirs: StdMutex<Vec<PathBuf>>,
     /// Optional delay injected inside `auth_password` (post-KEX stall for timeout testing).
     auth_delay: StdMutex<Option<std::time::Duration>>,
+    /// Optional required `(username, password)` pair for `auth_password`.
+    expected_password: StdMutex<Option<(String, String)>>,
+    /// Optional allow-list of `(username, openssh_public_key_prefix)` pairs for `auth_publickey`.
+    /// When `Some`, only matching keys are accepted (empty vec rejects all public keys).
+    authorized_keys: StdMutex<Option<Vec<(String, String)>>>,
+    /// When non-zero, caps the number of entries returned per `readdir` call (multi-batch test).
+    readdir_batch_size: AtomicUsize,
+    /// Generation channel incremented to tear down active SSH/TCP sessions immediately.
+    drop_sessions_tx: tokio::sync::watch::Sender<u64>,
     /// Extra raw `readdir` listing names per served directory (keyed by the local directory
     /// path), used to seed NFC-collision pairs deterministically on host filesystems that
     /// normalize or alias variant names (e.g. macOS APFS). Listing-only: colliding siblings
@@ -173,6 +235,7 @@ struct ServerShared {
 
 impl ServerShared {
     fn new(advertise_posix_rename: bool) -> Self {
+        let (drop_sessions_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             advertise_posix_rename,
             case_insensitive: AtomicBool::new(false),
@@ -181,11 +244,20 @@ impl ServerShared {
             fail_opendir_dirs: StdMutex::new(Vec::new()),
             fail_readdir_dirs: StdMutex::new(Vec::new()),
             auth_delay: StdMutex::new(None),
+            expected_password: StdMutex::new(None),
+            authorized_keys: StdMutex::new(None),
+            readdir_batch_size: AtomicUsize::new(0),
+            drop_sessions_tx,
             raw_sibling_overlay: StdMutex::new(HashMap::new()),
             faults: MockFaults::default(),
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
         }
+    }
+
+    fn trigger_drop_sessions(&self) {
+        self.drop_sessions_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// Translates an SFTP path to a local path under the served root (chroot-clamped),
@@ -490,6 +562,38 @@ impl TestSftpServer {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
     }
 
+    /// Requires matching `(user, password)` in `auth_password`; passing `None` clears validation.
+    pub fn set_expected_password(&self, creds: Option<(&str, &str)>) {
+        *self
+            .shared
+            .expected_password
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            creds.map(|(u, p)| (u.to_owned(), p.to_owned()));
+    }
+
+    /// Requires matching `(user, openssh_public_key)` in `auth_publickey`; passing `None` clears
+    /// validation, and `Some(vec![])` rejects all public keys.
+    pub fn set_authorized_public_keys(&self, keys: Option<Vec<(String, String)>>) {
+        *self
+            .shared
+            .authorized_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
+    }
+
+    /// Caps entries returned per `readdir` call (`0` = return all remaining entries at once).
+    pub fn set_readdir_batch_size(&self, batch_size: usize) {
+        self.shared
+            .readdir_batch_size
+            .store(batch_size, Ordering::SeqCst);
+    }
+
+    /// Immediately drops all active SSH/TCP sessions (forcing clients to reconnect via pool).
+    pub fn drop_active_sessions(&self) {
+        self.shared.trigger_drop_sessions();
+    }
+
     /// Configures `rel` to return `StatusCode::Failure` on `opendir`.
     pub fn add_fail_opendir_dir(&self, rel: &str) {
         let mut dirs = self
@@ -625,15 +729,32 @@ async fn run_accept_loop(
                         let root = root.clone();
                         let shared = Arc::clone(&shared);
                         tokio::spawn(async move {
+                            let mut drop_rx = shared.drop_sessions_tx.subscribe();
+                            let initial_gen = *drop_rx.borrow();
                             let handler = SftpSessionHandler {
                                 root,
                                 shared,
                                 channels: Arc::new(Mutex::new(HashMap::new())),
                             };
-                            if let Err(err) =
-                                russh::server::run_stream(config, socket, handler).await
-                            {
-                                eprintln!("sumsync test SFTP session error: {err:?}");
+                            let (session_handle, session_fut) =
+                                match russh::server::start_stream(config, socket, handler).await {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        eprintln!("sumsync test SFTP session start error: {err:?}");
+                                        return;
+                                    }
+                                };
+                            let _keep_handle = session_handle;
+                            tokio::pin!(session_fut);
+                            tokio::select! {
+                                res = &mut session_fut => {
+                                    if let Err(err) = res {
+                                        eprintln!("sumsync test SFTP session error: {err:?}");
+                                    }
+                                }
+                                _ = drop_rx.wait_for(|g| *g != initial_gen) => {
+                                    // Immediately drop session future / TCP socket without flushing replies.
+                                }
                             }
                         });
                     }
@@ -661,7 +782,7 @@ struct SftpSessionHandler {
 impl russh::server::Handler for SftpSessionHandler {
     type Error = russh::Error;
 
-    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let delay = self
             .shared
             .auth_delay
@@ -671,14 +792,56 @@ impl russh::server::Handler for SftpSessionHandler {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        let expected = self
+            .shared
+            .expected_password
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some((exp_user, exp_pw)) = expected
+            && (user != exp_user || password != exp_pw)
+        {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
         Ok(Auth::Accept)
     }
 
     async fn auth_publickey(
         &mut self,
-        _user: &str,
-        _public_key: VerifiedPublicKey<'_>,
+        user: &str,
+        public_key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        let authorized = self
+            .shared
+            .authorized_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(keys) = authorized {
+            let offered = public_key.public_key.to_openssh().unwrap_or_default();
+            let offered_core = offered
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let matched = keys.iter().any(|(exp_user, exp_key)| {
+                let exp_core = exp_key
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                user == exp_user && !offered_core.is_empty() && offered_core == exp_core
+            });
+            if !matched {
+                return Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                });
+            }
+        }
         Ok(Auth::Accept)
     }
 
@@ -940,6 +1103,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if self.shared.faults.take_drop_next_transport_op() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         self.shared.reads.fetch_add(1, Ordering::SeqCst);
         let Some(HandleKind::File(file)) = self.handles.get_mut(&handle) else {
             return Err(StatusCode::NoSuchFile);
@@ -969,6 +1136,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        if self.shared.faults.take_drop_next_transport_op() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         // Fault injection (**I4**): the armed Nth write (counted since arming) fails once —
         // a deterministic mid-stream upload drop.
         if self.shared.faults.should_fail_write() {
@@ -1086,6 +1257,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        if self.shared.faults.take_drop_next_transport_op() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         let Some(HandleKind::Dir {
             entries,
             cursor,
@@ -1094,18 +1269,23 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         else {
             return Err(StatusCode::NoSuchFile);
         };
-        if *fail_readdir {
+        if *fail_readdir || self.shared.faults.should_fail_readdir_call() {
             return Err(StatusCode::Failure);
         }
         if *cursor >= entries.len() {
             return Err(StatusCode::Eof);
         }
-        // Return the remaining entries in one batch, then EOF on the next call.
-        let batch: Vec<File> = entries[*cursor..]
+        let batch_size = self.shared.readdir_batch_size.load(Ordering::SeqCst);
+        let end = if batch_size == 0 {
+            entries.len()
+        } else {
+            (*cursor + batch_size).min(entries.len())
+        };
+        let batch: Vec<File> = entries[*cursor..end]
             .iter()
             .map(|(name, attrs)| File::new(name.clone(), attrs.clone()))
             .collect();
-        *cursor = entries.len();
+        *cursor = end;
         Ok(Name { id, files: batch })
     }
 
@@ -1154,6 +1334,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
+        if self.shared.faults.take_drop_next_transport_op() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         // Fault injection (**I3**/**I4**): a simulated server-side rename outage.
         if self.shared.faults.fail_rename_armed() {
             return Err(StatusCode::Failure);
@@ -1165,6 +1349,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
             return Err(StatusCode::Failure);
         }
         fs::rename(&from, &to).map_err(|err| map_io_to_status(&err))?;
+        if self.shared.faults.take_drop_after_rename_commit() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         Ok(ok_status(id))
     }
 
@@ -1207,6 +1395,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         if request != POSIX_RENAME {
             return Err(StatusCode::OpUnsupported);
         }
+        if self.shared.faults.take_drop_next_transport_op() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         // Fault injection (**I3**/**I4**): a simulated server-side rename outage.
         if self.shared.faults.fail_rename_armed() {
             return Ok(Packet::Status(err_status(id, StatusCode::Failure)));
@@ -1221,6 +1413,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
             return Ok(Packet::Status(err_status(id, StatusCode::NoSuchFile)));
         }
         fs::rename(&from, &to).map_err(|err| map_io_to_status(&err))?;
+        if self.shared.faults.take_drop_after_rename_commit() {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         Ok(Packet::Status(ok_status(id)))
     }
 }

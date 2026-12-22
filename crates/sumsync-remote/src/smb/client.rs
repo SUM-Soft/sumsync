@@ -212,6 +212,68 @@ impl SmbSessionFactory for LiveSmbSessionFactory {
     }
 }
 
+/// Outcome of evaluating SMB2/3 signing and encryption requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecurityPolicyAction {
+    /// Current session state satisfies the policy as-is.
+    Ok,
+    /// Negotiated SMB3 session supports encryption and keys were derived; activate it now.
+    ActivateEncryption(smb2::client::Cipher),
+}
+
+/// Pure policy check backing [`enforce_security_policy`], kept standalone so every branch
+/// (SMB2 downgrade, missing session keys, unsigned/guest session) is unit-testable without a
+/// live TCP connection (`docs/specs/remote.md` §8.4.4).
+#[allow(clippy::fn_params_excessive_bools)]
+fn evaluate_security_policy(
+    dialect: Dialect,
+    should_encrypt: bool,
+    has_enc_keys: bool,
+    cipher: Option<smb2::client::Cipher>,
+    should_sign: bool,
+    require_signing: bool,
+    require_encryption: bool,
+) -> Result<SecurityPolicyAction, StorageError> {
+    let is_smb3 = matches!(
+        dialect,
+        Dialect::Smb3_0 | Dialect::Smb3_0_2 | Dialect::Smb3_1_1
+    );
+
+    if require_encryption {
+        if !should_encrypt {
+            if !is_smb3 {
+                return Err(StorageError::PermissionDenied(format!(
+                    "SMB3 transport encryption is required, but server negotiated {dialect} (SMB 3.x is required)"
+                )));
+            }
+            if !has_enc_keys {
+                return Err(StorageError::PermissionDenied(
+                    "SMB3 transport encryption is required, but session encryption keys were not derived"
+                        .to_owned(),
+                ));
+            }
+            let Some(selected_cipher) = cipher else {
+                return Err(StorageError::PermissionDenied(
+                    "SMB3 transport encryption is required, but no encryption cipher was negotiated \
+                     (note: smb2 0.35 omits SMB2_GLOBAL_CAP_ENCRYPTION; upgrading smb2 requires Rust >= 1.90)"
+                        .to_owned(),
+                ));
+            };
+            return Ok(SecurityPolicyAction::ActivateEncryption(selected_cipher));
+        }
+        return Ok(SecurityPolicyAction::Ok);
+    }
+
+    if require_signing && !should_sign && !should_encrypt {
+        return Err(StorageError::PermissionDenied(
+            "SMB message signing is required, but the server negotiated an unsigned session"
+                .to_owned(),
+        ));
+    }
+
+    Ok(SecurityPolicyAction::Ok)
+}
+
 /// Enforces `require_signing` / `require_encryption` on a freshly connected `smb2` session
 /// (`docs/specs/remote.md` §8.4.4). Fails closed if the negotiated dialect or session cannot
 /// satisfy the configured security requirement.
@@ -225,44 +287,36 @@ fn enforce_security_policy(
             "SMB negotiate parameters unavailable after session setup".to_owned(),
         )
     })?;
+    let dialect = params.dialect;
+    let cipher = params.cipher;
+    let should_encrypt = client.connection().should_encrypt();
+    let should_sign = client.session().should_sign;
+    let has_enc_keys =
+        client.session().encryption_key.is_some() && client.session().decryption_key.is_some();
 
-    let is_smb3 = matches!(
-        params.dialect,
-        Dialect::Smb3_0 | Dialect::Smb3_0_2 | Dialect::Smb3_1_1
-    );
-
-    if require_encryption {
-        if !client.connection().should_encrypt() {
-            if !is_smb3 {
-                return Err(StorageError::PermissionDenied(format!(
-                    "SMB3 transport encryption is required, but server negotiated {} (SMB 3.x is required)",
-                    params.dialect
-                )));
-            }
-            let enc_keys = client
-                .session()
-                .encryption_key
-                .clone()
-                .zip(client.session().decryption_key.clone());
-            let Some((enc_key, dec_key)) = enc_keys else {
-                return Err(StorageError::PermissionDenied(
+    if let SecurityPolicyAction::ActivateEncryption(selected_cipher) = evaluate_security_policy(
+        dialect,
+        should_encrypt,
+        has_enc_keys,
+        cipher,
+        should_sign,
+        require_signing,
+        require_encryption,
+    )? {
+        let (enc_key, dec_key) = client
+            .session()
+            .encryption_key
+            .clone()
+            .zip(client.session().decryption_key.clone())
+            .ok_or_else(|| {
+                StorageError::PermissionDenied(
                     "SMB3 transport encryption is required, but session encryption keys were not derived"
                         .to_owned(),
-                ));
-            };
-            let cipher = params.cipher.unwrap_or(smb2::client::Cipher::Aes128Ccm);
-            client
-                .connection_mut()
-                .activate_encryption(enc_key, dec_key, cipher);
-        }
-        return Ok(());
-    }
-
-    if require_signing && !client.session().should_sign && !client.connection().should_encrypt() {
-        return Err(StorageError::PermissionDenied(
-            "SMB message signing is required, but the server negotiated an unsigned session"
-                .to_owned(),
-        ));
+                )
+            })?;
+        client
+            .connection_mut()
+            .activate_encryption(enc_key, dec_key, selected_cipher);
     }
 
     Ok(())
@@ -1109,5 +1163,92 @@ mod tests {
                 "expected RootUnavailable for connect error {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn enforce_security_policy_rejects_smb2_unsigned_and_missing_keys() {
+        use smb2::client::Cipher;
+
+        // SMB2 / SMB2.1 rejected when require_encryption = true.
+        for dialect in [Dialect::Smb2_0_2, Dialect::Smb2_1] {
+            let err =
+                evaluate_security_policy(dialect, false, true, None, true, true, true).unwrap_err();
+            assert!(
+                matches!(err, StorageError::PermissionDenied(ref msg) if msg.contains("SMB 3.x")),
+                "expected SMB 3.x rejection for {dialect}, got {err:?}"
+            );
+        }
+
+        // SMB3 without derived session keys rejected when require_encryption = true.
+        let err = evaluate_security_policy(
+            Dialect::Smb3_1_1,
+            false,
+            false,
+            Some(Cipher::Aes128Gcm),
+            true,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StorageError::PermissionDenied(ref msg) if msg.contains("encryption keys")),
+            "expected missing encryption keys error, got {err:?}"
+        );
+
+        // SMB3 with keys and negotiated cipher activates encryption; missing cipher fails closed
+        // instead of guessing AES-128-CCM and triggering an unnegotiated TRANSFORM_HEADER reset.
+        assert_eq!(
+            evaluate_security_policy(
+                Dialect::Smb3_1_1,
+                false,
+                true,
+                Some(Cipher::Aes128Gcm),
+                true,
+                true,
+                true,
+            )
+            .unwrap(),
+            SecurityPolicyAction::ActivateEncryption(Cipher::Aes128Gcm)
+        );
+        let no_cipher_err =
+            evaluate_security_policy(Dialect::Smb3_0, false, true, None, true, true, true)
+                .unwrap_err();
+        assert!(
+            matches!(no_cipher_err, StorageError::PermissionDenied(ref msg) if msg.contains("no encryption cipher")),
+            "expected fail-closed PermissionDenied when no cipher negotiated, got {no_cipher_err:?}"
+        );
+
+        // Already-encrypted session passes regardless of dialect flag/signing flag.
+        assert_eq!(
+            evaluate_security_policy(Dialect::Smb3_1_1, true, false, None, false, true, true)
+                .unwrap(),
+            SecurityPolicyAction::Ok
+        );
+        assert_eq!(
+            evaluate_security_policy(Dialect::Smb3_1_1, true, false, None, false, true, false)
+                .unwrap(),
+            SecurityPolicyAction::Ok
+        );
+
+        // Unsigned / guest session rejected when require_signing = true.
+        let unsigned_err =
+            evaluate_security_policy(Dialect::Smb3_1_1, false, false, None, false, true, false)
+                .unwrap_err();
+        assert!(
+            matches!(unsigned_err, StorageError::PermissionDenied(ref msg) if msg.contains("unsigned")),
+            "expected unsigned rejection, got {unsigned_err:?}"
+        );
+
+        // Signed session passes require_signing = true; unsigned passes require_signing = false.
+        assert_eq!(
+            evaluate_security_policy(Dialect::Smb2_1, false, false, None, true, true, false)
+                .unwrap(),
+            SecurityPolicyAction::Ok
+        );
+        assert_eq!(
+            evaluate_security_policy(Dialect::Smb2_1, false, false, None, false, false, false)
+                .unwrap(),
+            SecurityPolicyAction::Ok
+        );
     }
 }

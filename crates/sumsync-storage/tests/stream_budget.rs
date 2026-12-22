@@ -285,3 +285,99 @@ async fn bounded_chunk_readback_of_33mib_file_from_memory_endpoint() {
         "bounded-chunk read-back must reproduce the stored content digest"
     );
 }
+
+#[tokio::test]
+async fn bounded_chunk_buffers_copy_and_readback_33mib_via_local_endpoint() {
+    use sumsync_storage::LocalEndpoint;
+
+    struct CleanDir(std::path::PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sumsync_stream_budget_local_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let _guard = CleanDir(tmp_dir.clone());
+
+    let ep = LocalEndpoint::new("stream-budget-local", &tmp_dir).expect("LocalEndpoint");
+    let path = rel("big_local.bin");
+    let expected_hash = expected_stream_hash(SYNTHETIC_STREAM_BYTES).await;
+
+    let probe_stats = Arc::new(ProbeStats::default());
+    let source = SyntheticStreamReader::new(SYNTHETIC_STREAM_BYTES);
+    let stream: BoxAsyncRead = BufferProbe::wrap(source, Arc::clone(&probe_stats));
+
+    let receipt = ep
+        .write_stream(
+            "op-local-budget",
+            &path,
+            SYNTHETIC_STREAM_BYTES,
+            1_700_000_000_000,
+            stream,
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("LocalEndpoint write_stream of 33 MiB");
+    assert_eq!(receipt.bytes_written, SYNTHETIC_STREAM_BYTES);
+    assert_eq!(receipt.verified_hash, Some(expected_hash.clone()));
+
+    let max_capacity = probe_stats.max_read_buf_capacity.load(Ordering::Acquire);
+    let max_filled = probe_stats.max_bytes_per_read.load(Ordering::Acquire);
+    assert!(
+        max_capacity <= PER_WORKER_CHUNK_BUDGET_BYTES,
+        "LocalEndpoint consumer buffer {max_capacity} exceeded 10 MiB budget"
+    );
+    assert!(
+        max_filled <= PER_WORKER_CHUNK_BUDGET_BYTES,
+        "LocalEndpoint single read {max_filled} exceeded 10 MiB budget"
+    );
+
+    // Verify bounded read-back at a synthetic >0 offset reproduces exact bytes.
+    let tail_offset = SYNTHETIC_STREAM_BYTES - 1024;
+    let mut rd = ep
+        .read_stream(&path, tail_offset)
+        .await
+        .expect("read_stream at tail offset");
+    let mut tail = Vec::new();
+    rd.read_to_end(&mut tail).await.expect("read tail");
+    assert_eq!(tail.len(), 1024);
+    let pattern = pattern_bytes();
+    for (i, &byte) in tail.iter().enumerate() {
+        let idx = usize::try_from((tail_offset + i as u64) % PATTERN_LEN as u64).unwrap();
+        assert_eq!(byte, pattern[idx], "tail byte mismatch at offset {i}");
+    }
+
+    // >4 GiB synthetic offset/hash boundary arithmetic check (no 4 GiB disk write required).
+    let over_4gib_offset: u64 = (4 * 1024 * 1024 * 1024) + 123;
+    let over_4gib_total = over_4gib_offset + 512;
+    let mut high_reader = SyntheticStreamReader {
+        pattern,
+        pos: over_4gib_offset,
+        total: over_4gib_total,
+        stats: Arc::new(StreamGenStats::default()),
+    };
+    let mut slice_buf = Vec::new();
+    high_reader
+        .read_to_end(&mut slice_buf)
+        .await
+        .expect("read >4 GiB synthetic offset slice");
+    assert_eq!(slice_buf.len(), 512);
+    assert_eq!(high_reader.pos, over_4gib_total);
+    let mut h = ContentHasher::new(HashAlgorithm::Blake3);
+    h.update(&slice_buf);
+    assert_eq!(
+        h.finalize(),
+        compute_bytes_hash(&slice_buf, HashAlgorithm::Blake3)
+    );
+}

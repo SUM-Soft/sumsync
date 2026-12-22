@@ -3377,3 +3377,252 @@ async fn pruned_scan_under_follow_prunes_by_rel_path_not_symlink_target() {
             .collect()
     );
 }
+
+#[tokio::test]
+async fn single_file_permission_denied_across_scan_compute_hash_and_read_stream() {
+    // Ensure cleanup always restores permissions so TempDir::drop can remove the file.
+    struct RestorePerm(PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+            #[cfg(windows)]
+            {
+                let user = std::env::var("USERNAME").unwrap_or_default();
+                if !user.is_empty() {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(&self.0)
+                        .arg("/remove:d")
+                        .arg(&user)
+                        .output();
+                }
+            }
+        }
+    }
+
+    let dir = TempDir::new("single_file_perm");
+    let secret = dir.path().join("secret.txt");
+    let ok_file = dir.path().join("ok.txt");
+    fs::write(&secret, b"cannot-read-me").unwrap();
+    fs::write(&ok_file, b"readable").unwrap();
+
+    #[cfg(unix)]
+    let applied = {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip if running as root (chmod 000 is bypassed by CAP_DAC_OVERRIDE).
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| s.trim() == "0");
+        if is_root {
+            false
+        } else {
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).is_ok()
+        }
+    };
+    #[cfg(windows)]
+    let applied = {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if user.is_empty() {
+            false
+        } else {
+            std::process::Command::new("icacls")
+                .arg(&secret)
+                .arg("/deny")
+                .arg(format!("{user}:(R)"))
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let applied = false;
+
+    if !applied {
+        eprintln!("skipping single-file PermissionDenied test: ACL/chmod restriction unavailable");
+        return;
+    }
+
+    let _guard = RestorePerm(secret.clone());
+
+    let ep = LocalEndpoint::new("perm", dir.path()).unwrap();
+
+    // 1. Scan still sees `ok.txt` (does not abort the whole root scan on a single unreadable file).
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan succeeds") else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.entries.contains_key(&rel("ok.txt")));
+
+    // 2. Pass-2 compute_hash fails closed with PermissionDenied.
+    let hash_err = ep
+        .compute_hash(&rel("secret.txt"), HashAlgorithm::Blake3)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(hash_err, StorageError::PermissionDenied(_)),
+        "expected PermissionDenied from compute_hash, got {hash_err:?}"
+    );
+
+    // 3. read_stream fails closed with PermissionDenied.
+    let Err(read_err) = ep.read_stream(&rel("secret.txt"), 0).await else {
+        panic!("expected PermissionDenied from read_stream, got Ok");
+    };
+    assert!(
+        matches!(read_err, StorageError::PermissionDenied(_)),
+        "expected PermissionDenied from read_stream, got {read_err:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires elevated FAT32/exFAT VHDs via scripts/verify-vhd-case-soundness.ps1"]
+async fn windows_vhd_local_endpoint_fat32_and_exfat_contract() {
+    for (env_var, expected_fs) in [
+        ("SUMSYNC_FAT32_TEST_ROOT", "FAT32"),
+        ("SUMSYNC_EXFAT_TEST_ROOT", "exFAT"),
+    ] {
+        let Ok(root_str) = std::env::var(env_var) else {
+            eprintln!("skipping {expected_fs} VHD LocalEndpoint check: {env_var} unset");
+            continue;
+        };
+        let root = PathBuf::from(&root_str);
+        assert!(
+            root.exists(),
+            "{expected_fs} root does not exist: {root_str}"
+        );
+
+        // Do NOT force fat32_usb() or volatile_file_ids(true) — exercise real
+        // `GetVolumeInformationW` auto-detection inside `LocalEndpoint::probe_root()`.
+        let ep = LocalEndpoint::new("vhd", &root).expect("LocalEndpoint on VHD");
+        let probe = ep.probe_root().await.expect("probe_root on VHD");
+        assert_ne!(probe.fingerprint, "");
+
+        let caps = ep.capabilities();
+        assert_eq!(
+            caps.mtime_granularity_ms, 2_000,
+            "{expected_fs} VHD must auto-detect 2000ms mtime granularity"
+        );
+
+        let a = rel("vhd_test_a.txt");
+        let b = rel("vhd_test_b.txt");
+        let receipt_a = ep
+            .write_stream(
+                "vhd-w1",
+                &a,
+                5,
+                1_700_000_000_000,
+                stream_of(b"hello"),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .expect("write_stream a on VHD");
+        assert!(
+            receipt_a.entry.file_id.is_none(),
+            "{expected_fs} VHD must auto-detect volatile file IDs and emit file_id: None"
+        );
+
+        // Create `b` and assert `rename_noreplace` (`expected_target = absent`) rejects collision.
+        let receipt_b = ep
+            .write_stream(
+                "vhd-w2",
+                &b,
+                5,
+                1_700_000_000_000,
+                stream_of(b"world"),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .expect("write_stream b on VHD");
+        let collide_err = ep
+            .move_entry_if_unchanged(
+                &a,
+                &b,
+                &ExpectedEntryState::from_entry(&receipt_a.entry),
+                &ExpectedEntryState::absent(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(collide_err, StorageError::PreconditionFailed { .. }),
+            "{expected_fs} VHD rename_noreplace must reject existing target, got {collide_err:?}"
+        );
+        ep.delete_entry_if_unchanged(&b, &ExpectedEntryState::from_entry(&receipt_b.entry))
+            .await
+            .expect("delete b before rename_noreplace");
+
+        let moved = ep
+            .move_entry_if_unchanged(
+                &a,
+                &b,
+                &ExpectedEntryState::from_entry(&receipt_a.entry),
+                &ExpectedEntryState::absent(),
+            )
+            .await
+            .expect("rename_noreplace on VHD");
+        assert!(moved.file_id.is_none());
+
+        ep.delete_entry_if_unchanged(&b, &ExpectedEntryState::from_entry(&moved))
+            .await
+            .expect("cleanup on VHD");
+    }
+}
+
+#[tokio::test]
+async fn interrupted_compute_hash_and_read_stream_release_handles_cleanly() {
+    use tokio::io::AsyncReadExt as _;
+
+    let dir = TempDir::new("interrupted-hash");
+    let target = rel("large.bin");
+    let data: Vec<u8> = (0usize..(2 * 1024 * 1024))
+        .map(|i| u8::try_from(i.wrapping_mul(31) & 0xFF).unwrap_or(0))
+        .collect();
+    let expected = compute_bytes_hash(&data, HashAlgorithm::Blake3);
+    fs::write(dir.path.join("large.bin"), &data).expect("seed large.bin");
+
+    let ep = LocalEndpoint::new("int-hash", &dir.path).expect("LocalEndpoint");
+
+    // 1. Mid-stream interruption of read_stream (mirroring cancelled read_back_hash):
+    //    read a single chunk, drop the reader, then verify full hash and delete succeed cleanly.
+    {
+        let mut rd = ep.read_stream(&target, 0).await.expect("open read_stream");
+        let mut chunk = vec![0u8; 64 * 1024];
+        let n = rd.read(&mut chunk).await.expect("first chunk");
+        assert!(n > 0);
+        // Drop `rd` mid-stream before EOF.
+    }
+
+    // 2. Dropping a `compute_hash` future immediately (polling once then cancelling via select!)
+    //    must not corrupt subsequent hashing or leave file handles locked on Windows.
+    let _ = tokio::select! {
+        biased;
+        () = tokio::task::yield_now() => None,
+        res = ep.compute_hash(&target, HashAlgorithm::Blake3) => Some(res),
+    };
+
+    let full_hash = ep
+        .compute_hash(&target, HashAlgorithm::Blake3)
+        .await
+        .expect("compute_hash after interruption");
+    assert_eq!(full_hash, expected);
+
+    let entry = ep
+        .stat(&target)
+        .await
+        .expect("stat")
+        .expect("large.bin exists");
+    ep.delete_entry_if_unchanged(&target, &ExpectedEntryState::from_entry(&entry))
+        .await
+        .expect("delete succeeds with no leaked handle");
+}

@@ -122,6 +122,12 @@ try {
         throw "Windows VHD case-folding soundness tests failed with exit code $LASTEXITCODE."
     }
 
+    Write-Host "==> Running Windows FAT32 & exFAT VHD LocalEndpoint integration tests" -ForegroundColor Cyan
+    & cargo test -p sumsync-storage --locked --test local_endpoint windows_vhd_local_endpoint_fat32_and_exfat_contract -- --ignored --nocapture
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows VHD LocalEndpoint integration tests failed with exit code $LASTEXITCODE."
+    }
+
     Write-Host "Windows FAT32 & exFAT VHD case-folding soundness checks passed." -ForegroundColor Green
 } finally {
     Pop-Location

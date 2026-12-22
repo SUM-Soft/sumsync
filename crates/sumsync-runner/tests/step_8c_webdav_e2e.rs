@@ -794,3 +794,844 @@ async fn i8_unreachable_webdav_root_fails_with_zero_deletes() {
     );
     assert_eq!(fs::read(local.join("precious.txt")).unwrap(), b"keep me");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn webdav_e2e_http_423_locked_and_412_precondition_failed_preserve_data() {
+    use async_trait::async_trait;
+    use sumsync_model::{EndpointCapabilities, FileEntry, RootInfo};
+    use sumsync_storage::{
+        BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, WriteReceipt,
+    };
+
+    struct FailPut412Dav {
+        inner: Arc<WebDavEndpoint>,
+        srv: Arc<TestWebDavServer>,
+        target: RelPath,
+        armed: std::sync::atomic::AtomicBool,
+        puts_before_target: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait]
+    impl StorageEndpoint for FailPut412Dav {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn capabilities(&self) -> EndpointCapabilities {
+            self.inner.capabilities()
+        }
+        async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+            self.inner.probe_root().await
+        }
+        async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+            self.inner.scan(cursor).await
+        }
+        async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+            self.inner.stat(path).await
+        }
+        async fn read_stream(
+            &self,
+            path: &RelPath,
+            offset: u64,
+        ) -> Result<BoxAsyncRead, StorageError> {
+            self.inner.read_stream(path, offset).await
+        }
+        async fn write_stream(
+            &self,
+            op_id: &str,
+            path: &RelPath,
+            total_size: u64,
+            mtime_ms: i64,
+            stream: BoxAsyncRead,
+            expected_target: Option<&ExpectedEntryState>,
+            verify: VerifyPolicy,
+            resume_ctx: Option<ResumeContext>,
+            on_checkpoint: CheckpointCallback,
+            before_commit: PreCommitHook,
+        ) -> Result<WriteReceipt, StorageError> {
+            if path == &self.target && self.armed.swap(false, Ordering::SeqCst) {
+                // Capture PUT count right before the target write (excluding probe_root's PUTs)
+                // and inject a REAL server HTTP 412 response on the non-atomic PUT.
+                let before = self.srv.put_count().await;
+                self.puts_before_target.store(before, Ordering::SeqCst);
+                self.srv.fail_next_put(412).await;
+            }
+            self.inner
+                .write_stream(
+                    op_id,
+                    path,
+                    total_size,
+                    mtime_ms,
+                    stream,
+                    expected_target,
+                    verify,
+                    resume_ctx,
+                    on_checkpoint,
+                    before_commit,
+                )
+                .await
+        }
+        async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+            self.inner.create_dir_all(path).await
+        }
+        async fn create_symlink(
+            &self,
+            path: &RelPath,
+            target: &str,
+            expected: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner.create_symlink(path, target, expected).await
+        }
+        async fn move_entry_if_unchanged(
+            &self,
+            from: &RelPath,
+            to: &RelPath,
+            exp_from: &ExpectedEntryState,
+            exp_to: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner
+                .move_entry_if_unchanged(from, to, exp_from, exp_to)
+                .await
+        }
+        async fn delete_entry_if_unchanged(
+            &self,
+            path: &RelPath,
+            expected: &ExpectedEntryState,
+        ) -> Result<(), StorageError> {
+            self.inner.delete_entry_if_unchanged(path, expected).await
+        }
+        async fn cleanup_temp_files(
+            &self,
+            op_id_filter: Option<&str>,
+        ) -> Result<usize, StorageError> {
+            self.inner.cleanup_temp_files(op_id_filter).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &RelPath,
+            alg: HashAlgorithm,
+        ) -> Result<sumsync_model::ContentHash, StorageError> {
+            self.inner.compute_hash(path, alg).await
+        }
+        async fn compute_temp_hash(
+            &self,
+            op_id: &str,
+            target_path: &RelPath,
+            alg: HashAlgorithm,
+        ) -> Result<sumsync_model::ContentHash, StorageError> {
+            self.inner.compute_temp_hash(op_id, target_path, alg).await
+        }
+    }
+
+    // 1. HTTP 423 Locked during full sync leaves target intact and does not advance baseline.
+    let srv_423 = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    let local_423 = TempDir::new("dav_423_local");
+    let state_423 = TempDir::new("dav_423_state");
+    fs::write(local_423.join("doc.txt"), b"v1-initial").unwrap();
+    let (store_423, job_423) = open_job(
+        &state_423,
+        local_423.path(),
+        "dav-423",
+        job_config(VersioningPolicy::default(), false),
+    );
+    let left_423 = build_local_ep(local_423.path(), &job_423);
+    let right_423: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(srv_423.endpoint_url(), "dav-423", &job_423.job_id);
+    right_423.probe_root().await.unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&store_423),
+        &job_423,
+        Arc::clone(&left_423),
+        Arc::clone(&right_423),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    let base_before = store_423
+        .lock()
+        .unwrap()
+        .get_baseline_entry(&job_423.job_id, &rel("doc.txt"))
+        .unwrap()
+        .unwrap();
+
+    fs::write(local_423.join("doc.txt"), b"v2-local-update").unwrap();
+    srv_423.lock_path("doc.txt").await;
+    let locked_out = sync_job_with_endpoints(
+        Arc::clone(&store_423),
+        &job_423,
+        Arc::clone(&left_423),
+        Arc::clone(&right_423),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(locked_out.actions_failed >= 1 || locked_out.run.status != RunStatus::Completed);
+    assert_eq!(
+        srv_423.read_file("doc.txt").await.as_deref(),
+        Some(&b"v1-initial"[..]),
+        "HTTP 423 Locked must leave remote target untouched"
+    );
+    assert_eq!(
+        store_423
+            .lock()
+            .unwrap()
+            .get_baseline_entry(&job_423.job_id, &rel("doc.txt"))
+            .unwrap()
+            .unwrap()
+            .size,
+        base_before.size,
+        "HTTP 423 Locked must NOT advance baseline"
+    );
+    srv_423.unlock_path("doc.txt").await;
+    let unlocked_out = sync_job_with_endpoints(
+        Arc::clone(&store_423),
+        &job_423,
+        left_423,
+        right_423,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unlocked_out.run.status, RunStatus::Completed);
+    assert_eq!(
+        srv_423.read_file("doc.txt").await.as_deref(),
+        Some(&b"v2-local-update"[..])
+    );
+
+    // 2. HTTP 412 Precondition Failed during full sync (non-atomic versioned overwrite) MUST
+    //    NOT overwrite the concurrent remote edit, MUST NOT retry into overwrite, and preserves
+    //    the victim in `.sumsync-versions`.
+    let srv_412 = Arc::new(
+        TestWebDavServer::start(MockWebDavConfig {
+            atomic_move_overwrite: false,
+            case_sensitive: true,
+            etag_mode: MockEtagMode::Strong,
+            ..Default::default()
+        })
+        .await,
+    );
+    let local_412 = TempDir::new("dav_412_local");
+    let state_412 = TempDir::new("dav_412_state");
+    fs::write(local_412.join("doc.txt"), b"v1-orig").unwrap();
+    let (store_412, job_412) = open_job(
+        &state_412,
+        local_412.path(),
+        "dav-412",
+        job_config(VersioningPolicy::default(), true),
+    );
+    let left_412 = build_local_ep(local_412.path(), &job_412);
+    let inner_412 = make_dav_endpoint(srv_412.endpoint_url(), "dav-412", &job_412.job_id);
+    inner_412.probe_root().await.unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&store_412),
+        &job_412,
+        Arc::clone(&left_412),
+        Arc::clone(&inner_412) as Arc<dyn StorageEndpoint>,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    fs::write(local_412.join("doc.txt"), b"v2-from-local").unwrap();
+    let puts_before_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let wrapped: Arc<dyn StorageEndpoint> = Arc::new(FailPut412Dav {
+        inner: inner_412,
+        srv: Arc::clone(&srv_412),
+        target: rel("doc.txt"),
+        armed: std::sync::atomic::AtomicBool::new(true),
+        puts_before_target: Arc::clone(&puts_before_target),
+    });
+    let out_412 = sync_job_with_endpoints(
+        Arc::clone(&store_412),
+        &job_412,
+        left_412,
+        wrapped,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    let puts_after = srv_412.put_count().await;
+    let puts_before = puts_before_target.load(Ordering::SeqCst);
+    assert_eq!(
+        puts_after - puts_before,
+        1,
+        "server-returned HTTP 412 must issue EXACTLY ONE PUT (zero retries into overwrite)"
+    );
+    assert!(
+        out_412.actions_skipped_concurrent >= 1 || out_412.actions_failed >= 1,
+        "expected HTTP 412 concurrent skip or failure, got skipped={} failed={}",
+        out_412.actions_skipped_concurrent,
+        out_412.actions_failed
+    );
+    let doc_now = srv_412.read_file("doc.txt").await;
+    let all_paths = srv_412.list_all_paths().await;
+    let mut victim_in_versions = false;
+    for p in all_paths {
+        if p.contains(".sumsync-versions")
+            && srv_412.read_file(&p).await.as_deref() == Some(&b"v1-orig"[..])
+        {
+            victim_in_versions = true;
+            break;
+        }
+    }
+    assert!(
+        doc_now.as_deref() == Some(&b"v1-orig"[..]) || victim_in_versions,
+        "HTTP 412 must restore victim to doc.txt or preserve it in .sumsync-versions (doc={doc_now:?})"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn webdav_i3_fresh_unprobed_endpoint_i5_i7_i8_empty_i10_i11_i12() {
+    use sumsync_model::SafetyViolation;
+
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    let local = TempDir::new("dav_matrix_local");
+    let state = TempDir::new("dav_matrix_state");
+    fs::write(local.join("alpha.txt"), b"alpha-v1").unwrap();
+    fs::create_dir_all(local.join("folder")).unwrap();
+    fs::write(local.join("folder/a.txt"), b"folder-a").unwrap();
+
+    // Run 1: seed baseline using endpoint #1 (freshly constructed, NOT manually pre-probed!).
+    let (store, job) = open_job(
+        &state,
+        local.path(),
+        "dav-matrix",
+        job_config(VersioningPolicy::default(), false),
+    );
+    let left = build_local_ep(local.path(), &job);
+    let right_run1: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(srv.endpoint_url(), "dav-matrix", &job.job_id);
+    let out1 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        right_run1,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out1.run.status, RunStatus::Completed);
+
+    // I3/I4: Fresh-endpoint restart (brand-new unprobed WebDavEndpoint, NO reused Arc, NO probe_root()).
+    let job8 = sumsync_storage::job_prefix(&job.job_id);
+    let orphan = format!(".sumsync.tmp.{job8}.crash");
+    srv.seed_file(&orphan, b"orphan-partial").await;
+    let right_run2: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(srv.endpoint_url(), "dav-matrix", &job.job_id);
+    let out2 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right_run2),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.run.status, RunStatus::Completed);
+    assert!(
+        srv.read_file(&orphan).await.is_none(),
+        "fresh unprobed WebDavEndpoint must clean up orphan temp file on Run 2"
+    );
+
+    // I5: Rename file + clean folder on Left, plus modified-descendant veto safety.
+    fs::rename(local.join("alpha.txt"), local.join("alpha-renamed.txt")).unwrap();
+    fs::rename(local.join("folder"), local.join("folder-renamed")).unwrap();
+    let out_i5 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right_run2),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_i5.run.status, RunStatus::Completed);
+    assert!(srv.read_file("alpha.txt").await.is_none());
+    assert_eq!(
+        srv.read_file("alpha-renamed.txt").await.as_deref(),
+        Some(&b"alpha-v1"[..])
+    );
+    assert_eq!(
+        srv.read_file("folder-renamed/a.txt").await.as_deref(),
+        Some(&b"folder-a"[..])
+    );
+
+    // Modified-descendant veto: rename folder on Left while modifying descendant on Right.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    fs::rename(local.join("folder-renamed"), local.join("folder-final")).unwrap();
+    srv.seed_file("folder-renamed/a.txt", b"remote-modified-descendant")
+        .await;
+    let out_veto = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right_run2),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_veto.run.status, RunStatus::Completed);
+    assert_eq!(
+        srv.read_file("folder-renamed/a.txt").await.as_deref(),
+        Some(&b"remote-modified-descendant"[..]),
+        "I5 veto: modified descendant on Right must NOT be silently lost"
+    );
+
+    // I7: ContentHashAlways -> HashUnavailable when endpoint has no server hash, plus sub-second
+    // (.500s) local mtime quantization stability under HashIfAvailable (0 re-plan actions).
+    let mut i7_cfg = job_config(VersioningPolicy::default(), false);
+    i7_cfg.compare_method = CompareMethod::ContentHashAlways;
+    let i7_state = TempDir::new("dav_i7_state");
+    let (i7_store, i7_job) = open_job(&i7_state, local.path(), "dav-matrix", i7_cfg);
+    let i7_plan_store = StateStore::open(i7_state.join("state.db")).unwrap();
+    let i7_plan = plan_job_with_endpoints(
+        &i7_plan_store,
+        &i7_job,
+        left.as_ref(),
+        right_run2.as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        i7_plan
+            .diff_plan
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, PlanIssueKind::HashUnavailable { .. })),
+        "I7 violation: expected PlanIssueKind::HashUnavailable under ContentHashAlways on WebDAV, got {:?}",
+        i7_plan.diff_plan.issues
+    );
+    drop(i7_store);
+
+    let subsec_local = TempDir::new("dav_i7_subsec_local");
+    let subsec_state = TempDir::new("dav_i7_subsec_state");
+    let subsec_path = subsec_local.join("subsec.txt");
+    fs::write(&subsec_path, b"subsec-payload").unwrap();
+    let subsec_t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_123_500);
+    fs::File::options()
+        .write(true)
+        .open(&subsec_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(subsec_t))
+        .unwrap();
+    let (sub_store, sub_job) = open_job(
+        &subsec_state,
+        subsec_local.path(),
+        "dav-sub",
+        job_config(VersioningPolicy::default(), false),
+    );
+    let sub_left = build_local_ep(subsec_local.path(), &sub_job);
+    let sub_right: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(srv.endpoint_url(), "dav-sub", &sub_job.job_id);
+    let _ = sub_right.probe_root().await.unwrap();
+    let _ = sync_job_with_endpoints(
+        Arc::clone(&sub_store),
+        &sub_job,
+        Arc::clone(&sub_left),
+        Arc::clone(&sub_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    let sub_replan = plan_job_with_endpoints(
+        &StateStore::open(subsec_state.join("state.db")).unwrap(),
+        &sub_job,
+        sub_left.as_ref(),
+        sub_right.as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        sub_replan.diff_plan.actions.is_empty(),
+        "I7 violation: expected 0 re-plan actions with .500s local mtime on WebDAV, got {:?}",
+        sub_replan.diff_plan.actions
+    );
+
+    // I8: Reachable-but-empty remote root triggers PossibleUnmountedRoot when block_if_root_empty=true.
+    let empty_srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let empty_ep: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(empty_srv.endpoint_url(), "dav-empty", &job.job_id);
+    let mut i8_cfg = job.config.clone();
+    i8_cfg.safety.block_if_root_empty = true;
+    let mut i8_job = job.clone();
+    i8_job.config = i8_cfg;
+    store
+        .lock()
+        .unwrap()
+        .update_job(
+            &i8_job.job_id,
+            &i8_job.name,
+            &i8_job.config,
+            &i8_job.left_endpoint_json,
+            &i8_job.right_endpoint_json,
+            now_ms(),
+        )
+        .unwrap();
+    let i8_err = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &i8_job,
+        Arc::clone(&left),
+        empty_ep,
+        SyncOptions {
+            non_interactive: true,
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            i8_err,
+            sumsync_runner::RunnerError::SafetyBlocked { ref violations, .. }
+                if violations.iter().any(|v| matches!(v, SafetyViolation::PossibleUnmountedRoot { .. }))
+        ),
+        "I8 violation: expected PossibleUnmountedRoot on reachable empty WebDAV root, got {i8_err:?}"
+    );
+    assert!(local.join("alpha-renamed.txt").exists());
+
+    // I10a: Parent delete on Left vs child create on Right must preserve child.
+    let i10_local = TempDir::new("dav_i10_local");
+    let i10_state = TempDir::new("dav_i10_state");
+    let i10_srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    fs::create_dir_all(i10_local.join("parent")).unwrap();
+    fs::write(i10_local.join("parent/orig.txt"), b"orig").unwrap();
+    let (i10_store, i10_job) = open_job(
+        &i10_state,
+        i10_local.path(),
+        "dav-i10",
+        job_config(VersioningPolicy::default(), false),
+    );
+    let i10_left = build_local_ep(i10_local.path(), &i10_job);
+    let i10_right: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(i10_srv.endpoint_url(), "dav-i10", &i10_job.job_id);
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    fs::remove_dir_all(i10_local.join("parent")).unwrap();
+    i10_srv
+        .seed_file("parent/new-child.txt", b"must-survive")
+        .await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i10_srv.read_file("parent/new-child.txt").await.as_deref(),
+        Some(&b"must-survive"[..]),
+        "I10a violation: child created on Right must survive parent delete on Left"
+    );
+
+    // I10b: Unreadable remote dir barrier through full planner + sync protects baseline.
+    i10_srv.seed_dir("secret").await;
+    i10_srv.seed_file("secret/keep.txt", b"protected").await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    i10_srv.forbid_path("secret").await;
+    let i10b_out = sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        i10b_out.plan.issues.iter().any(|i| matches!(
+            i.kind,
+            PlanIssueKind::SubtreeScanIncomplete { .. }
+                | PlanIssueKind::ScanPermissionDenied { .. }
+        )),
+        "I10b violation: expected barrier issue in WebDAV plan, got {:?}",
+        i10b_out.plan.issues
+    );
+    assert!(i10_local.join("secret/keep.txt").exists());
+
+    // I11: File -> Dir -> File (ReplaceSubtree), case-only rename, and NFC collision on WebDAV.
+    let i11_local = TempDir::new("dav_i11_local");
+    let i11_state = TempDir::new("dav_i11_state");
+    let i11_srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    fs::write(i11_local.join("morph"), b"as-file").unwrap();
+    let (i11_store, i11_job) = open_job(
+        &i11_state,
+        i11_local.path(),
+        "dav-i11",
+        job_config(VersioningPolicy::default(), false),
+    );
+    let i11_left = build_local_ep(i11_local.path(), &i11_job);
+    let i11_right: Arc<dyn StorageEndpoint> =
+        make_dav_endpoint(i11_srv.endpoint_url(), "dav-i11", &i11_job.job_id);
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    // File -> Dir
+    fs::remove_file(i11_local.join("morph")).unwrap();
+    fs::create_dir_all(i11_local.join("morph")).unwrap();
+    fs::write(i11_local.join("morph/inner.txt"), b"as-dir").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i11_srv.read_file("morph/inner.txt").await.as_deref(),
+        Some(&b"as-dir"[..])
+    );
+    // Dir -> File (ReplaceSubtree)
+    fs::remove_dir_all(i11_local.join("morph")).unwrap();
+    fs::write(i11_local.join("morph"), b"back-to-file").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i11_srv.read_file("morph").await.as_deref(),
+        Some(&b"back-to-file"[..])
+    );
+    // NFC collision: seed NFC + NFD siblings directly on case-sensitive WebDAV.
+    i11_srv.seed_file("Caf\u{00E9}.txt", b"nfc").await;
+    i11_srv.seed_file("Cafe\u{0301}.txt", b"nfd").await;
+    let i11_nfc = sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        i11_nfc
+            .plan
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, PlanIssueKind::NormalizationCollision { .. })),
+        "I11 violation: expected NormalizationCollision on WebDAV, got {:?}",
+        i11_nfc.plan.issues
+    );
+
+    // I12b: Split-brain lease usurpation DURING sync_job_with_endpoints aborts with
+    // RunnerError::LeaseLost and leaves zero remote mutations.
+    let i12b_srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    let i12b_local = TempDir::new("dav_i12b_local");
+    let i12b_state = TempDir::new("dav_i12b_state");
+    fs::write(i12b_local.join("must_not_sync.txt"), b"stale-owner").unwrap();
+    let (i12b_store, i12b_job) = open_job(
+        &i12b_state,
+        i12b_local.path(),
+        "dav-i12b",
+        job_config(VersioningPolicy::default(), false),
+    );
+    let i12b_left = build_local_ep(i12b_local.path(), &i12b_job);
+    let i12b_inner = make_dav_endpoint(i12b_srv.endpoint_url(), "dav-i12b", &i12b_job.job_id);
+    i12b_inner.probe_root().await.unwrap();
+    let i12b_wrapped: Arc<dyn StorageEndpoint> = Arc::new(UsurpLeaseDav {
+        inner: i12b_inner,
+        store: Arc::clone(&i12b_store),
+        job_id: i12b_job.job_id.clone(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let lease_err = sync_job_with_endpoints(
+        Arc::clone(&i12b_store),
+        &i12b_job,
+        i12b_left,
+        i12b_wrapped,
+        SyncOptions::default(),
+    )
+    .await
+    .expect_err("usurped lease during WebDAV sync MUST fail with LeaseLost");
+    assert!(
+        matches!(lease_err, sumsync_runner::RunnerError::LeaseLost { .. }),
+        "I12b violation: expected RunnerError::LeaseLost on WebDAV, got {lease_err:?}"
+    );
+    assert!(
+        i12b_srv.read_file("must_not_sync.txt").await.is_none(),
+        "I12b violation: stale owner mutated WebDAV despite LeaseLost"
+    );
+}
+
+struct UsurpLeaseDav {
+    inner: Arc<WebDavEndpoint>,
+    store: Arc<Mutex<StateStore>>,
+    job_id: String,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl StorageEndpoint for UsurpLeaseDav {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> sumsync_model::EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<sumsync_model::RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<sumsync_storage::ScanResult, StorageError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 2));
+            let _ = self.store.lock().unwrap().acquire_lease(
+                &self.job_id,
+                "usurper",
+                60_000,
+                now + 600_000,
+            );
+        }
+        self.inner.scan(cursor).await
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<sumsync_model::FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn read_stream(
+        &self,
+        path: &RelPath,
+        offset: u64,
+    ) -> Result<sumsync_storage::BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: sumsync_storage::BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<sumsync_storage::ResumeContext>,
+        on_checkpoint: sumsync_storage::CheckpointCallback,
+        before_commit: sumsync_storage::PreCommitHook,
+    ) -> Result<sumsync_storage::WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner.create_symlink(path, target, expected).await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        exp_from: &ExpectedEntryState,
+        exp_to: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, exp_from, exp_to)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        target_path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, target_path, alg).await
+    }
+}
