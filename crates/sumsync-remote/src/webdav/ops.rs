@@ -166,6 +166,7 @@ async fn run_atomic_move_probe(op: &Operator, src_wire: &str, dst_wire: &str) ->
     let (mv, cap) = with_http_context(
         HttpRequestOverrides {
             if_match: None,
+            if_none_match: None,
             overwrite: Some("T"),
         },
         op.rename(src_wire, dst_wire),
@@ -702,6 +703,7 @@ impl StorageEndpoint for WebDavEndpoint {
             let (mv_res, mv_cap) = with_http_context(
                 HttpRequestOverrides {
                     if_match: None,
+                    if_none_match: None,
                     overwrite: Some(overwrite),
                 },
                 op.rename(&temp_wire, &target_wire),
@@ -723,6 +725,7 @@ impl StorageEndpoint for WebDavEndpoint {
 
             let put_overrides = HttpRequestOverrides {
                 if_match: target_strong_etag,
+                if_none_match: None,
                 overwrite: None,
             };
             let (put_res, put_cap) =
@@ -835,6 +838,7 @@ impl StorageEndpoint for WebDavEndpoint {
         let (res, cap) = with_http_context(
             HttpRequestOverrides {
                 if_match,
+                if_none_match: None,
                 overwrite: Some(overwrite),
             },
             op.rename(&move_from, &move_to),
@@ -905,6 +909,7 @@ impl StorageEndpoint for WebDavEndpoint {
         let (res, cap) = with_http_context(
             HttpRequestOverrides {
                 if_match,
+                if_none_match: None,
                 overwrite: None,
             },
             op.delete(&delete_wire),

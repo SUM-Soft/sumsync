@@ -7402,3 +7402,54 @@ fn regression_r1_conflict_resolution_modify_delete_dir_and_nested_dms_fallback()
             .is_none()
     );
 }
+
+#[test]
+fn planner_ignores_nonce_tagged_crash_probe_residue() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let probe_lower = format!(".sumsync.tmp.deadbeef.caseprobe-{nonce}-a");
+    let probe_upper = format!(".sumsync.tmp.deadbeef.caseprobe-{nonce}-A");
+
+    let left = snap(vec![
+        file_entry("keep.txt", 10, 1000, Some("l1"), Some(b3(1))),
+        file_entry(&probe_lower, 34, 2000, Some("lp1"), Some(b3(2))),
+        file_entry(&probe_upper, 34, 2000, Some("lp2"), Some(b3(3))),
+    ]);
+    let right = snap(vec![file_entry(
+        "keep.txt",
+        10,
+        1000,
+        Some("r1"),
+        Some(b3(1)),
+    )]);
+    let baseline = base_map(vec![base_file(
+        "keep.txt",
+        10,
+        1000,
+        Some("l1"),
+        Some("r1"),
+        Some(b3(1)),
+    )]);
+
+    let result = plan(&PlanInput {
+        left: &left,
+        right: &right,
+        baseline: &baseline,
+        left_caps: &EndpointCapabilities::linux_ext4(),
+        right_caps: &EndpointCapabilities::linux_ext4(),
+        config: &JobConfig::default(),
+        plan_now_ms: DEFAULT_NOW_MS,
+        options: PlanOptions::default(),
+    })
+    .expect("plan succeeds");
+
+    assert!(
+        result.actions.is_empty(),
+        "crash probe residue must never schedule sync actions: {:?}",
+        result.actions
+    );
+    assert!(
+        result.conflicts.is_empty(),
+        "crash probe residue must never trigger conflicts: {:?}",
+        result.conflicts
+    );
+}

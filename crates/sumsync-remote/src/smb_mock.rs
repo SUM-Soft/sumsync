@@ -17,8 +17,9 @@ use sumsync_storage::{BoxAsyncRead, ContentHasher, SecretStore, StorageError};
 use tokio::io::AsyncReadExt;
 
 use crate::common::{RemoteProtocol, RemoteSecretField, RetryPolicy, remote_secret_key};
+pub use crate::smb::client::SmbDirEntry;
 use crate::smb::client::{
-    STREAM_CHUNK_SIZE, SmbDirEntry, SmbMeta, SmbSessionFactory, SmbSessionOps, map_nt_status,
+    STREAM_CHUNK_SIZE, SmbMeta, SmbSessionFactory, SmbSessionOps, map_nt_status,
 };
 use crate::smb::{SmbEndpoint, SmbEndpointConfig, validate_smb_config};
 
@@ -47,6 +48,13 @@ pub struct MockSmbConfig {
     /// Optional fault: simulate `STATUS_NETWORK_NAME_DELETED` when listing these directories
     /// (mid-scan share disconnect).
     pub disconnect_on_list_dir: HashSet<String>,
+    /// Optional fault: return `Ok(None)` when listing these directories (simulates a subdirectory
+    /// that vanished mid-scan after appearing in its parent listing).
+    pub vanish_on_list_dir: HashSet<String>,
+    /// Extra raw directory entries injected verbatim into `list_dir` responses (keyed by
+    /// share-relative directory path), bypassing separator normalization so tests can simulate
+    /// malicious server-returned `..\escape` / `../escape` names.
+    pub raw_dir_entries: HashMap<String, Vec<SmbDirEntry>>,
 }
 
 impl Default for MockSmbConfig {
@@ -62,6 +70,8 @@ impl Default for MockSmbConfig {
             transient_sharing_violations: HashMap::new(),
             locked_paths: HashSet::new(),
             disconnect_on_list_dir: HashSet::new(),
+            vanish_on_list_dir: HashSet::new(),
+            raw_dir_entries: HashMap::new(),
         }
     }
 }
@@ -216,6 +226,34 @@ impl MockSmbBackend {
     pub fn disconnect_on_list_dir(&self, dir_path: &str) {
         let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
         self.lock().config.disconnect_on_list_dir.insert(cleaned);
+    }
+
+    /// Configures `list_dir(dir_path)` to return `Ok(None)` (vanished subdirectory mid-scan).
+    pub fn vanish_on_list_dir(&self, dir_path: &str) {
+        let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
+        self.lock().config.vanish_on_list_dir.insert(cleaned);
+    }
+
+    /// Injects a verbatim raw directory entry returned by `list_dir(dir_path)` (e.g. `..\escape`
+    /// or `../escape`) without normalizing path separators.
+    pub fn inject_raw_dir_entry(&self, dir_path: &str, entry: SmbDirEntry) {
+        let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
+        self.lock()
+            .config
+            .raw_dir_entries
+            .entry(cleaned)
+            .or_default()
+            .push(entry);
+    }
+
+    /// Removes a directory (and its subtree) directly from the mock server to simulate a vanished
+    /// subdirectory mid-scan.
+    pub fn remove_dir_raw(&self, dir_path: &str) {
+        let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
+        let prefix = format!("{cleaned}/");
+        self.lock()
+            .nodes
+            .retain(|k, _| k != &cleaned && !k.starts_with(&prefix));
     }
 
     /// Updates `fail_after_bytes` at runtime (for multi-phase E2E recovery tests).
@@ -450,6 +488,9 @@ impl SmbSessionOps for MockSmbBackend {
                 "STATUS_NETWORK_NAME_DELETED listing '{cleaned}'"
             )));
         }
+        if inner.config.vanish_on_list_dir.contains(&cleaned) {
+            return Ok(None);
+        }
         if inner.config.denied_dirs.contains(&cleaned) {
             return Err(StorageError::PermissionDenied(format!(
                 "STATUS_ACCESS_DENIED listing '{cleaned}'"
@@ -501,6 +542,9 @@ impl SmbSessionOps for MockSmbBackend {
                 },
             });
         }
+        if let Some(extra) = inner.config.raw_dir_entries.get(&resolved_dir) {
+            out.extend(extra.iter().cloned());
+        }
         Ok(Some(out))
     }
 
@@ -545,17 +589,20 @@ impl SmbSessionOps for MockSmbBackend {
         let Some(key) = inner.resolve_key(path) else {
             return Err(StorageError::Permanent(format!("file not found: '{path}'")));
         };
-        let Some(Node::File { data, .. }) = inner.nodes.get(&key) else {
-            return Err(StorageError::Permanent(format!(
-                "'{path}' is not a regular file"
-            )));
-        };
-        if data.len() as u64 > max_bytes {
-            return Err(StorageError::Permanent(format!(
-                "probe file '{path}' exceeds budget {max_bytes}"
-            )));
+        match inner.nodes.get(&key) {
+            Some(Node::File { data, .. }) => {
+                if data.len() as u64 > max_bytes {
+                    return Err(StorageError::Permanent(format!(
+                        "probe file '{path}' exceeds the {max_bytes}-byte budget"
+                    )));
+                }
+                Ok(data.clone())
+            }
+            Some(Node::Dir { .. }) => Err(StorageError::PermissionDenied(format!(
+                "refusing to read non-regular or symlink probe path '{path}'"
+            ))),
+            None => Err(StorageError::Permanent(format!("file not found: '{path}'"))),
         }
-        Ok(data.clone())
     }
 
     async fn write_direct(&self, path: &str, data: &[u8]) -> Result<(), StorageError> {
@@ -569,9 +616,20 @@ impl SmbSessionOps for MockSmbBackend {
         if inner.config.denied_dirs.contains("") {
             return Err(StorageError::PermissionDenied("read-only root".to_owned()));
         }
-        let key = inner.resolve_key(&cleaned).unwrap_or(cleaned);
+        if let Some(existing_key) = inner.resolve_key(&cleaned) {
+            return match inner.nodes.get(&existing_key) {
+                Some(Node::Dir { is_link: true }) => Err(StorageError::PermissionDenied(format!(
+                    "refusing to write through reparse-point probe path '{path}'"
+                ))),
+                _ => Err(StorageError::PreconditionFailed {
+                    path: RelPath::new(cleaned.rsplit('/').next().unwrap_or(&cleaned))
+                        .unwrap_or_else(|_| RelPath::new("probe").expect("static RelPath")),
+                    reason: format!("probe file '{path}' already exists (exclusive create)"),
+                }),
+            };
+        }
         inner.nodes.insert(
-            key,
+            cleaned,
             Node::File {
                 data: data.to_vec(),
                 mtime_ms: 0,
@@ -773,6 +831,11 @@ impl SmbSessionOps for MockSmbBackend {
         let Some(key) = inner.resolve_key(path) else {
             return Err(StorageError::Permanent(format!("file not found: '{path}'")));
         };
+        if matches!(inner.nodes.get(&key), Some(Node::Dir { is_link: true })) {
+            return Err(StorageError::PermissionDenied(format!(
+                "refusing to delete symlink/reparse point '{path}'"
+            )));
+        }
         if matches!(inner.nodes.get(&key), Some(Node::Dir { .. })) {
             return Err(StorageError::Permanent(format!("'{path}' is a directory")));
         }

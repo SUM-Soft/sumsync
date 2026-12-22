@@ -148,6 +148,16 @@ struct ServerShared {
     /// Relative paths (from the served root) whose `opendir` must fail with
     /// `StatusCode::PermissionDenied` (unreadable-subtree barrier, **I10**).
     unreadable_dirs: StdMutex<Vec<PathBuf>>,
+    /// Relative paths (from the served root) whose `opendir` must fail with
+    /// `StatusCode::NoSuchFile` (simulates a subdirectory vanishing mid-scan, **I10**).
+    vanished_dirs: StdMutex<Vec<PathBuf>>,
+    /// Relative paths (from the served root) whose `opendir` must fail with `StatusCode::Failure`
+    /// (simulates non-`Eof`/non-`NoSuchFile`/non-`PermissionDenied` directory errors).
+    fail_opendir_dirs: StdMutex<Vec<PathBuf>>,
+    /// Relative paths (from the served root) whose `readdir` must fail with `StatusCode::Failure`.
+    fail_readdir_dirs: StdMutex<Vec<PathBuf>>,
+    /// Optional delay injected inside `auth_password` (post-KEX stall for timeout testing).
+    auth_delay: StdMutex<Option<std::time::Duration>>,
     /// Extra raw `readdir` listing names per served directory (keyed by the local directory
     /// path), used to seed NFC-collision pairs deterministically on host filesystems that
     /// normalize or alias variant names (e.g. macOS APFS). Listing-only: colliding siblings
@@ -167,6 +177,10 @@ impl ServerShared {
             advertise_posix_rename,
             case_insensitive: AtomicBool::new(false),
             unreadable_dirs: StdMutex::new(Vec::new()),
+            vanished_dirs: StdMutex::new(Vec::new()),
+            fail_opendir_dirs: StdMutex::new(Vec::new()),
+            fail_readdir_dirs: StdMutex::new(Vec::new()),
+            auth_delay: StdMutex::new(None),
             raw_sibling_overlay: StdMutex::new(HashMap::new()),
             faults: MockFaults::default(),
             reads: AtomicUsize::new(0),
@@ -228,6 +242,39 @@ impl ServerShared {
             return root.to_path_buf();
         }
         path
+    }
+
+    /// Whether `local` (under the root) is configured to fail `opendir` with `StatusCode::Failure`.
+    fn is_fail_opendir(&self, root: &Path, local: &Path) -> bool {
+        let Some(rel) = local.strip_prefix(root).ok().map(Path::to_path_buf) else {
+            return false;
+        };
+        let Ok(dirs) = self.fail_opendir_dirs.lock() else {
+            return false;
+        };
+        dirs.iter().any(|dir| dir == &rel)
+    }
+
+    /// Whether `local` (under the root) is configured to fail `readdir` with `StatusCode::Failure`.
+    fn is_fail_readdir(&self, root: &Path, local: &Path) -> bool {
+        let Some(rel) = local.strip_prefix(root).ok().map(Path::to_path_buf) else {
+            return false;
+        };
+        let Ok(dirs) = self.fail_readdir_dirs.lock() else {
+            return false;
+        };
+        dirs.iter().any(|dir| dir == &rel)
+    }
+
+    /// Whether `local` (under the root) is configured as a vanished directory (**I10**).
+    fn is_vanished(&self, root: &Path, local: &Path) -> bool {
+        let Some(rel) = local.strip_prefix(root).ok().map(Path::to_path_buf) else {
+            return false;
+        };
+        let Ok(dirs) = self.vanished_dirs.lock() else {
+            return false;
+        };
+        dirs.iter().any(|dir| dir == &rel)
     }
 
     /// Whether `local` (under the root) is configured as an unreadable directory (**I10**).
@@ -433,6 +480,57 @@ impl TestSftpServer {
         self.shared.case_insensitive.load(Ordering::SeqCst)
     }
 
+    /// Configures an artificial post-KEX delay inside `auth_password` so timeout tests can verify
+    /// end-to-end bounding of `connect_session`.
+    pub fn set_auth_delay(&self, delay: std::time::Duration) {
+        *self
+            .shared
+            .auth_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
+    }
+
+    /// Configures `rel` to return `StatusCode::Failure` on `opendir`.
+    pub fn add_fail_opendir_dir(&self, rel: &str) {
+        let mut dirs = self
+            .shared
+            .fail_opendir_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normalized = PathBuf::from(rel);
+        if !dirs.contains(&normalized) {
+            dirs.push(normalized);
+        }
+    }
+
+    /// Configures `rel` to return `StatusCode::Failure` on `readdir`.
+    pub fn add_fail_readdir_dir(&self, rel: &str) {
+        let mut dirs = self
+            .shared
+            .fail_readdir_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normalized = PathBuf::from(rel);
+        if !dirs.contains(&normalized) {
+            dirs.push(normalized);
+        }
+    }
+
+    /// Configures `rel` (a path relative to the served root) to return `StatusCode::NoSuchFile`
+    /// on `opendir` (simulates a subdirectory vanishing mid-scan after appearing in its parent
+    /// listing, **I10**).
+    pub fn add_vanished_dir(&self, rel: &str) {
+        let mut dirs = self
+            .shared
+            .vanished_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normalized = PathBuf::from(rel);
+        if !dirs.contains(&normalized) {
+            dirs.push(normalized);
+        }
+    }
+
     /// Configures `rel` (a path relative to the served root, e.g. `"locked"`) as an unreadable
     /// directory: `opendir` on it (and therefore its listing) fails with
     /// `StatusCode::PermissionDenied` (**I10** subtree-barrier testing).
@@ -564,6 +662,15 @@ impl russh::server::Handler for SftpSessionHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        let delay = self
+            .shared
+            .auth_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_owned();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(Auth::Accept)
     }
 
@@ -626,6 +733,7 @@ enum HandleKind {
     Dir {
         entries: Vec<(String, FileAttributes)>,
         cursor: usize,
+        fail_readdir: bool,
     },
 }
 
@@ -939,10 +1047,17 @@ impl russh_sftp::server::Handler for SftpFileHandler {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let local = self.translate(&path);
-        // Fault injection (**I10**): configured unreadable directories deny listing.
+        // Fault injection (**I10**): configured unreadable / vanished directories.
         if self.shared.is_unreadable(&self.root, &local) {
             return Err(StatusCode::PermissionDenied);
         }
+        if self.shared.is_vanished(&self.root, &local) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        if self.shared.is_fail_opendir(&self.root, &local) {
+            return Err(StatusCode::Failure);
+        }
+        let fail_readdir = self.shared.is_fail_readdir(&self.root, &local);
         let read_dir = fs::read_dir(&local).map_err(|err| map_io_to_status(&err))?;
         let mut entries = Vec::new();
         for entry in read_dir {
@@ -959,15 +1074,29 @@ impl russh_sftp::server::Handler for SftpFileHandler {
             entries.push((name, FileAttributes::dummy()));
         }
         let handle = self.next_handle_str();
-        self.handles
-            .insert(handle.clone(), HandleKind::Dir { entries, cursor: 0 });
+        self.handles.insert(
+            handle.clone(),
+            HandleKind::Dir {
+                entries,
+                cursor: 0,
+                fail_readdir,
+            },
+        );
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
-        let Some(HandleKind::Dir { entries, cursor }) = self.handles.get_mut(&handle) else {
+        let Some(HandleKind::Dir {
+            entries,
+            cursor,
+            fail_readdir,
+        }) = self.handles.get_mut(&handle)
+        else {
             return Err(StatusCode::NoSuchFile);
         };
+        if *fail_readdir {
+            return Err(StatusCode::Failure);
+        }
         if *cursor >= entries.len() {
             return Err(StatusCode::Eof);
         }

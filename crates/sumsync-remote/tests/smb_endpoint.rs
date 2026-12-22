@@ -722,3 +722,100 @@ async fn cleanup_temp_files_fails_closed_on_root_errors_and_reconnects_after_dis
     assert_eq!(entry.size, 2);
     assert!(backend.connect_calls() > connects_while_down);
 }
+
+#[tokio::test]
+async fn scan_rejects_malicious_traversal_names_and_cleanup_skips_them() {
+    use sumsync_model::ScanIssue;
+    use sumsync_remote::smb_mock::SmbDirEntry;
+
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    let job8 = job_prefix(JOB_ID);
+    backend.seed_dir("root");
+    backend.seed_file("root/ok.txt", b"ok".to_vec(), 1_700_000_000);
+    // An outside temp file that MUST NOT be deleted by traversal names.
+    let outside_tmp = format!(".sumsync.tmp.{job8}.escape");
+    backend.seed_file(&outside_tmp, b"outside".to_vec(), 1_700_000_000);
+
+    backend.inject_raw_dir_entry(
+        "root",
+        SmbDirEntry {
+            name: r"..\escape".to_owned(),
+            is_directory: true,
+            is_link: false,
+            size: 0,
+            mtime_ms: 0,
+        },
+    );
+    backend.inject_raw_dir_entry(
+        "root",
+        SmbDirEntry {
+            name: "../escape".to_owned(),
+            is_directory: true,
+            is_link: false,
+            size: 0,
+            mtime_ms: 0,
+        },
+    );
+    backend.inject_raw_dir_entry(
+        "root",
+        SmbDirEntry {
+            name: format!(r"..\{outside_tmp}"),
+            is_directory: false,
+            is_link: false,
+            size: 7,
+            mtime_ms: 0,
+        },
+    );
+
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, Some("root")).await;
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan succeeds") else {
+        panic!("expected Full scan result");
+    };
+
+    assert!(snapshot.entries.contains_key(&rel("ok.txt")));
+    assert_eq!(snapshot.entries.len(), 1);
+    let invalid_paths: Vec<&str> = snapshot
+        .issues
+        .iter()
+        .filter_map(|issue| match issue {
+            ScanIssue::InvalidLocalPath { raw_path, .. } => Some(raw_path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        invalid_paths.contains(&r"..\escape"),
+        "expected InvalidLocalPath for ..\\escape, got: {invalid_paths:?}"
+    );
+    assert!(
+        invalid_paths.contains(&"../escape"),
+        "expected InvalidLocalPath for ../escape, got: {invalid_paths:?}"
+    );
+
+    let removed = ep.cleanup_temp_files(None).await.expect("cleanup succeeds");
+    assert_eq!(removed, 0);
+    assert_eq!(
+        backend.get_file(&outside_tmp).as_deref(),
+        Some(&b"outside"[..]),
+        "cleanup_temp_files must NOT escape base_path via malicious entry names"
+    );
+}
+
+#[tokio::test]
+async fn scan_fails_closed_on_vanished_subdirectory_mid_scan() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    backend.seed_file("sub/keep.txt", b"data".to_vec(), 1_700_000_000);
+    backend.vanish_on_list_dir("sub");
+
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None).await;
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "vanished subdir mid-scan must abort with Transient (I10), got: {err:?}"
+    );
+}

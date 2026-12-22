@@ -1637,3 +1637,154 @@ fn concurrent_cli_remote_add_preserves_distinct_and_rejects_duplicate_names() {
     });
     assert_eq!(dup_ok, 1, "exactly one duplicate remote add may succeed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn encrypted_sftp_key_add_test_remove_stores_and_cleans_passphrase_without_leakage() {
+    // Throwaway encrypted OpenSSH Ed25519 fixture (NOT a real credential).
+    const ENCRYPTED_KEY_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAgAzaC6i
+tUYYRweE0UtAPZAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIPXbo5fso1JTRsQa
+Xt8HCeUI39z9YK5EYSbrU5q+orR+AAAAoJiuwB/dCs0bsKm7G3VSsDX6jlfy6x5QpzWVIo
+AM38+AYB7GDc6sUzDZ21YWG1XsvNsD6iC4npeEkRPrbPO+tzeX3c8m1Y3/XK6RbP9sToTW
+5kc/IAMuRbg6HWDe/0dHthdWGar2o9wxCU3fKo3oUxtxYMTmyPgSqKVtRVZuEIfBanL/3y
+n6txLDpIUhzQfkR9OKLuL2ZDeE4VmilXFOzl8=
+-----END OPENSSH PRIVATE KEY-----
+";
+    const KEY_PASSPHRASE: &str = "test-key-passphrase!";
+    const SECRET_KEY: &str = "sumsync:remote:sftp:key_passphrase:v1:enc-sftp";
+
+    let env = RemoteCliTestEnv::new("enc-sftp-key");
+    let key_path = env.root.join("id_ed25519_enc");
+    fs::write(&key_path, ENCRYPTED_KEY_PEM).expect("write encrypted key fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+
+    let server_root = env.root.join("sftp-root");
+    fs::create_dir_all(&server_root).expect("create sftp root");
+    let server = TestSftpServer::start(server_root, true)
+        .await
+        .expect("start TestSftpServer");
+    let known_hosts = env.state_dir.join("known_hosts");
+    fs::write(
+        &known_hosts,
+        format!(
+            "[127.0.0.1]:{} {}\n",
+            server.port(),
+            server.host_key_public_openssh().trim()
+        ),
+    )
+    .expect("pin host key");
+
+    let key_str = key_path.to_string_lossy().into_owned();
+    let port_str = server.port().to_string();
+
+    // 1. Add with wrong passphrase must fail closed without leaking it.
+    let bad_add = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "sftp",
+            "--name",
+            "enc-sftp",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_str,
+            "--user",
+            "backup",
+            "--key",
+            &key_str,
+            "--passphrase-stdin",
+            "--json",
+        ],
+        "wrong-passphrase-xyz\n",
+    );
+    assert!(
+        !bad_add.status.success(),
+        "wrong passphrase must be rejected at remote add time"
+    );
+    assert_no_secret_leak(&bad_add, "wrong-passphrase-xyz");
+    assert_no_secret_leak(&bad_add, KEY_PASSPHRASE);
+
+    // 2. Add with correct passphrase succeeds, persists secret in vault, ZERO leakage.
+    let add = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "sftp",
+            "--name",
+            "enc-sftp",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_str,
+            "--user",
+            "backup",
+            "--key",
+            &key_str,
+            "--passphrase-stdin",
+            "--json",
+        ],
+        &format!("{KEY_PASSPHRASE}\n"),
+    );
+    assert!(
+        add.status.success(),
+        "remote add encrypted sftp key failed: {}",
+        stderr_of(&add)
+    );
+    assert_no_secret_leak(&add, KEY_PASSPHRASE);
+    let add_json: Value = serde_json::from_str(stdout_of(&add).trim()).expect("add json");
+    assert_eq!(add_json["secret_stored"], true);
+    assert_eq!(add_json["secret_backend"], "encrypted-vault");
+
+    let remotes_raw = fs::read_to_string(env.remotes_json_path()).expect("read remotes.json");
+    assert!(
+        !remotes_raw.contains(KEY_PASSPHRASE),
+        "passphrase leaked into remotes.json"
+    );
+
+    let stored = env
+        .open_vault()
+        .get_secret(SECRET_KEY)
+        .await
+        .expect("read vault")
+        .expect("key passphrase must be stored in vault");
+    assert_eq!(stored.expose_secret(), KEY_PASSPHRASE);
+
+    // 3. `remote test` decrypts the key from the vault, authenticates, probes, ZERO leakage.
+    let test = env.run_secret(&["remote", "test", "enc-sftp", "--json"]);
+    assert!(
+        test.status.success(),
+        "remote test encrypted sftp key failed: {}",
+        stderr_of(&test)
+    );
+    assert_no_secret_leak(&test, KEY_PASSPHRASE);
+    let test_json: Value = serde_json::from_str(stdout_of(&test).trim()).expect("test json");
+    assert_eq!(test_json["probe"]["reachable"], true);
+
+    // 4. `remote remove` removes the stored passphrase cleanly from the vault.
+    let remove = env.run_secret(&["remote", "remove", "enc-sftp", "--json"]);
+    assert!(
+        remove.status.success(),
+        "remote remove encrypted sftp key failed: {}",
+        stderr_of(&remove)
+    );
+    assert_no_secret_leak(&remove, KEY_PASSPHRASE);
+    let remove_json: Value = serde_json::from_str(stdout_of(&remove).trim()).expect("remove json");
+    assert_eq!(remove_json["secrets_removed"], 1);
+    assert!(
+        env.open_vault()
+            .get_secret(SECRET_KEY)
+            .await
+            .expect("read vault after remove")
+            .is_none(),
+        "key passphrase must be deleted from vault on remote remove"
+    );
+
+    server.shutdown();
+}

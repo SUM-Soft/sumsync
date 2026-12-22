@@ -460,34 +460,53 @@ pub fn is_system_scan_entry(name: &str, version_folder: &str) -> bool {
 // Dynamic two-file case-sensitivity probe (§8.3.1, Invariant I6)
 // ============================================================================
 
-/// Job-scoped reserved probe suffixes for the shared two-file case probe (§8.3.1):
-/// `.sumsync.tmp.<job8>.caseprobe-a` / `.sumsync.tmp.<job8>.caseprobe-A`.
-const CASE_PROBE_LOWER_SUFFIX: &str = "caseprobe-a";
-const CASE_PROBE_UPPER_SUFFIX: &str = "caseprobe-A";
+/// Byte length of the per-invocation CSPRNG nonce embedded in case-probe filenames and payloads
+/// (`16` bytes -> `32` lowercase hex characters).
+const CASE_PROBE_NONCE_BYTES: usize = 16;
 
-const CASE_PROBE_LOWER_MARKER: &[u8] = b"a";
-const CASE_PROBE_UPPER_MARKER: &[u8] = b"A";
+/// Outcome of [`probe_case_sensitivity_with_report`], surfacing cleanup failures so callers can
+/// observe and report them while failing closed to [`CaseFoldingMode::UnicodeFull`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseProbeOutcome {
+    /// Resulting conservative case-folding mode (always [`CaseFoldingMode::UnicodeFull`] on any
+    /// probe or cleanup failure).
+    pub mode: CaseFoldingMode,
+    /// Human-readable descriptions of any `probe_remove` errors encountered during cleanup.
+    pub cleanup_errors: Vec<String>,
+}
 
-/// Dynamically probes whether `endpoint`'s root is case-sensitive using the shared
+/// Generates a fresh lowercase hex-encoded CSPRNG nonce for a single probe invocation.
+/// Returns `None` if the OS RNG fails (callers fail closed to `CaseFoldingMode::UnicodeFull`).
+pub(crate) fn generate_probe_nonce() -> Option<String> {
+    let mut bytes = [0u8; CASE_PROBE_NONCE_BYTES];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut out = String::with_capacity(CASE_PROBE_NONCE_BYTES * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Some(out)
+}
+
+/// Dynamically probes whether `endpoint`'s root is case-sensitive using a nonce-scoped,
 /// job-scoped two-file probe (`docs/specs/remote.md` §8.3.1, Invariant **I6**):
 ///
-/// 1. Writes `.sumsync.tmp.<job8>.caseprobe-a` (marker `"a"`) DIRECTLY at the probe path
-///    via [`sumsync_storage::CaseProbeOps::probe_write`] — no `write_stream` temp staging
-///    (which would self-collide when the staging op-id equals the probe filename) and no
-///    `UnicodeFull` case-collision preconditions (which would pin every not-yet-probed
-///    endpoint — all of which start at `CaseFoldingMode::UnicodeFull` — to the fallback
-///    even on case-sensitive roots).
-/// 2. Writes `.sumsync.tmp.<job8>.caseprobe-A` (marker `"A"`). On a case-insensitive root
-///    both writes land on the SAME entry, so the step-4 read-back catches the overwrite.
-/// 3. Verifies both entries exist distinctly and re-reads `.sumsync.tmp.<job8>.caseprobe-a`;
-///    it MUST still contain `"a"` to narrow to [`CaseFoldingMode::None`]
+/// 1. Generates a unique per-invocation CSPRNG `<nonce>` so concurrent `sumsync plan` or
+///    `sumsync remote test` runs on the same root never collide or spoof each other's probe reads.
+/// 2. Exclusively creates `.sumsync.tmp.<job8>.caseprobe-<nonce>-a` (marker `"a:<nonce>"`) DIRECTLY
+///    at the probe path via [`sumsync_storage::CaseProbeOps::probe_write`] — no `write_stream`
+///    temp staging and no `UnicodeFull` case-collision preconditions.
+/// 3. Exclusively creates `.sumsync.tmp.<job8>.caseprobe-<nonce>-A` (marker `"A:<nonce>"`). On a
+///    case-insensitive root the second exclusive create collides or overwrites the first entry.
+/// 4. Verifies both entries exist distinctly as regular files and re-reads the lowercase probe
+///    file; its content MUST match `"a:<nonce>"` exactly to narrow to [`CaseFoldingMode::None`]
 ///    (`supports_case_only_rename = true`).
-/// 4. **Guaranteed O(1) cleanup:** always removes both probe files via two direct
-///    [`sumsync_storage::CaseProbeOps::probe_remove`] calls (idempotent, best-effort)
-///    before returning, even on error — never a recursive `cleanup_temp_files` scan.
+/// 5. **Guaranteed O(1) cleanup:** always attempts to remove both probe files via direct
+///    [`sumsync_storage::CaseProbeOps::probe_remove`] calls before returning, even on error. If
+///    either cleanup fails, logs the error and **fails closed** to [`CaseFoldingMode::UnicodeFull`].
 ///
-/// **Fail-safe fallback (I6):** on read-only mounts, permission denials, aliasing
-/// (case-insensitive roots), or ANY probe I/O error, returns
+/// **Fail-safe fallback (I6):** on RNG failure, read-only mounts, permission denials, aliasing
+/// (case-insensitive roots), cleanup failure, or ANY probe I/O error, returns
 /// [`CaseFoldingMode::UnicodeFull`] (`supports_case_only_rename = false`) so post-plan
 /// `CaseCollision` checks remain strictly sound.
 ///
@@ -497,65 +516,127 @@ pub async fn probe_case_sensitivity<E>(endpoint: &E, job_id: &str) -> CaseFoldin
 where
     E: CaseProbeOps + ?Sized,
 {
+    let outcome = probe_case_sensitivity_with_report(endpoint, job_id).await;
+    for err in &outcome.cleanup_errors {
+        eprintln!("warning: case-sensitivity probe cleanup failed: {err}");
+    }
+    outcome.mode
+}
+
+/// Like [`probe_case_sensitivity`], returning both the resulting [`CaseFoldingMode`] and any
+/// cleanup errors encountered (already forcing `mode = CaseFoldingMode::UnicodeFull` when
+/// `cleanup_errors` is non-empty).
+pub async fn probe_case_sensitivity_with_report<E>(endpoint: &E, job_id: &str) -> CaseProbeOutcome
+where
+    E: CaseProbeOps + ?Sized,
+{
+    let Some(nonce) = generate_probe_nonce() else {
+        return CaseProbeOutcome {
+            mode: CaseFoldingMode::UnicodeFull,
+            cleanup_errors: Vec::new(),
+        };
+    };
+    probe_case_sensitivity_with_nonce(endpoint, job_id, &nonce).await
+}
+
+/// Runs the two-file case-sensitivity probe using an explicit caller-supplied `nonce` (used by
+/// [`probe_case_sensitivity_with_report`] and deterministic concurrency tests).
+pub async fn probe_case_sensitivity_with_nonce<E>(
+    endpoint: &E,
+    job_id: &str,
+    nonce: &str,
+) -> CaseProbeOutcome
+where
+    E: CaseProbeOps + ?Sized,
+{
     let job8 = sumsync_storage::job_prefix(job_id);
-    // `job_prefix` always yields exactly 8 lowercase-alphanumeric chars, so both probe
-    // paths are always valid; the defensive fallback keeps the probe fail-safe regardless.
+    let lower_suffix = format!("caseprobe-{nonce}-a");
+    let upper_suffix = format!("caseprobe-{nonce}-A");
+    let lower_marker = format!("a:{nonce}");
+    let upper_marker = format!("A:{nonce}");
+
+    // `job_prefix` always yields 8 lowercase-alphanumeric chars; defensive fallback keeps the
+    // probe fail-safe even for malformed caller-supplied nonces.
     let (Ok(lower), Ok(upper)) = (
-        RelPath::new(sumsync_storage::temp_file_name(
-            &job8,
-            CASE_PROBE_LOWER_SUFFIX,
-        )),
-        RelPath::new(sumsync_storage::temp_file_name(
-            &job8,
-            CASE_PROBE_UPPER_SUFFIX,
-        )),
+        RelPath::new(sumsync_storage::temp_file_name(&job8, &lower_suffix)),
+        RelPath::new(sumsync_storage::temp_file_name(&job8, &upper_suffix)),
     ) else {
-        return CaseFoldingMode::UnicodeFull;
+        return CaseProbeOutcome {
+            mode: CaseFoldingMode::UnicodeFull,
+            cleanup_errors: Vec::new(),
+        };
     };
 
-    let mode = match run_case_probe(endpoint, &lower, &upper).await {
+    let probe_mode = match run_case_probe(
+        endpoint,
+        &lower,
+        &upper,
+        lower_marker.as_bytes(),
+        upper_marker.as_bytes(),
+    )
+    .await
+    {
         Ok(true) => CaseFoldingMode::None,
         Ok(false) | Err(_) => CaseFoldingMode::UnicodeFull,
     };
+
     // Guaranteed cleanup even when the probe errored (finally-style).
-    cleanup_case_probe_files(endpoint, &lower, &upper).await;
-    mode
+    let cleanup_errors = cleanup_case_probe_files(endpoint, &lower, &upper).await;
+    // Fail closed whenever cleanup failed (e.g. symlink trap / RemoveDenied / stale residue).
+    let mode = if cleanup_errors.is_empty() {
+        probe_mode
+    } else {
+        CaseFoldingMode::UnicodeFull
+    };
+
+    CaseProbeOutcome {
+        mode,
+        cleanup_errors,
+    }
 }
 
 async fn run_case_probe<E>(
     endpoint: &E,
     lower: &RelPath,
     upper: &RelPath,
+    lower_marker: &[u8],
+    upper_marker: &[u8],
 ) -> Result<bool, StorageError>
 where
     E: CaseProbeOps + ?Sized,
 {
-    // Step 1: write the lowercase probe file (marker "a") directly at the probe path.
-    endpoint.probe_write(lower, CASE_PROBE_LOWER_MARKER).await?;
+    // Step 1: exclusively create the lowercase probe file directly at the probe path.
+    endpoint.probe_write(lower, lower_marker).await?;
 
-    // Step 2: write the uppercase probe file (marker "A"). On a case-insensitive root both
-    // writes alias to the SAME entry (last write wins with marker "A"), which the step-4
-    // read-back catches; on a case-sensitive root both entries coexist distinctly.
-    endpoint.probe_write(upper, CASE_PROBE_UPPER_MARKER).await?;
+    // Step 2: exclusively create the uppercase probe file. On a case-insensitive root this
+    // collides with step 1 (rejected by exclusive create) or overwrites the same entry (caught
+    // by the exact payload verification in step 4).
+    endpoint.probe_write(upper, upper_marker).await?;
 
     // Step 3: verify both probe entries exist distinctly as regular files.
     if !endpoint.probe_exists(lower).await? || !endpoint.probe_exists(upper).await? {
         return Ok(false);
     }
 
-    // Step 4: re-read the lowercase probe file; it MUST still contain "a".
+    // Step 4: re-read the lowercase probe file; it MUST still match `lower_marker` verbatim.
     let content = endpoint.probe_read(lower).await?;
-    Ok(content == CASE_PROBE_LOWER_MARKER)
+    Ok(content == lower_marker)
 }
 
-async fn cleanup_case_probe_files<E>(endpoint: &E, lower: &RelPath, upper: &RelPath)
+async fn cleanup_case_probe_files<E>(endpoint: &E, lower: &RelPath, upper: &RelPath) -> Vec<String>
 where
     E: CaseProbeOps + ?Sized,
 {
-    // O(1): exactly two direct, idempotent, best-effort removes of the reserved probe
-    // files; NEVER a recursive `cleanup_temp_files` scan per probe_root().
-    let _ = endpoint.probe_remove(lower).await;
-    let _ = endpoint.probe_remove(upper).await;
+    // O(1): attempt BOTH direct, idempotent removes of the reserved probe files and collect any
+    // failure (never short-circuiting and never running a recursive cleanup scan).
+    let mut errors = Vec::new();
+    if let Err(err) = endpoint.probe_remove(lower).await {
+        errors.push(format!("failed to remove probe file '{lower}': {err}"));
+    }
+    if let Err(err) = endpoint.probe_remove(upper).await {
+        errors.push(format!("failed to remove probe file '{upper}': {err}"));
+    }
+    errors
 }
 
 // ============================================================================

@@ -288,6 +288,14 @@ pub struct RemoteAddSftpArgs {
     )]
     pub key: Option<PathBuf>,
 
+    /// Read the passphrase for an encrypted `--key` private key from an interactive hidden prompt or piped stdin.
+    #[arg(
+        long = "passphrase-stdin",
+        requires = "key",
+        conflicts_with_all = ["agent", "password_stdin"]
+    )]
+    pub passphrase_stdin: bool,
+
     /// Authenticate via the local OpenSSH agent (`SSH_AUTH_SOCK`, named pipe, or Pageant).
     #[arg(
         long,

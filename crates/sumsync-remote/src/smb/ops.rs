@@ -114,11 +114,17 @@ async fn verify_root_reachable(
 }
 
 /// Probes whether the server supports atomic `FileRenameInformation(ReplaceIfExists = true)`
-/// (§8.3.2). Always removes both temporary probe files before returning.
+/// (§8.3.2). Uses a per-invocation nonce so concurrent probes never collide, and always removes
+/// both temporary probe files before returning.
 async fn probe_atomic_replace(endpoint: &SmbEndpoint, session: &Arc<dyn SmbSessionOps>) -> bool {
+    let Some(nonce) = crate::common::generate_probe_nonce() else {
+        return false;
+    };
+    let src_suffix = format!("{ATOMIC_PROBE_SRC_SUFFIX}-{nonce}");
+    let dst_suffix = format!("{ATOMIC_PROBE_DST_SUFFIX}-{nonce}");
     let (Ok(src), Ok(dst)) = (
-        endpoint.probe_file_path(ATOMIC_PROBE_SRC_SUFFIX),
-        endpoint.probe_file_path(ATOMIC_PROBE_DST_SUFFIX),
+        endpoint.probe_file_path(&src_suffix),
+        endpoint.probe_file_path(&dst_suffix),
     ) else {
         return false;
     };
@@ -155,7 +161,7 @@ async fn case_collision_exists(
         return Ok(false);
     }
     let parent_remote = match target.parent() {
-        Some(parent) => endpoint.remote_path(&parent),
+        Some(parent) => endpoint.remote_path(&parent)?,
         None => endpoint.remote_root(),
     };
     let Ok(seg) = RelPath::from_segments([target.file_name()]) else {
@@ -295,14 +301,17 @@ impl StorageEndpoint for SmbEndpoint {
                 let dir_entries = match session.list_dir(&remote_dir).await {
                     Ok(Some(entries)) => entries,
                     Ok(None) => {
-                        // Vanished subdirectory is skipped; missing root fails closed (**I8**).
-                        if rel_dir.is_none() {
-                            return Err(StorageError::RootUnavailable(format!(
-                                "SMB root '//{}/{}' does not exist",
-                                self.config.share, remote_dir
+                        // Fail closed if a previously-observed subdirectory vanished mid-scan
+                        // (**I10**); missing root fails closed (**I8**).
+                        if let Some(rel) = rel_dir {
+                            return Err(StorageError::Transient(format!(
+                                "subdirectory '{rel}' vanished during scan; aborting to prevent false deletions (I10)"
                             )));
                         }
-                        continue;
+                        return Err(StorageError::RootUnavailable(format!(
+                            "SMB root '//{}/{}' does not exist",
+                            self.config.share, remote_dir
+                        )));
                     }
                     Err(StorageError::PermissionDenied(msg)) => {
                         // **I10** unreadable subdirectory barrier; unreadable root fails closed (**I8**).
@@ -324,6 +333,20 @@ impl StorageEndpoint for SmbEndpoint {
                 let mut by_raw: BTreeMap<String, SmbMeta> = BTreeMap::new();
                 let mut raw_names: Vec<String> = Vec::with_capacity(dir_entries.len());
                 for entry in dir_entries {
+                    // Reject malicious/invalid SMB entry names (`\`, `/`, `\0`, `.`, `..`) BEFORE
+                    // NFC normalization (`RelPath` allows `\` on POSIX, so `..\escape` would slip
+                    // through `normalize_sibling_names` alone).
+                    if let Err(err) = validate_smb_segment(&entry.name) {
+                        let raw_path = match &rel_dir {
+                            Some(parent) => format!("{}/{}", parent.as_str(), entry.name),
+                            None => entry.name,
+                        };
+                        snapshot.issues.push(ScanIssue::InvalidLocalPath {
+                            raw_path,
+                            reason: err.to_string(),
+                        });
+                        continue;
+                    }
                     raw_names.push(entry.name.clone());
                     by_raw.insert(
                         entry.name,
@@ -426,7 +449,7 @@ impl StorageEndpoint for SmbEndpoint {
     }
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
-        let remote = self.remote_path(path);
+        let remote = self.remote_path(path)?;
         self.with_session(|session| async move {
             let Some(meta) = session.stat(&remote, Some(path)).await? else {
                 return Ok(None);
@@ -437,7 +460,7 @@ impl StorageEndpoint for SmbEndpoint {
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
-        let remote = self.remote_path(path);
+        let remote = self.remote_path(path)?;
         self.with_session(|session| async move {
             let Some(meta) = session.stat(&remote, Some(path)).await? else {
                 return Err(StorageError::Permanent(format!("file not found: '{path}'")));
@@ -472,7 +495,7 @@ impl StorageEndpoint for SmbEndpoint {
         let atomic = capabilities.supports_atomic_rename;
 
         let temp_remote = self.temp_remote_path(path, op_id)?;
-        let target_remote = self.remote_path(path);
+        let target_remote = self.remote_path(path)?;
         let session = self.get_session().await?;
 
         // Phase 1: target precondition checks (kind, ExpectedEntryState, case collision).
@@ -649,7 +672,7 @@ impl StorageEndpoint for SmbEndpoint {
                     Some(ref prev) => prev.join_path(&seg_rel),
                     None => seg_rel,
                 };
-                let step_remote = self.remote_path(&step_rel);
+                let step_remote = self.remote_path(&step_rel)?;
 
                 match session.stat(&step_remote, Some(&step_rel)).await? {
                     Some(meta) if meta.is_link => {
@@ -719,8 +742,8 @@ impl StorageEndpoint for SmbEndpoint {
                 op: "move_entry_if_unchanged".to_owned(),
             });
         }
-        let from_remote = self.remote_path(from);
-        let to_remote = self.remote_path(to);
+        let from_remote = self.remote_path(from)?;
+        let to_remote = self.remote_path(to)?;
 
         self.with_session(|session| async move {
             let source = session
@@ -829,7 +852,7 @@ impl StorageEndpoint for SmbEndpoint {
         path: &RelPath,
         expected: &ExpectedEntryState,
     ) -> Result<(), StorageError> {
-        let remote = self.remote_path(path);
+        let remote = self.remote_path(path)?;
         self.with_session(|session| async move {
             let actual = session
                 .stat(&remote, Some(path))
@@ -890,6 +913,10 @@ impl StorageEndpoint for SmbEndpoint {
                     Err(err) => return Err(err),
                 };
                 for entry in entries {
+                    // Skip invalid/traversal entry names returned by a misbehaving server.
+                    if validate_smb_segment(&entry.name).is_err() {
+                        continue;
+                    }
                     let child = join_share_paths(&[dir.as_str(), entry.name.as_str()]);
                     // Check `is_link` BEFORE `is_directory` so SMB directory symlinks/junctions
                     // (`is_directory && is_link`) are never descended into or deleted.
@@ -930,7 +957,7 @@ impl StorageEndpoint for SmbEndpoint {
         path: &RelPath,
         alg: HashAlgorithm,
     ) -> Result<ContentHash, StorageError> {
-        let remote = self.remote_path(path);
+        let remote = self.remote_path(path)?;
         self.with_session(|session| async move {
             if session.stat(&remote, Some(path)).await?.is_none() {
                 return Err(StorageError::Permanent(format!("file not found: '{path}'")));

@@ -114,47 +114,67 @@ impl russh::client::Handler for SftpClientHandler {
 // Connection establishment & authentication
 // ============================================================================
 
+/// Default SSH keepalive probe interval for detecting dead peers promptly.
+const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum missed SSH keepalive replies before dropping the session.
+const SSH_KEEPALIVE_MAX: usize = 3;
+/// Default SSH session inactivity timeout (closes wedged half-open sessions).
+const SSH_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Establishes one authenticated SFTP session: TCP + SSH handshake with strict host-key
-/// verification, profile authentication, SFTP subsystem channel, and `SSH_FXP_VERSION` exchange
-/// (which advertises the server's v3 extensions such as `posix-rename@openssh.com`).
+/// verification, profile authentication (including SSH agent RPCs), SFTP subsystem channel, and
+/// `SSH_FXP_VERSION` exchange (which advertises the server's v3 extensions such as
+/// `posix-rename@openssh.com`).
+///
+/// The ENTIRE sequence is bounded by `spec.connect_timeout`, and `russh` keepalive / inactivity
+/// timeouts are configured so stalled handshakes, auth/agent RPCs, or dead peers can never hang.
 pub(crate) async fn connect_session(spec: &SessionSpec) -> Result<PooledSession, StorageError> {
     let handler = SftpClientHandler {
         verifier: spec.known_hosts.clone(),
         host: spec.host.clone(),
         port: spec.port,
     };
-    let config = Arc::new(russh::client::Config::default());
+    let config = Arc::new(russh::client::Config {
+        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+        keepalive_max: SSH_KEEPALIVE_MAX,
+        inactivity_timeout: Some(SSH_INACTIVITY_TIMEOUT),
+        ..russh::client::Config::default()
+    });
 
-    let connect = russh::client::connect(config, (spec.host.as_str(), spec.port), handler);
-    let mut handle = tokio::time::timeout(spec.connect_timeout, connect)
+    let establish = async {
+        let mut handle = russh::client::connect(config, (spec.host.as_str(), spec.port), handler)
+            .await
+            .map_err(map_handler_error)?;
+
+        authenticate(&mut handle, spec).await?;
+
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(map_russh_error)?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(map_russh_error)?;
+        let stream = channel.into_stream();
+        let sftp = RawSftpSession::new_with_config(stream, spec.sftp_config.clone());
+        let version = sftp.init().await.map_err(|err| map_sftp_error(&err))?;
+
+        Ok(PooledSession {
+            handle,
+            sftp,
+            extensions: version.extensions,
+        })
+    };
+
+    tokio::time::timeout(spec.connect_timeout, establish)
         .await
         .map_err(|_| {
             StorageError::Transient(format!(
-                "SSH connection to {}:{} timed out after {:?}",
+                "SFTP session establishment to {}:{} timed out after {:?}",
                 spec.host, spec.port, spec.connect_timeout
             ))
         })?
-        .map_err(map_handler_error)?;
-
-    authenticate(&mut handle, spec).await?;
-
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(map_russh_error)?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(map_russh_error)?;
-    let stream = channel.into_stream();
-    let sftp = RawSftpSession::new_with_config(stream, spec.sftp_config.clone());
-    let version = sftp.init().await.map_err(|err| map_sftp_error(&err))?;
-
-    Ok(PooledSession {
-        handle,
-        sftp,
-        extensions: version.extensions,
-    })
 }
 
 /// Runs the profile's authentication method against an authenticated-channel `Handle`.
@@ -723,6 +743,13 @@ impl SessionGuard {
             .as_ref()
             .expect("SessionGuard session is active until Drop")
             .extensions()
+    }
+
+    /// Returns `true` when a prior request encountered a transport-level failure, meaning the
+    /// underlying session is dead and callers should skip best-effort `close`/`remove` RPCs to
+    /// avoid waiting on another request timeout.
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// Runs one SFTP request on the leased session, automatically marking the session broken and

@@ -735,6 +735,22 @@ async fn handle_connection(
 
             let k = st.key(&rel);
             let existing = st.nodes.get(&k).cloned();
+            if req
+                .headers
+                .get("if-none-match")
+                .is_some_and(|v| v.trim() == "*")
+                && existing.is_some()
+            {
+                drop(st);
+                return write_response(
+                    &mut stream,
+                    412,
+                    "Precondition Failed",
+                    &[],
+                    b"resource already exists",
+                )
+                .await;
+            }
             if st.config.enforce_if_match
                 && let Some(im) = req.headers.get("if-match")
                 && let Some(ref node) = existing

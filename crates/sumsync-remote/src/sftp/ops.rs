@@ -122,6 +122,73 @@ async fn verify_root_reachable(guard: &mut SessionGuard, root: &str) -> Result<(
     }
 }
 
+/// Verifies that every ancestor directory of `rel` is a non-symlink directory contained inside
+/// the canonical sync root (`lstat` + `REALPATH` containment). Returns the canonical root path.
+///
+/// Fails closed on any symlinked ancestor, non-directory ancestor, escaping `REALPATH`, or
+/// non-`NoSuchFile` `lstat` error. Stops walking at the first missing (`NoSuchFile`) ancestor
+/// (since no deeper ancestor can exist beneath it).
+pub(crate) async fn verify_ancestors_no_symlink_and_contained(
+    guard: &mut SessionGuard,
+    endpoint: &SftpEndpoint,
+    rel: &RelPath,
+) -> Result<String, StorageError> {
+    let canonical_root = canonicalize_path(guard, &endpoint.remote_root()).await?;
+    for anc in rel.ancestors() {
+        let anc_remote = endpoint.remote_path(&anc);
+        match guard
+            .call_raw(|s| Box::pin(s.lstat(anc_remote.clone())))
+            .await
+        {
+            Ok(attr_packet) => match attr_packet.attrs.file_type() {
+                FileType::Symlink => {
+                    return Err(StorageError::PermissionDenied(format!(
+                        "refusing to traverse symlink ancestor '{anc}' for '{rel}'"
+                    )));
+                }
+                FileType::Dir => {
+                    let canonical_anc = canonicalize_path(guard, &anc_remote).await?;
+                    if !follow_contained(&canonical_root, &canonical_anc) {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "ancestor '{anc}' for '{rel}' escapes the canonical sync root"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(StorageError::PreconditionFailed {
+                        path: anc.clone(),
+                        reason: format!("ancestor '{anc}' for '{rel}' is not a directory"),
+                    });
+                }
+            },
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                break;
+            }
+            Err(err) => return Err(map_sftp_error(&err)),
+        }
+    }
+    Ok(canonical_root)
+}
+
+/// Closes `handle` on `guard` only when the session is still healthy, avoiding a 30–60 s hang
+/// after a transport timeout.
+async fn close_if_healthy(guard: &mut SessionGuard, handle: String) {
+    if !guard.is_broken() {
+        let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+    }
+}
+
+/// Converts Unix epoch milliseconds to an SFTP v3 `u32` timestamp in seconds, clamping negative
+/// (pre-1970) timestamps to `0` instead of wrapping to `u32::MAX` (year 2106).
+pub(crate) fn mtime_ms_to_sftp_secs(mtime_ms: i64) -> u32 {
+    let secs = mtime_ms.div_euclid(1_000);
+    if secs <= 0 {
+        0
+    } else {
+        u32::try_from(secs).unwrap_or(u32::MAX)
+    }
+}
+
 /// Resolves `remote` to its canonical absolute path via `REALPATH`.
 ///
 /// FAILS CLOSED on a `REALPATH` error (including `NoSuchFile`, which real OpenSSH answers
@@ -226,7 +293,7 @@ async fn list_dir_names(
             }
         }
     }
-    let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+    close_if_healthy(guard, handle).await;
     result?;
     Ok(names)
 }
@@ -425,14 +492,17 @@ impl StorageEndpoint for SftpEndpoint {
                     return Err(StorageError::PermissionDenied(status.error_message.clone()));
                 }
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                    // A subdirectory that vanished mid-scan is skipped; a MISSING ROOT is
-                    // unavailable (**I8**) — never an empty snapshot.
-                    if rel_dir.is_none() {
-                        return Err(StorageError::RootUnavailable(format!(
-                            "SFTP root '{opendir_path}' does not exist"
+                    // Fail closed if a previously-observed subdirectory vanished mid-scan (**I10**),
+                    // or if the root itself disappeared (**I8**).
+                    if let Some(rel) = &rel_dir {
+                        return Err(StorageError::Transient(format!(
+                            "subdirectory '{rel}' vanished during scan; aborting to prevent false deletions (I10): {}",
+                            status.error_message
                         )));
                     }
-                    continue;
+                    return Err(StorageError::RootUnavailable(format!(
+                        "SFTP root '{opendir_path}' does not exist"
+                    )));
                 }
                 Err(err) => {
                     // Transport/protocol errors abort the scan (fail closed) on the root or any
@@ -445,6 +515,8 @@ impl StorageEndpoint for SftpEndpoint {
             // Collect raw sibling names for this directory.
             let mut raw_names: Vec<String> = Vec::new();
             let mut collect_err = None;
+            let mut root_denied = None;
+            let mut dir_denied = false;
             loop {
                 match guard
                     .call_raw(|s| Box::pin(s.readdir(handle.clone())))
@@ -472,10 +544,13 @@ impl StorageEndpoint for SftpEndpoint {
                                 is_directory: true,
                                 message: status.error_message.clone(),
                             });
+                            dir_denied = true;
                             break;
                         }
-                        // Root readdir denied => fail closed (**I8**).
-                        return Err(StorageError::PermissionDenied(status.error_message.clone()));
+                        // Root readdir denied => close handle first, then fail closed (**I8**).
+                        root_denied =
+                            Some(StorageError::PermissionDenied(status.error_message.clone()));
+                        break;
                     }
                     Err(err) => {
                         collect_err = Some(map_sftp_error(&err));
@@ -483,10 +558,17 @@ impl StorageEndpoint for SftpEndpoint {
                     }
                 }
             }
-            let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+            close_if_healthy(&mut guard, handle).await;
+            if let Some(err) = root_denied {
+                return Err(err);
+            }
             if let Some(err) = collect_err {
                 // Transport/protocol errors abort the scan (fail closed) — root or subdirectory.
                 return Err(err);
+            }
+            if dir_denied {
+                // Never process partial `raw_names` from a denied directory (**I10**).
+                continue;
             }
 
             // NFC-normalize + collision-detect siblings (shared helper, §8.3.3).
@@ -705,6 +787,9 @@ impl StorageEndpoint for SftpEndpoint {
         let mut guard = self.acquire().await?;
         let remote = self.remote_path(path);
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
+        if !follow {
+            verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
+        }
         // A missing path NEVER reaches the containment guard below: `lstat` already
         // returned `Ok(None)` (issue #108).
         let Some(entry) = lstat_entry(&mut guard, path, &remote).await? else {
@@ -777,6 +862,9 @@ impl StorageEndpoint for SftpEndpoint {
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         let mut guard = self.acquire().await?;
         let remote = self.remote_path(path);
+        if self.symlink_policy != SymlinkPolicy::Follow {
+            verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
+        }
 
         // Validate the entry exists and resolve the regular file to stream. Under
         // `SymlinkPolicy::Follow`, a symlink is dereferenced to its root-contained canonical
@@ -871,7 +959,7 @@ impl StorageEndpoint for SftpEndpoint {
                     }
                 }
             }
-            let _ = guard.call(|s| Box::pin(s.close(handle_str))).await;
+            close_if_healthy(&mut guard, handle_str).await;
             if let Some(err) = failure {
                 let _ = tx.send(Err(err)).await;
             }
@@ -917,6 +1005,7 @@ impl StorageEndpoint for SftpEndpoint {
         let target_remote = self.remote_path(path);
 
         let mut guard = self.acquire().await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
 
         // ---- Phase 1: preconditions (target kind + `ExpectedEntryState` + case collision). ----
         let existing = lstat_entry(&mut guard, path, &target_remote).await?;
@@ -932,14 +1021,11 @@ impl StorageEndpoint for SftpEndpoint {
 
         // ---- Phase 2: exclusive temp creation. ----
         let open_result = guard
-            .call(|s| {
+            .call_raw(|s| {
                 Box::pin({
                     s.open(
                         temp_remote.clone(),
-                        OpenFlags::CREATE
-                            | OpenFlags::EXCLUDE
-                            | OpenFlags::WRITE
-                            | OpenFlags::TRUNCATE,
+                        OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
                         FileAttributes::default(),
                     )
                 })
@@ -947,9 +1033,11 @@ impl StorageEndpoint for SftpEndpoint {
             .await;
         let handle = match open_result {
             Ok(handle) => handle,
-            Err(err) => {
-                // `EXCLUDE` violation => a stale temp from a previous crashed run occupies the slot.
-                return Err(map_open_temp_error(err, path, &temp_remote));
+            Err(raw_err) => {
+                // `EXCLUDE` violation often surfaces as a generic `StatusCode::Failure` on
+                // OpenSSH and `TestSftpServer` (without `"File exists"` text): confirm via `lstat`
+                // and surface `PreconditionFailed` without deleting the pre-existing temp.
+                return Err(map_open_temp_error(&mut guard, raw_err, path, &temp_remote).await);
             }
         };
         let handle_str = handle.handle;
@@ -1006,11 +1094,11 @@ impl StorageEndpoint for SftpEndpoint {
             .await;
 
             if let Err(err) = stream_result {
-                let _ = guard.call(|s| Box::pin(s.close(handle_str.clone()))).await;
+                close_if_healthy(&mut guard, handle_str.clone()).await;
                 return Err(err);
             }
             if bytes_written != total_size {
-                let _ = guard.call(|s| Box::pin(s.close(handle_str.clone()))).await;
+                close_if_healthy(&mut guard, handle_str.clone()).await;
                 return Err(StorageError::VerificationMismatch {
                     path: path.clone(),
                     expected: format!("{total_size} bytes"),
@@ -1022,7 +1110,7 @@ impl StorageEndpoint for SftpEndpoint {
             guard
                 .call(|s| Box::pin(s.close(handle_str.clone())))
                 .await?;
-            let mtime_secs = u32::try_from(mtime_ms.div_euclid(1_000)).unwrap_or(u32::MAX);
+            let mtime_secs = mtime_ms_to_sftp_secs(mtime_ms);
             let stat_attrs = FileAttributes {
                 atime: Some(mtime_secs),
                 mtime: Some(mtime_secs),
@@ -1155,12 +1243,13 @@ impl StorageEndpoint for SftpEndpoint {
         match outcome {
             Ok(receipt) => Ok(receipt),
             Err(err) => {
-                // Best-effort temp cleanup on EVERY error path after temp creation (the temp
-                // is already renamed away after a successful commit, so the remove is a
-                // harmless no-op then).
-                let _ = guard
-                    .call(|s| Box::pin(s.remove(temp_remote.clone())))
-                    .await;
+                // Best-effort temp cleanup on EVERY error path after temp creation (skipped when
+                // the session is already broken to avoid hanging on another timeout).
+                if !guard.is_broken() {
+                    let _ = guard
+                        .call(|s| Box::pin(s.remove(temp_remote.clone())))
+                        .await;
+                }
                 Err(err)
             }
         }
@@ -1250,6 +1339,7 @@ impl StorageEndpoint for SftpEndpoint {
             });
         }
         let mut guard = self.acquire().await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
         let capabilities = self.capabilities_snapshot();
         let remote = self.remote_path(path);
 
@@ -1292,19 +1382,18 @@ impl StorageEndpoint for SftpEndpoint {
         // russh-sftp's `symlink(path, target)` sends its args as (linkpath, targetpath); pass the
         // symlink target first and the link to create second so real OpenSSH creates the link at
         // `remote` pointing to `target`.
-        guard
-            .call(|s| Box::pin(s.symlink(target.to_owned(), remote.clone())))
+        if let Err(raw_err) = guard
+            .call_raw(|s| Box::pin(s.symlink(target.to_owned(), remote.clone())))
             .await
-            .map_err(|err| {
-                if is_already_exists(&err) {
-                    StorageError::PreconditionFailed {
-                        path: path.clone(),
-                        reason: "target already exists while creating symlink".to_owned(),
-                    }
-                } else {
-                    err
-                }
-            })?;
+        {
+            if is_already_exists_sftp(&mut guard, &raw_err, &remote).await {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: "target already exists while creating symlink".to_owned(),
+                });
+            }
+            return Err(map_sftp_error(&raw_err));
+        }
 
         lstat_entry(&mut guard, path, &remote)
             .await?
@@ -1330,6 +1419,8 @@ impl StorageEndpoint for SftpEndpoint {
             });
         }
         let mut guard = self.acquire().await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, from).await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, to).await?;
         let from_remote = self.remote_path(from);
         let to_remote = self.remote_path(to);
 
@@ -1445,6 +1536,7 @@ impl StorageEndpoint for SftpEndpoint {
         expected: &ExpectedEntryState,
     ) -> Result<(), StorageError> {
         let mut guard = self.acquire().await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
         let remote = self.remote_path(path);
         let actual = lstat_entry(&mut guard, path, &remote).await?;
         verify_expected_state(
@@ -1531,6 +1623,7 @@ impl StorageEndpoint for SftpEndpoint {
         // reconciliation / diagnostics of uncommitted `.sumsync.tmp.<job8>.<op_id>` files.
         let temp_remote = self.temp_remote_path(path, op_id)?;
         let mut guard = self.acquire().await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
         // Fail closed when the staged temp is absent (never hash a missing entry).
         match guard
             .call_raw(|s| Box::pin(s.lstat(temp_remote.clone())))
@@ -1552,22 +1645,56 @@ impl StorageEndpoint for SftpEndpoint {
 // write_stream / scan helpers
 // ============================================================================
 
-fn map_open_temp_error(err: StorageError, path: &RelPath, temp_remote: &str) -> StorageError {
-    // An `EXCLUDE` (create_new) violation surfaces as a generic SFTP failure status; surface it as
-    // a precondition failure so the runner can distinguish a stale temp from a real I/O error.
-    if err.to_string().contains("File exists") || err.to_string().contains("already exists") {
+async fn is_already_exists_sftp(
+    guard: &mut SessionGuard,
+    raw_err: &SftpError,
+    remote: &str,
+) -> bool {
+    let text = raw_err.to_string();
+    if text.contains("File exists") || text.contains("already exists") {
+        return true;
+    }
+    if let SftpError::Status(status) = raw_err
+        && status.status_code == StatusCode::Failure
+        && !guard.is_broken()
+    {
+        return guard
+            .call_raw(|s| Box::pin(s.lstat(remote.to_owned())))
+            .await
+            .is_ok();
+    }
+    false
+}
+
+async fn map_open_temp_error(
+    guard: &mut SessionGuard,
+    raw_err: SftpError,
+    path: &RelPath,
+    temp_remote: &str,
+) -> StorageError {
+    // An `EXCLUDE` (create_new) violation surfaces as a generic SFTP `Failure` status on OpenSSH
+    // and `TestSftpServer` without `"File exists"` text; confirm via `lstat` so the runner can
+    // distinguish a stale temp collision from a real I/O error.
+    if is_already_exists_sftp(guard, &raw_err, temp_remote).await {
         StorageError::PreconditionFailed {
             path: path.clone(),
             reason: format!("temp file '{temp_remote}' already exists (exclusive create)"),
         }
     } else {
-        err
+        map_sftp_error(&raw_err)
     }
 }
 
-fn is_already_exists(err: &StorageError) -> bool {
-    let text = err.to_string();
-    text.contains("File exists") || text.contains("already exists")
+/// Returns `true` when `path` looks like a Windows absolute/verbatim path (`\\...`, `//?/...`, or
+/// drive-letter `X:\...` / `X:/...`), regardless of the CLIENT OS.
+fn looks_like_windows_server_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(r"\\")
+        || path.starts_with("//?/")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
 }
 
 /// Returns `true` when `canonical_target` is the canonical root itself or nested inside it.
@@ -1578,20 +1705,25 @@ fn is_already_exists(err: &StorageError) -> bool {
 /// with `"/"` are contained (a relative target would resolve against the server's effective
 /// CWD, not the root).
 ///
-/// On Windows the server's `REALPATH` answers with verbatim backslash paths (`\\?\C:\...`),
-/// so BOTH sides are normalized to `/` before the containment comparison — otherwise every
-/// contained target would misread as an escape (issue #108). Backslashes stay legal filename
-/// characters on Unix, so the normalization is Windows-only.
+/// Windows servers answer `REALPATH` with backslash / verbatim (`\\?\C:\...`) paths even when
+/// contacted from a Unix/macOS client, so separator normalization is keyed off the server path
+/// shape rather than `#[cfg(windows)]`. Backslashes stay literal filename characters on POSIX
+/// server paths.
 fn follow_contained(canonical_root: &str, canonical_target: &str) -> bool {
     if canonical_root.trim().is_empty() || canonical_target.trim().is_empty() {
         // Fail closed: an empty root NEVER contains anything (issue #108).
         return false;
     }
-    #[cfg(windows)]
-    let (canonical_root, canonical_target) = (
-        canonical_root.replace('\\', "/"),
-        canonical_target.replace('\\', "/"),
-    );
+    let (canonical_root, canonical_target) = if looks_like_windows_server_path(canonical_root)
+        || looks_like_windows_server_path(canonical_target)
+    {
+        (
+            canonical_root.replace('\\', "/"),
+            canonical_target.replace('\\', "/"),
+        )
+    } else {
+        (canonical_root.to_owned(), canonical_target.to_owned())
+    };
     if canonical_root == "/" {
         // Filesystem root: every absolute target is contained; relative targets are not.
         return canonical_target.starts_with('/');
@@ -1726,7 +1858,7 @@ async fn hash_remote_file(
             }
             Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
             Err(err) => {
-                let _ = guard.call(|s| Box::pin(s.close(handle_str))).await;
+                close_if_healthy(guard, handle_str).await;
                 return Err(map_sftp_error(&err));
             }
         }
@@ -1750,27 +1882,70 @@ async fn cleanup_temps_recursive(
     // Iterative depth-first traversal (an explicit stack avoids async-fn recursion boxing).
     let mut stack = vec![remote_dir.to_owned()];
     while let Some(dir) = stack.pop() {
-        // Unreadable / missing directories contribute no temp files (best-effort cleanup).
-        let Ok(dir_handle) = guard.call_raw(|s| Box::pin(s.opendir(dir.clone()))).await else {
-            continue;
+        let is_root = dir == remote_dir;
+        let dir_handle = match guard.call_raw(|s| Box::pin(s.opendir(dir.clone()))).await {
+            Ok(dir_handle) => dir_handle,
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                if is_root {
+                    return Err(StorageError::RootUnavailable(format!(
+                        "SFTP root '{dir}' does not exist"
+                    )));
+                }
+                continue;
+            }
+            Err(SftpError::Status(status))
+                if status.status_code == StatusCode::PermissionDenied =>
+            {
+                if is_root {
+                    return Err(StorageError::PermissionDenied(status.error_message));
+                }
+                continue;
+            }
+            Err(err) => return Err(map_sftp_error(&err)),
         };
         let handle = dir_handle.handle;
         let mut files = Vec::new();
-        // `while let` ends the loop on the EOF/transport `Err` status (best-effort cleanup).
-        while let Ok(packet) = guard
-            .call_raw(|s| Box::pin(s.readdir(handle.clone())))
-            .await
-        {
-            if packet.files.is_empty() {
-                break;
-            }
-            for file in packet.files {
-                if file.filename != "." && file.filename != ".." {
-                    files.push(file);
+        let mut read_err = None;
+        let mut dir_denied = false;
+        loop {
+            match guard
+                .call_raw(|s| Box::pin(s.readdir(handle.clone())))
+                .await
+            {
+                Ok(packet) => {
+                    if packet.files.is_empty() {
+                        break;
+                    }
+                    for file in packet.files {
+                        if file.filename != "." && file.filename != ".." {
+                            files.push(file);
+                        }
+                    }
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
+                Err(SftpError::Status(status))
+                    if status.status_code == StatusCode::PermissionDenied =>
+                {
+                    if is_root {
+                        read_err = Some(StorageError::PermissionDenied(status.error_message));
+                    } else {
+                        dir_denied = true;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    read_err = Some(map_sftp_error(&err));
+                    break;
                 }
             }
         }
-        let _ = guard.call(|s| Box::pin(s.close(handle))).await;
+        close_if_healthy(guard, handle).await;
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        if dir_denied {
+            continue;
+        }
 
         for file in files {
             let child_remote = join_child(&dir, &file.filename);
@@ -1844,14 +2019,27 @@ mod tests {
         assert!(!follow_contained("/root", "/"));
     }
 
-    /// Windows-only: the verbatim `\\?\` backslash canonicalization is separator-normalized
-    /// before the containment comparison (issue #108).
-    #[cfg(windows)]
+    /// Server paths using Windows verbatim (`\\?\`) or drive-letter (`C:\`) separators are
+    /// normalized regardless of the CLIENT OS (issue #134).
     #[test]
     fn follow_contained_normalizes_windows_verbatim_paths() {
         assert!(follow_contained(r"\\?\C:\root", r"\\?\C:\root\child.txt"));
         assert!(follow_contained(r"\\?\C:\root", r"\\?\C:\root"));
         assert!(!follow_contained(r"\\?\C:\root", r"\\?\C:\other\x.txt"));
         assert!(follow_contained(r"\\?\C:\", r"\\?\C:\foo"));
+        assert!(follow_contained(r"C:\root", r"C:\root\nested\file.txt"));
+        assert!(!follow_contained(r"C:\root", r"C:\root2\file.txt"));
+    }
+
+    #[test]
+    fn mtime_ms_to_sftp_secs_clamps_negative_and_overflow() {
+        use super::mtime_ms_to_sftp_secs;
+        assert_eq!(mtime_ms_to_sftp_secs(i64::MIN), 0);
+        assert_eq!(mtime_ms_to_sftp_secs(-86_400_000), 0);
+        assert_eq!(mtime_ms_to_sftp_secs(-1_000), 0);
+        assert_eq!(mtime_ms_to_sftp_secs(-1), 0);
+        assert_eq!(mtime_ms_to_sftp_secs(0), 0);
+        assert_eq!(mtime_ms_to_sftp_secs(1_700_000_500), 1_700_000);
+        assert_eq!(mtime_ms_to_sftp_secs(i64::MAX), u32::MAX);
     }
 }

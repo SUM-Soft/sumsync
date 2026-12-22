@@ -41,9 +41,10 @@ pub mod webdav;
 pub mod webdav_mock;
 
 pub use common::{
-    RemoteConfigError, RemoteEndpointRef, RemoteFailureKind, RemoteProtocol, RemoteSecretField,
-    RetryPolicy, SiblingNfcNormalization, classify_remote_failure, is_loopback_host,
-    is_system_scan_entry, normalize_sibling_names, parse_remote_uri, probe_case_sensitivity,
+    CaseProbeOutcome, RemoteConfigError, RemoteEndpointRef, RemoteFailureKind, RemoteProtocol,
+    RemoteSecretField, RetryPolicy, SiblingNfcNormalization, classify_remote_failure,
+    is_loopback_host, is_system_scan_entry, normalize_sibling_names, parse_remote_uri,
+    probe_case_sensitivity, probe_case_sensitivity_with_nonce, probe_case_sensitivity_with_report,
     remote_secret_key, validate_profile_name, validate_remote_base_path,
     validate_remote_endpoint_url,
 };

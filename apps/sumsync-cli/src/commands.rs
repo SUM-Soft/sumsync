@@ -1476,6 +1476,7 @@ async fn cmd_auth_status(state_db_path: &Path, args: &AuthStatusArgs) -> Result<
 // ============================================================================
 
 const REMOTE_REQUIRED_PASSWORD: &[RemoteSecretField] = &[RemoteSecretField::Password];
+const REMOTE_REQUIRED_KEY_PASSPHRASE: &[RemoteSecretField] = &[RemoteSecretField::KeyPassphrase];
 const REMOTE_REQUIRED_SECRET_ACCESS_KEY: &[RemoteSecretField] =
     &[RemoteSecretField::SecretAccessKey];
 const REMOTE_REQUIRED_NONE: &[RemoteSecretField] = &[];
@@ -1581,7 +1582,14 @@ fn read_required_remote_secret(
 /// `NoStorageAccess` failures for secretless profiles).
 fn profile_stores_secrets(record: &RemoteProfileRecord) -> bool {
     match &record.config {
-        RemoteConfig::Sftp(config) => config.auth_method == SftpAuthMethod::Password,
+        RemoteConfig::Sftp(config) => match config.auth_method {
+            SftpAuthMethod::Password => true,
+            SftpAuthMethod::SshAgent => false,
+            SftpAuthMethod::KeyFile => match config.private_key_path.as_deref() {
+                Some(key_path) => private_key_is_encrypted(Path::new(key_path)).unwrap_or(true),
+                None => true,
+            },
+        },
         RemoteConfig::WebDav(config) => config.username.is_some(),
         RemoteConfig::S3(_) | RemoteConfig::Smb(_) => true,
     }
@@ -1736,7 +1744,34 @@ async fn cmd_remote_add_sftp(
                 key_path.display()
             )));
         }
-        (SftpAuthMethod::KeyFile, Some(key_str), None)
+        let is_encrypted =
+            private_key_is_encrypted(key_path).map_err(|err| CliError::Usage(err.to_string()))?;
+        if is_encrypted {
+            let prompt = format!(
+                "Enter passphrase for encrypted SFTP private key '{}': ",
+                args.common.name
+            );
+            let passphrase = read_required_remote_secret(
+                args.passphrase_stdin,
+                "--passphrase-stdin",
+                "SFTP private key passphrase",
+                &prompt,
+            )?;
+            sumsync_remote::sftp::validate_private_key_passphrase(key_path, &passphrase)
+                .map_err(|err| CliError::Usage(err.to_string()))?;
+            (
+                SftpAuthMethod::KeyFile,
+                Some(key_str),
+                Some((RemoteSecretField::KeyPassphrase, passphrase)),
+            )
+        } else if args.passphrase_stdin {
+            return Err(CliError::Usage(format!(
+                "--passphrase-stdin was passed, but SFTP private key '{}' is not encrypted; omit --passphrase-stdin for unencrypted keys",
+                key_path.display()
+            )));
+        } else {
+            (SftpAuthMethod::KeyFile, Some(key_str), None)
+        }
     } else if args.agent {
         (SftpAuthMethod::SshAgent, None, None)
     } else {
@@ -2001,12 +2036,22 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
         RemoteProtocol::Sftp => {
             // Open the SFTP endpoint, run `probe_root()`, and report live connectivity +
             // probed capabilities. ZERO secrets appear in the report (host keys are public; the
-            // probe payload carries only capability booleans).
-            let resolved = resolve_secret_store(
-                state_db_path,
-                args.vault.as_deref(),
-                args.keyfile.as_deref(),
-            )?;
+            // probe payload carries only capability booleans). Secretless profiles (ssh-agent,
+            // unencrypted key files) skip `SecretStore` access completely (headless-safe).
+            let resolved = if profile_stores_secrets(&record) {
+                let r = resolve_secret_store(
+                    state_db_path,
+                    args.vault.as_deref(),
+                    args.keyfile.as_deref(),
+                )?;
+                ensure_secret_backend_matches(&record, r.backend_name)?;
+                r
+            } else {
+                ResolvedSecretStore {
+                    backend_name: "none",
+                    store: Arc::new(sumsync_storage::MemorySecretStore::new()),
+                }
+            };
             let endpoint = build_sftp_endpoint(
                 state_db_path,
                 &record.name,
@@ -2155,7 +2200,15 @@ fn required_secret_fields(record: &RemoteProfileRecord) -> &'static [RemoteSecre
     match &record.config {
         RemoteConfig::Sftp(config) => match config.auth_method {
             SftpAuthMethod::Password => REMOTE_REQUIRED_PASSWORD,
-            SftpAuthMethod::KeyFile | SftpAuthMethod::SshAgent => REMOTE_REQUIRED_NONE,
+            SftpAuthMethod::SshAgent => REMOTE_REQUIRED_NONE,
+            SftpAuthMethod::KeyFile => match config.private_key_path.as_deref() {
+                Some(key_path)
+                    if private_key_is_encrypted(Path::new(key_path)).unwrap_or(false) =>
+                {
+                    REMOTE_REQUIRED_KEY_PASSPHRASE
+                }
+                _ => REMOTE_REQUIRED_NONE,
+            },
         },
         RemoteConfig::WebDav(config) => {
             if config.username.is_some() {

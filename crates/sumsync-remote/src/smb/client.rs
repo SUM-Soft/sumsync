@@ -10,8 +10,16 @@ use async_trait::async_trait;
 use secrecy::ExposeSecret;
 use smb2::client::Connection;
 use smb2::client::stream::{open_file_reader, open_file_writer_exclusive};
-use smb2::types::Dialect;
+use smb2::msg::close::CloseRequest;
+use smb2::msg::create::{
+    CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel, ShareAccess,
+};
+use smb2::msg::read::{ReadRequest, ReadResponse};
+use smb2::msg::write::WriteRequest;
+use smb2::pack::{ReadCursor, Unpack};
+use smb2::types::flags::{FileAccessMask, FileAttributes};
 use smb2::types::status::NtStatus;
+use smb2::types::{Command, Dialect, FileId, OplockLevel};
 use smb2::{ClientConfig, Error as SmbError, FileTimes, RenameOptions, SmbClient, Tree};
 use sumsync_model::{ContentHash, HashAlgorithm, RelPath};
 use sumsync_storage::{BoxAsyncRead, ContentHasher, StorageError};
@@ -25,6 +33,14 @@ use crate::smb::{SmbEndpointConfig, filetime_to_mtime_ms, format_host_port, mtim
 pub(crate) const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 /// Bounded read-ahead channel capacity for streaming SMB2/3 reads.
 const READER_CAPACITY: usize = 8;
+/// MS-SMB2 §2.2.13: open a non-directory file only.
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+/// MS-SMB2 §2.2.13: open a reparse point itself instead of following it.
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// MS-SMB2 §2.2.21: fixed header (64) + WRITE request body (48).
+const SMB2_WRITE_DATA_OFFSET: u16 = 0x70;
+/// MS-SMB2 §2.2.19: recommended READ response padding.
+const SMB2_READ_PADDING: u8 = 0x50;
 
 /// Normalized metadata returned by `stat` on an SMB2/3 share.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,10 +91,12 @@ pub trait SmbSessionOps: Send + Sync {
         logical_path: &RelPath,
     ) -> Result<BoxAsyncRead, StorageError>;
 
-    /// Reads the entire contents of `path` up to `max_bytes` (used for probe marker reads).
+    /// Reads the entire contents of a regular non-reparse-point file at `path` up to `max_bytes`
+    /// (used for probe marker reads).
     async fn read_bounded(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, StorageError>;
 
-    /// Directly creates/overwrites `path` with `data` (used for probe files only).
+    /// Exclusively creates a regular non-reparse-point file at `path` with `data`
+    /// (`FILE_CREATE` + `FILE_OPEN_REPARSE_POINT`; used for probe files only).
     async fn write_direct(&self, path: &str, data: &[u8]) -> Result<(), StorageError>;
 
     /// Exclusively creates `temp_path`, streams `stream` in bounded chunks while computing
@@ -363,42 +381,125 @@ impl SmbSessionOps for LiveSmbSession {
         }) as BoxAsyncRead)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn read_bounded(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, StorageError> {
         let conn = self.clone_connection().await;
-        let reader = open_file_reader(Arc::clone(&self.tree), conn, path)
+        let wire_name = path.trim_matches('/').replace('/', "\\");
+        let create_req = CreateRequest {
+            requested_oplock_level: OplockLevel::None,
+            impersonation_level: ImpersonationLevel::Impersonation,
+            desired_access: FileAccessMask::new(
+                FileAccessMask::FILE_READ_DATA
+                    | FileAccessMask::FILE_READ_ATTRIBUTES
+                    | FileAccessMask::SYNCHRONIZE,
+            ),
+            file_attributes: 0,
+            share_access: ShareAccess(
+                ShareAccess::FILE_SHARE_READ
+                    | ShareAccess::FILE_SHARE_WRITE
+                    | ShareAccess::FILE_SHARE_DELETE,
+            ),
+            create_disposition: CreateDisposition::FileOpen,
+            create_options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            name: wire_name,
+            create_contexts: vec![],
+        };
+        let frame = conn
+            .execute(Command::Create, &create_req, Some(self.tree.tree_id))
             .await
             .map_err(|err| map_smb_error(&err, None))?;
-        let size = reader.size();
+        if frame.header.status != NtStatus::SUCCESS {
+            return Err(map_nt_status(
+                frame.header.status,
+                format!("{} during Create", frame.header.status),
+                None,
+            ));
+        }
+        let created = CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|err| {
+            StorageError::Transient(format!("invalid SMB2 CREATE response: {err}"))
+        })?;
+        let file_id = created.file_id;
+        let attrs = FileAttributes(created.file_attributes);
+        if attrs.is_reparse_point() || attrs.is_directory() {
+            close_smb_handle(&conn, self.tree.tree_id, file_id).await;
+            return Err(StorageError::PermissionDenied(format!(
+                "refusing to read non-regular or reparse-point probe path '{path}'"
+            )));
+        }
+
+        let size = created.end_of_file;
         if size > max_bytes {
-            let _ = reader.close().await;
+            close_smb_handle(&conn, self.tree.tree_id, file_id).await;
             return Err(StorageError::Permanent(format!(
                 "probe file '{path}' exceeds the {max_bytes}-byte budget (size {size})"
             )));
         }
+
         let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         let mut pos = 0u64;
         let mut read_err = None;
-        while pos < size {
-            let to_read = (size - pos).min(STREAM_CHUNK_SIZE as u64);
-            match reader.read_at(pos, to_read).await {
-                Ok(chunk) if chunk.is_empty() => break,
-                Ok(chunk) => {
-                    pos = pos.saturating_add(chunk.len() as u64);
-                    if pos > max_bytes {
-                        read_err = Some(StorageError::Permanent(format!(
-                            "probe file '{path}' exceeds the {max_bytes}-byte budget"
-                        )));
-                        break;
-                    }
-                    out.extend_from_slice(&chunk);
-                }
+        let read_limit = max_bytes.saturating_add(1);
+        while pos < read_limit {
+            let remaining = read_limit.saturating_sub(pos);
+            let chunk_len =
+                u32::try_from(remaining.min(STREAM_CHUNK_SIZE as u64)).unwrap_or(u32::MAX);
+            if chunk_len == 0 {
+                break;
+            }
+            let read_req = ReadRequest {
+                padding: SMB2_READ_PADDING,
+                flags: 0,
+                length: chunk_len,
+                offset: pos,
+                file_id,
+                minimum_count: 0,
+                channel: 0,
+                remaining_bytes: 0,
+                read_channel_info: vec![],
+            };
+            let resp_frame = match conn
+                .execute(Command::Read, &read_req, Some(self.tree.tree_id))
+                .await
+            {
+                Ok(frame) => frame,
                 Err(err) => {
                     read_err = Some(map_smb_error(&err, None));
                     break;
                 }
+            };
+            if resp_frame.header.status == NtStatus::END_OF_FILE {
+                break;
             }
+            if resp_frame.header.status != NtStatus::SUCCESS {
+                read_err = Some(map_nt_status(
+                    resp_frame.header.status,
+                    format!("{} during Read", resp_frame.header.status),
+                    None,
+                ));
+                break;
+            }
+            let resp = match ReadResponse::unpack(&mut ReadCursor::new(&resp_frame.body)) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    read_err = Some(StorageError::Transient(format!(
+                        "invalid SMB2 READ response: {err}"
+                    )));
+                    break;
+                }
+            };
+            if resp.data.is_empty() {
+                break;
+            }
+            pos = pos.saturating_add(resp.data.len() as u64);
+            if pos > max_bytes {
+                read_err = Some(StorageError::Permanent(format!(
+                    "probe file '{path}' exceeds the {max_bytes}-byte budget"
+                )));
+                break;
+            }
+            out.extend_from_slice(&resp.data);
         }
-        let _ = reader.close().await;
+        close_smb_handle(&conn, self.tree.tree_id, file_id).await;
         if let Some(err) = read_err {
             return Err(err);
         }
@@ -406,11 +507,101 @@ impl SmbSessionOps for LiveSmbSession {
     }
 
     async fn write_direct(&self, path: &str, data: &[u8]) -> Result<(), StorageError> {
-        let mut client = self.inner.lock().await;
-        client
-            .write_file(&self.tree, path, data)
+        let conn = self.clone_connection().await;
+        let wire_name = path.trim_matches('/').replace('/', "\\");
+        let create_req = CreateRequest {
+            requested_oplock_level: OplockLevel::None,
+            impersonation_level: ImpersonationLevel::Impersonation,
+            desired_access: FileAccessMask::new(
+                FileAccessMask::FILE_WRITE_DATA
+                    | FileAccessMask::FILE_WRITE_ATTRIBUTES
+                    | FileAccessMask::SYNCHRONIZE,
+            ),
+            file_attributes: FileAttributes::NORMAL,
+            share_access: ShareAccess(0),
+            // Exclusive creation without following reparse points (`FILE_CREATE` +
+            // `FILE_OPEN_REPARSE_POINT`, MS-SMB2 §2.2.13).
+            create_disposition: CreateDisposition::FileCreate,
+            create_options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            name: wire_name,
+            create_contexts: vec![],
+        };
+        let frame = conn
+            .execute(Command::Create, &create_req, Some(self.tree.tree_id))
             .await
             .map_err(|err| map_smb_error(&err, None))?;
+        if frame.header.status == NtStatus::OBJECT_NAME_COLLISION {
+            return Err(StorageError::PreconditionFailed {
+                path: RelPath::new(path.rsplit('/').next().unwrap_or(path))
+                    .unwrap_or_else(|_| RelPath::new("probe").expect("static RelPath")),
+                reason: format!("probe file '{path}' already exists (exclusive create)"),
+            });
+        }
+        if frame.header.status != NtStatus::SUCCESS {
+            return Err(map_nt_status(
+                frame.header.status,
+                format!("{} during Create", frame.header.status),
+                None,
+            ));
+        }
+        let created = CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|err| {
+            StorageError::Transient(format!("invalid SMB2 CREATE response: {err}"))
+        })?;
+        let file_id = created.file_id;
+        let attrs = FileAttributes(created.file_attributes);
+        if attrs.is_reparse_point() || attrs.is_directory() {
+            close_smb_handle(&conn, self.tree.tree_id, file_id).await;
+            return Err(StorageError::PermissionDenied(format!(
+                "refusing to write through reparse-point or directory probe path '{path}'"
+            )));
+        }
+
+        let max_write = conn
+            .params()
+            .map_or(STREAM_CHUNK_SIZE, |p| p.max_write_size as usize)
+            .max(1);
+        let mut offset = 0u64;
+        let mut write_err = None;
+        for chunk in data.chunks(max_write) {
+            let req = WriteRequest {
+                data_offset: SMB2_WRITE_DATA_OFFSET,
+                offset,
+                file_id,
+                channel: 0,
+                remaining_bytes: 0,
+                write_channel_info_offset: 0,
+                write_channel_info_length: 0,
+                flags: 0,
+                data: chunk.to_vec(),
+            };
+            match conn
+                .execute(Command::Write, &req, Some(self.tree.tree_id))
+                .await
+            {
+                Ok(resp) if resp.header.status == NtStatus::SUCCESS => {
+                    offset = offset.saturating_add(chunk.len() as u64);
+                }
+                Ok(resp) => {
+                    write_err = Some(map_nt_status(
+                        resp.header.status,
+                        format!("{} during Write", resp.header.status),
+                        None,
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    write_err = Some(map_smb_error(&err, None));
+                    break;
+                }
+            }
+        }
+        close_smb_handle(&conn, self.tree.tree_id, file_id).await;
+        if let Some(err) = write_err {
+            // Best-effort cleanup of the partial probe file we exclusively created.
+            let mut client = self.inner.lock().await;
+            let _ = self.tree.delete_file(client.connection_mut(), path).await;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -586,6 +777,12 @@ impl SmbSessionOps for LiveSmbSession {
         }
         Ok(hasher.finalize())
     }
+}
+
+/// Best-effort close of a raw SMB2 file handle.
+async fn close_smb_handle(conn: &Connection, tree_id: smb2::types::TreeId, file_id: FileId) {
+    let req = CloseRequest { flags: 0, file_id };
+    let _ = conn.execute(Command::Close, &req, Some(tree_id)).await;
 }
 
 /// [`AsyncRead`] adapter backed by a bounded channel pumped from an `smb2::FileReader`.
