@@ -26,6 +26,19 @@ use opendal::Buffer;
 use opendal::raw::{HttpBody, HttpClient, HttpFetch};
 
 static HEADER_OVERWRITE: HeaderName = HeaderName::from_static("overwrite");
+static HEADER_IF: HeaderName = HeaderName::from_static("if");
+
+/// Formats an RFC 4918 §10.4.2 tagged-list `If` precondition header matching a strong destination
+/// `ETag`: `If: <dest-uri> (["<etag>"])`.
+pub(crate) fn format_rfc4918_if_header(dest_uri: &str, strong_etag: &str) -> String {
+    let trimmed = strong_etag.trim();
+    let quoted = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed.to_owned()
+    } else {
+        format!("\"{trimmed}\"")
+    };
+    format!("<{dest_uri}> ([{quoted}])")
+}
 
 /// Per-call HTTP header overrides injected by [`WebDavHttpFetch`].
 #[derive(Debug, Clone, Default)]
@@ -36,6 +49,8 @@ pub(crate) struct HttpRequestOverrides {
     pub if_none_match: Option<&'static str>,
     /// Optional `Overwrite` header override (`"T"` or `"F"`).
     pub overwrite: Option<&'static str>,
+    /// Optional RFC 4918 §10.4 tagged-list `If` header value (e.g. `<dest-uri> (["etag"])`).
+    pub if_header: Option<String>,
 }
 
 /// Raw HTTP response metadata captured by [`WebDavHttpFetch`] for the most recent request
@@ -132,7 +147,7 @@ impl HttpFetch for WebDavHttpFetch {
             .try_with(|cell| cell.borrow().overrides.clone())
             .ok();
         if let Some(overrides) = overrides {
-            if matches!(method.as_str(), "PUT" | "DELETE" | "MOVE")
+            if matches!(method.as_str(), "GET" | "PUT" | "DELETE" | "MOVE")
                 && let Some(ref etag) = overrides.if_match
                 && let Ok(val) = HeaderValue::from_str(etag)
             {
@@ -151,6 +166,12 @@ impl HttpFetch for WebDavHttpFetch {
                     HEADER_OVERWRITE.clone(),
                     HeaderValue::from_static(overwrite),
                 );
+            }
+            if matches!(method.as_str(), "MOVE" | "COPY")
+                && let Some(ref if_hdr) = overrides.if_header
+                && let Ok(val) = HeaderValue::from_str(if_hdr)
+            {
+                req.headers_mut().insert(HEADER_IF.clone(), val);
             }
         }
 

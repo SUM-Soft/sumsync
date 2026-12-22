@@ -1028,7 +1028,7 @@ async fn s3_move_recovery_after_500_between_copy_and_delete() {
     // Rename on local side so next sync plans a server-side `Move` on S3 (`old.txt -> new.txt`).
     fs::rename(left_dir.join("old.txt"), left_dir.join("new.txt")).unwrap();
     // Inject HTTP 500 right after `CopyObject` so `DeleteObject(old.txt)` fails!
-    srv.fail_next_delete(500).await;
+    srv.fail_next_delete_key("old.txt", 500).await;
 
     let r2 = sync_job_with_endpoints(
         Arc::clone(&state),

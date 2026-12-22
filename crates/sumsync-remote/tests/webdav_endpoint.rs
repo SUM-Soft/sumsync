@@ -800,3 +800,256 @@ async fn real_webdav_probe_atomic_auth_and_barrier() {
         );
     }
 }
+
+// ============================================================================
+// Issue #135 Hardening Regression Tests
+// ============================================================================
+
+#[tokio::test]
+async fn subdir_propfind_404_fails_closed_with_transient() {
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    srv.seed_dir("vanished").await;
+    srv.set_propfind_status("vanished", 404).await;
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-404-sub",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "subdir PROPFIND 404 must fail closed with Transient, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn propfind_handles_multi_propstat_optional_fields_abs_href_and_rejects_bad_xml() {
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let origin = srv.origin_url();
+    let ep = make_endpoint(&srv, "dav-xml", None, Arc::new(MemorySecretStore::new()));
+
+    // 1. Valid multi-propstat (200 + 404), empty getcontentlength, missing getlastmodified,
+    //    and RFC 4918 §8.3 absolute <D:href>.
+    let ok_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>{origin}/dav/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+    <D:propstat>
+      <D:prop><D:getlastmodified/><D:getcontentlength/></D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>{origin}/dav/empty.txt</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype/><D:getcontentlength/><D:getetag>"e1"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#
+    );
+    srv.set_raw_propfind_body("/", ok_xml).await;
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("valid multi-propstat")
+    else {
+        panic!("expected Full scan");
+    };
+    let empty_entry = snapshot
+        .entries
+        .get(&rel("empty.txt"))
+        .expect("empty.txt present");
+    assert_eq!(empty_entry.size, 0);
+    assert_eq!(empty_entry.mtime_ms, 0);
+    assert_eq!(empty_entry.etag.as_deref(), Some("\"e1\""));
+
+    // 2. Truncated XML fails closed.
+    srv.set_raw_propfind_body("/", b"<D:multistatus><D:response>")
+        .await;
+    assert!(matches!(
+        ep.scan(None).await,
+        Err(StorageError::Transient(_))
+    ));
+
+    // 3. Malformed <D:status> (< 3 tokens, no code) fails closed without panicking.
+    srv.set_raw_propfind_body(
+        "/",
+        r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:status>HTTP/1.1</D:status></D:propstat></D:response></D:multistatus>"#,
+    )
+    .await;
+    assert!(matches!(
+        ep.scan(None).await,
+        Err(StorageError::Transient(_))
+    ));
+
+    // 4. Out-of-root <D:href> fails closed instead of silently dropping entries.
+    srv.set_raw_propfind_body(
+        "/",
+        r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/other/evil.txt</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#,
+    )
+    .await;
+    assert!(matches!(
+        ep.scan(None).await,
+        Err(StorageError::Transient(_))
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn conditional_preconditions_non_atomic_put_and_atomic_move_overwrite() {
+    // 1. Non-atomic PUT sends If-None-Match: * on create -> 412 when concurrently created.
+    let na_srv = Arc::new(
+        TestWebDavServer::start(MockWebDavConfig {
+            atomic_move_overwrite: false,
+            case_sensitive: true,
+            etag_mode: MockEtagMode::Strong,
+            ..Default::default()
+        })
+        .await,
+    );
+    let na_ep = make_endpoint(
+        &na_srv,
+        "dav-na-cond",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    na_ep.probe_root().await.unwrap();
+    assert!(!na_ep.capabilities().supports_atomic_rename);
+
+    // Simulate concurrent creation after initial stat() by seeding inside PreCommitHook.
+    let na_target = rel("race.txt");
+    let na_srv_hook = Arc::clone(&na_srv);
+    let err = na_ep
+        .write_stream(
+            "op-na-race",
+            &na_target,
+            3,
+            0,
+            reader_of(b"new"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let srv = Arc::clone(&na_srv_hook);
+                async move {
+                    srv.seed_file("race.txt", b"winner").await;
+                    Ok(None)
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected 412 PreconditionFailed on non-atomic PUT If-None-Match: *, got {err:?}"
+    );
+    assert_eq!(
+        na_srv.read_file("race.txt").await.as_deref(),
+        Some(&b"winner"[..])
+    );
+    assert!(
+        na_srv
+            .seen_if_none_match()
+            .await
+            .iter()
+            .any(|(m, v)| m == "PUT" && v == "*"),
+        "expected PUT with If-None-Match: *"
+    );
+
+    // 2. Atomic MOVE Overwrite: T attaches RFC 4918 §10.4 tagged-list `If:` -> 412 on target edit.
+    let at_srv = Arc::new(TestWebDavServer::start(MockWebDavConfig::default()).await);
+    let initial_etag = at_srv.seed_file("atomic.txt", b"v1").await.unwrap();
+    let at_ep = make_endpoint(
+        &at_srv,
+        "dav-at-cond",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    at_ep.probe_root().await.unwrap();
+    assert!(at_ep.capabilities().supports_atomic_rename);
+
+    let expected_v1 = ExpectedEntryState {
+        exists: true,
+        kind: Some(EntryKind::File),
+        size: Some(2),
+        mtime_ms: None,
+        file_id: None,
+        etag: Some(initial_etag),
+        ctag: None,
+        expected_hash: None,
+    };
+    let at_srv_hook = Arc::clone(&at_srv);
+    let err = at_ep
+        .write_stream(
+            "op-at-race",
+            &rel("atomic.txt"),
+            2,
+            0,
+            reader_of(b"v2"),
+            Some(&expected_v1),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let srv = Arc::clone(&at_srv_hook);
+                async move {
+                    srv.seed_file("atomic.txt", b"concurrent").await;
+                    Ok(None)
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected 412 PreconditionFailed on atomic MOVE Overwrite: T If: mismatch, got {err:?}"
+    );
+    assert_eq!(
+        at_srv.read_file("atomic.txt").await.as_deref(),
+        Some(&b"concurrent"[..])
+    );
+    assert!(
+        at_srv
+            .seen_if_headers()
+            .await
+            .iter()
+            .any(|(m, _)| m == "MOVE"),
+        "expected MOVE with RFC 4918 tagged-list If header"
+    );
+}
+
+#[tokio::test]
+async fn mid_stream_416_truncation_returns_error_and_sends_get_if_match() {
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let etag = srv
+        .seed_file("stream.bin", &vec![0x42u8; 200 * 1024])
+        .await
+        .unwrap();
+
+    let ep = make_endpoint(&srv, "dav-416", None, Arc::new(MemorySecretStore::new()));
+    ep.probe_root().await.unwrap();
+    srv.force_next_range_416().await;
+
+    let mut rd = ep.read_stream(&rel("stream.bin"), 0).await.unwrap();
+    let mut out = Vec::new();
+    let err = tokio::io::AsyncReadExt::read_to_end(&mut rd, &mut out)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("416") || err.to_string().contains("shrank"),
+        "expected HTTP 416 error instead of clean EOF, got {err}"
+    );
+    assert!(
+        srv.seen_if_match()
+            .await
+            .iter()
+            .any(|(m, v)| m == "GET" && v == &etag),
+        "expected ranged GET to attach If-Match strong ETag"
+    );
+}

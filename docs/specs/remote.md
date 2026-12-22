@@ -142,10 +142,10 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 
 | Backend | Initial Value | Dynamic Probe / Behavior | Non-Atomic Fallback (**I4**) |
 |---|---|---|---|
-| **S3** | `true` | Natively atomic `PutObject` / `CompleteMultipartUpload` | Abort incomplete multipart uploads on error/cancel |
+| **S3** | `true` | During writable `probe_root()`, probe a CSPRNG nonce-scoped `.sumsync.tmp.<job8>.condprobe-<nonce>` key for BOTH `PutObject If-None-Match: *` (`412`/`409` on overwrite) AND `DeleteObject If-Match` (`412`/`409` on mismatched ETag), with guaranteed cleanup; downgrade to `false` if either check is ignored or fails | When `false`, planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
 | **SMB2/3** | `true` | `.sumsync.tmp.<job8>.<op_id>` -> `FileRenameInformation(ReplaceIfExists)`; downgrade to `false` if probe/server rejects atomic replace | Planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
 | **SFTP** | `false` | Inspect SFTP v3 server extensions during handshake: set `true` ONLY when `posix-rename@openssh.com` is advertised | When `false`, planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
-| **WebDAV** | `false` | During writable `probe_root()`, create two temp probe files and issue `MOVE` with `Overwrite: T`: set `true` ONLY if server atomically replaces destination (`204 No Content`/`201 Created`) and destination contains source marker | When `false`, planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
+| **WebDAV** | `false` | During writable `probe_root()`, create two temp probe files and issue `MOVE` with `Overwrite: T`: set `true` ONLY if server enforces RFC 4918 §10.4 tagged-list `If: <dst-uri> (["<bogus>"])` (`412` when a strong ETag is exposed), atomically replaces destination (`204 No Content`/`201 Created`), and destination contains source marker | When `false`, planner requires versioning or `allow_non_atomic_overwrite` + Case C recovery |
 
 ### 8.3.3 Scan Correctness, NFC Collisions & System-Folder Skipping
 
@@ -156,7 +156,10 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 
 ### 8.3.4 Two-Sided TOCTOU, Verification & Temp Hygiene
 
-- **Streaming & Memory Budget:** Stream uploads and downloads in bounded chunks (`<= 10 MiB` per worker); NEVER buffer whole files in RAM (except S3 single-part threshold `<= 5 MiB` / multipart part buffer `8 MiB`, and WebDAV `PUT` via `opendal 0.57` `services-webdav`'s `OneShotWriter`, which buffers a single `PUT` body while `read_stream` streams in `64 KiB` chunks).
+- **Streaming & Memory Budget:** Stream uploads and downloads in bounded chunks (`<= 8 MiB` per worker; `<= 10 MiB` §13 cap); NEVER buffer whole files in RAM.
+  - **WebDAV:** atomic `write_stream` (temp `PUT` + `MOVE`) streams directly via `reqwest::Body::wrap_stream` in `64 KiB` chunks (`<= 256 KiB` in flight) with an in-loop `bytes_written > total_size` guard. Non-atomic `write_stream` buffers up to `WEBDAV_STREAM_BUFFER_BYTES` (`8 MiB`) so `before_commit` runs strictly before touching the target (**I12**), and streams directly in `64 KiB` chunks above `8 MiB`. `read_stream` streams in `64 KiB` chunks.
+  - **S3:** single-part threshold is `<= 8 MiB`; multipart uploads scale part size upward in `1 MiB` increments above `80 GiB` to stay within S3's `10,000`-part limit, with an in-loop `bytes_written > total_size` guard.
+  - **Range `GET` Integrity (WebDAV & S3):** attach `If-Match: <strong_etag>` from the initial `stat` onto every ranged `GET`. HTTP `416 Range Not Satisfiable` or an empty body while `pos < total_size` fails closed (`PreconditionFailed` / `Transient`) — NEVER clean EOF.
 - **`PreCommitHook` (`before_commit`):** Every `write_stream` computes streaming `Blake3` while reading `stream`, invokes `before_commit` strictly **after source EOF and BEFORE final target commit** (`posix-rename` / `MOVE` / `FileRenameInformation` / `CompleteMultipartUpload` or `PutObject`). On `before_commit` error (`SkippedConcurrentModification`), delete temp file or abort multipart upload and leave target untouched (**I12**).
 - **`VerifyPolicy` Semantics:**
   - `supported_hashes` defaults to `Vec::new()` (empty) on SFTP, WebDAV, S3, and SMB2/3 because none provide a standardized server-side cryptographic hash over metadata listing — avoiding O(N) full-file downloads on every `HashIfAvailable` scan.
@@ -208,11 +211,18 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 - **Capabilities:**
   - Starts from `EndpointCapabilities::non_atomic_webdav()` (`CaseFoldingMode::UnicodeFull`, `supports_atomic_rename = false`, `preserves_mtime = false`, `supports_server_side_move = true`, `supports_dir_move = true`, `supports_symlinks = false`, `mtime_granularity_ms = 1_000`, `preferred_hash = None`, `supported_hashes = []`).
   - `probe_root()` dynamically probes:
-    1. Case sensitivity (§8.3.1), and
-    2. Atomic `PUT` temp + `MOVE Overwrite: T` (§8.3.2), setting `supports_atomic_rename = true` only when verified.
-- **ETags & Preconditions:**
+    1. Root reachability via SumSync's panic-free RFC 4918 `PROPFIND` parser,
+    2. Case sensitivity (§8.3.1), and
+    3. Atomic `PUT` temp + `MOVE Overwrite: T` plus RFC 4918 §10.4 tagged-list `If: <dest-uri> (["<bogus>"])` rejection (`412`) when a strong destination ETag is exposed (§8.3.2), setting `supports_atomic_rename = true` only when verified.
+- **Panic-Free RFC 4918 `PROPFIND` XML Parser & Subdir Status Checks (**I10**):**
+  - `WebDavEndpoint` bypasses `opendal-service-webdav 0.57.0`'s `PROPFIND` parser/lister (which panics on `<D:status>` with `< 3` tokens or empty `<D:getcontentlength/>`, fails on multi-`<D:propstat>` responses and collections omitting `<D:getlastmodified>`, OOB-slices absolute `<D:href>`, and maps subdirectory HTTP `404` to `Ok(vec![])`).
+  - Uses a zero-dependency, `#![forbid(unsafe_code)]`, single-pass RFC 4918 XML parser supporting `Vec<Propstat>`, optional `getlastmodified` / `getcontentlength`, scheme+authority stripping for absolute `<D:href>` (RFC 4918 §8.3), strict percent-decoding, exact self-entry matching only, and fail-closed errors on malformed/truncated XML, DTD `ENTITY` declarations, non-`2xx` entries, or out-of-root/recased `<D:href>`.
+  - Subdirectory `403` emits `ScanIssue::PermissionDenied { is_directory: true, .. }` and continues siblings; subdirectory `404` and all other `>= 400` errors fail closed (`StorageError::Transient` on `404`, canonical mapping otherwise).
+- **ETags, Streaming & Preconditions:**
   - Persist server `ETag` in `FileEntry.etag` for `matches_baseline_fast_path` change detection and `ExpectedEntryState` verification (NEVER treat WebDAV `ETag` as a cryptographic `ContentHash`).
-  - Pass `If-Match` on overwrites/deletes/moves when a strong ETag (not prefixed with `W/`) is present; fall back to pre-op `stat()` check when the server emits weak or absent ETags.
+  - Pass `If-None-Match: *` on non-atomic `PUT` whenever `expected_target.is_some_and(|e| !e.exists)`, and `If-Match: <strong_etag>` on overwrites, deletes, file moves, and ranged `GET`s when a strong ETag (not prefixed with `W/`) is present; fall back to pre-op `stat()` check when the server emits weak or absent ETags.
+  - On atomic `MOVE Overwrite: T` (both `write_stream` and `move_entry_if_unchanged`), attach RFC 4918 §10.4.2 tagged-list `If: <dest-uri> ([<target_strong_etag>])` when a strong destination ETag exists, and `Overwrite: F` when `expected_target.exists == false`.
+  - Stream atomic temp `PUT`s (and non-atomic `PUT`s `> 8 MiB`) via `reqwest::Body::wrap_stream` in `64 KiB` chunks with `Content-Length: total_size` and an in-loop `bytes_written > total_size` guard (**SPEC §13**). Small non-atomic `PUT`s (`<= 8 MiB`) buffer boundedly so `before_commit` executes strictly before `PUT` (**I12**).
 - **Mtime Reality:** Because standard RFC 4918 WebDAV does not guarantee writable `getlastmodified`, `preserves_mtime` remains `false`; `WriteReceipt.entry.mtime_ms` records the server's post-write `Last-Modified` timestamp so `baseline.right_mtime_ms` / `etag` converge cleanly on re-plan (**I1**).
 
 ### 8.4.3 S3 (`sumsync-remote::s3` — `opendal 0.57` `services-s3` + `rustls` `ring`)
@@ -227,9 +237,16 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 - **Virtual Directories & Empty-Folder Markers:**
   - `scan()` lists objects under `<base_prefix>/<root_path>/` (excluding `<version_folder>/` prefix and `.sumsync.tmp.*` keys), synthesizes intermediate `EntryKind::Directory` entries for nested keys, and recognizes explicit 0-byte trailing-`/` directory marker objects created by `create_dir_all()`.
   - `delete_entry_if_unchanged` on an empty directory deletes its 0-byte `dir/` marker if present (verifying no child keys remain underneath first — failing closed with `PreconditionFailed` if children exist).
-- **Atomic Uploads, Multipart Abort & Conditional Preconditions:**
-  - Files `<= 8 MiB`: single `PutObject` after reading stream into bounded buffer and passing `before_commit` (passing `If-Match` when overwriting with known ETag or `If-None-Match: *` when `expected_target.exists == false`, where supported).
-  - Files `> 8 MiB`: S3 Multipart Upload (`8 MiB` parts); buffer the final part, invoke `before_commit` strictly BEFORE `CompleteMultipartUpload`; on any error, cancellation, or `before_commit` rejection, invoke `AbortMultipartUpload` so no orphan parts leak.
+- **Conditional Probing, Pagination Guards, Collisions & Post-Write Verification:**
+  - **`probe_root()` Conditional Probe (**I2**, **I12**):** After verifying bucket reachability via `ListObjectsV2?max-keys=1`, creates a CSPRNG nonce-scoped `.sumsync.tmp.<job8>.condprobe-<nonce>` key and verifies BOTH `PutObject If-None-Match: *` (rejects overwrite with `412`/`409`) AND `DeleteObject If-Match` (rejects mismatched ETag with `412`/`409`), with guaranteed cleanup. If either check is ignored or fails, `supports_atomic_rename` is downgraded to `false` so callers enforce non-atomic safety semantics explicitly.
+  - **`ListObjectsV2` Pagination Guard (**I10**):** `S3HttpFetch` inspects every `ListObjectsV2` XML page before passing it to OpenDAL `S3ListerV2` (avoiding `opendal-service-s3 0.57.0`'s infinite loop) and fails closed with `StorageError::Transient` if `<IsTruncated>true</IsTruncated>` lacks a non-empty `<NextContinuationToken>` or repeats any previously seen/requested continuation token.
+  - **File + Prefix Collisions:** When both `"foo"` (object) and `"foo/bar.txt"` (prefix) exist in S3, `scan_with_options` emits `ScanIssue::NormalizationCollision` for `"foo"` and omits both conflicting forms (and `"foo"`'s subtree) rather than silently hiding the file.
+  - **Signed `x-amz-copy-source-if-match`:** `move_entry_if_unchanged` builds and AWS `SigV4`-signs `CopyObject` directly so `x-amz-copy-source-if-match` is included in `SignedHeaders` (closing source TOCTOU races without `403 SignatureDoesNotMatch`, **I12**).
+- **Atomic Uploads, Dynamic Part Sizing, Abort Hygiene & Post-Write ETag Check:**
+  - Files `<= 8 MiB`: single `PutObject` after reading stream into bounded buffer and passing `before_commit` (passing `If-Match` when overwriting with known ETag or `If-None-Match: *` when `expected_target.exists == false`).
+  - Files `> 8 MiB`: S3 Multipart Upload with dynamic part size (`multipart_part_size_for`: `8 MiB` up to `80 GiB`, scaling in `1 MiB` increments above `80 GiB` to stay within S3's `10,000`-part limit) and an in-loop `bytes_written > total_size` guard; invokes `before_commit` strictly BEFORE `CompleteMultipartUpload`; calls `AbortMultipartUpload` synchronously via `abort_now()` on every error/cancellation path (with best-effort `Drop` spawn fallback if cancelled mid-future).
+  - **Post-Write `ETag` Check:** Captures the committed `ETag` from `PutObject` response headers or `CompleteMultipartUploadResult` XML `<ETag>` and fails closed with `StorageError::Transient` if post-write `stat_wire` returns a mismatched `ETag`.
+  - **Range `GET` Integrity:** Attaches `If-Match: <strong_etag>` from initial `stat` onto every ranged `GET`; mid-stream HTTP `416` or premature empty read while `pos < total_size` fails closed (`PreconditionFailed` / `Transient`).
   - **ETag Reality:** S3 `ETag` is NOT a content hash (multipart ETags are `<md5-of-md5s>-<parts>` and SSE-KMS ETags are opaque). Store `ETag` strictly in `FileEntry.etag` for `ExpectedEntryState` / baseline fast-pathing; NEVER populate `FileEntry.hash` from S3 `ETag`.
   - **Mtime & I1 Idempotency:** S3 `LastModified` is server upload time (`preserves_mtime = false`). `WriteReceipt.entry` captures the fresh server `LastModified` + `ETag` via `stat()` after commit so immediate re-plan produces 0 actions (**I1**). For non-atomic `CopyObject` + `DeleteObject` moves, Startup Reconciliation (`docs/specs/state.md` §7.4) both recovers half-completed moves (deleting the source conditionally once destination content hash matches source) and verifies post-move Case A identity by content hash when `CopyObject` resets `LastModified`.
 

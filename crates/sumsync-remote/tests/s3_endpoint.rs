@@ -533,9 +533,12 @@ async fn single_file_move_copy_delete_and_dir_move_unsupported() {
         .iter()
         .find(|r| r.method == "PUT" && r.key == ".sumsync-versions/run1/op1/src.txt")
         .expect("CopyObject recorded");
-    // No unsigned post-signing `x-amz-*` headers may be injected after OpenDAL SigV4 signing;
-    // `If-None-Match: *` IS set pre-signing by OpenDAL.
-    assert_eq!(copy_req.copy_source_if_match, None);
+    // Signed `x-amz-copy-source-if-match` AND destination `If-None-Match: *` MUST both be set
+    // on CopyObject (and included in SigV4 SignedHeaders).
+    assert_eq!(
+        copy_req.copy_source_if_match.as_deref(),
+        Some(etag.as_str())
+    );
     assert_eq!(copy_req.if_none_match.as_deref(), Some("*"));
 
     // Directory move is explicitly Unsupported (supports_dir_move = false).
@@ -859,4 +862,368 @@ async fn live_s3_compatible_roundtrip() {
     ep.delete_entry_if_unchanged(&target, &ExpectedEntryState::from_entry(&receipt.entry))
         .await
         .ok();
+}
+
+// ============================================================================
+// Issue #135 Hardening Regression Tests
+// ============================================================================
+
+#[tokio::test]
+async fn probe_root_downgrades_supports_atomic_rename_when_conditionals_not_enforced() {
+    let srv_enforced = TestS3Server::start(MockS3Config {
+        enforce_conditionals: true,
+        ..Default::default()
+    })
+    .await;
+    let ep_ok = make_endpoint(&srv_enforced, "s3-cond-ok", "AKIA", "secret", None).await;
+    ep_ok.probe_root().await.expect("probe_root ok");
+    assert!(ep_ok.capabilities().supports_atomic_rename);
+    assert!(
+        srv_enforced.list_keys().await.is_empty(),
+        "conditional probe key must be cleaned up"
+    );
+
+    let srv_ignored = TestS3Server::start(MockS3Config {
+        enforce_conditionals: false,
+        ..Default::default()
+    })
+    .await;
+    let ep_no = make_endpoint(&srv_ignored, "s3-cond-no", "AKIA", "secret", None).await;
+    ep_no.probe_root().await.expect("probe_root ok");
+    assert!(
+        !ep_no.capabilities().supports_atomic_rename,
+        "supports_atomic_rename must downgrade to false when server ignores conditional headers"
+    );
+    assert!(
+        srv_ignored.list_keys().await.is_empty(),
+        "conditional probe key must be cleaned up even when conditionals are not enforced"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_commit_hook_concurrent_write_returns_412_on_put_and_multipart_complete() {
+    let srv = Arc::new(TestS3Server::start(MockS3Config::default()).await);
+    let ep = make_endpoint(&srv, "s3-race", "AKIA", "secret", None).await;
+
+    // 1. Single-part PutObject concurrent create -> 412 PreconditionFailed.
+    let srv_hook1 = Arc::clone(&srv);
+    let err = ep
+        .write_stream(
+            "op-sp-race",
+            &rel("sp-race.txt"),
+            3,
+            0,
+            reader_of(b"new"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let s = Arc::clone(&srv_hook1);
+                async move {
+                    s.seed_object("sp-race.txt", b"winner").await;
+                    Ok(None)
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(
+        srv.read_object("sp-race.txt").await.as_deref(),
+        Some(&b"winner"[..])
+    );
+
+    // 2. Multipart CompleteMultipartUpload concurrent create -> 412 PreconditionFailed + Abort.
+    let size = S3_MULTIPART_PART_SIZE + 1024;
+    let srv_hook2 = Arc::clone(&srv);
+    let err = ep
+        .write_stream(
+            "op-mp-race",
+            &rel("mp-race.bin"),
+            size as u64,
+            0,
+            reader_of(&vec![0xAAu8; size]),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let s = Arc::clone(&srv_hook2);
+                async move {
+                    s.seed_object("mp-race.bin", b"winner-mp").await;
+                    Ok(None)
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(
+        srv.read_object("mp-race.bin").await.as_deref(),
+        Some(&b"winner-mp"[..])
+    );
+    assert_eq!(srv.active_multipart_uploads().await, 0);
+}
+
+#[tokio::test]
+async fn copy_object_fails_when_source_mutated_via_signed_copy_source_if_match() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-copy-race", "AKIA", "secret", None).await;
+    let old_etag = srv.seed_object("from.txt", b"v1").await;
+    let _new_etag = srv.seed_object("from.txt", b"v2").await;
+
+    // Force pre-op `stat_wire` HEAD to report `old_etag` so `verify_expected_state` passes and
+    // `CopyObject` is actually transmitted with signed `x-amz-copy-source-if-match: old_etag`
+    // against the mutated server object (`v2`), asserting server-side HTTP 412 rejection.
+    let _ = srv.take_requests().await;
+    srv.override_next_head_etag(old_etag.clone()).await;
+
+    let expected_stale = ExpectedEntryState {
+        exists: true,
+        kind: Some(EntryKind::File),
+        size: Some(2),
+        mtime_ms: None,
+        file_id: None,
+        etag: Some(old_etag.clone()),
+        ctag: None,
+        expected_hash: None,
+    };
+    let err = ep
+        .move_entry_if_unchanged(
+            &rel("from.txt"),
+            &rel("to.txt"),
+            &expected_stale,
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected HTTP 412 PreconditionFailed from signed CopyObject, got {err:?}"
+    );
+    let reqs = srv.take_requests().await;
+    assert!(
+        reqs.iter().any(|r| r.method == "PUT"
+            && r.key == "to.txt"
+            && r.copy_source_if_match.as_deref() == Some(old_etag.as_str())),
+        "expected signed PUT CopyObject with x-amz-copy-source-if-match={old_etag}, got {reqs:?}"
+    );
+    assert_eq!(
+        srv.read_object("from.txt").await.as_deref(),
+        Some(&b"v2"[..])
+    );
+    assert!(srv.read_object("to.txt").await.is_none());
+}
+
+#[tokio::test]
+async fn copy_object_refuses_to_delete_source_on_3xx_or_200_error_body() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-copy-err", "AKIA", "secret", None).await;
+    let etag = srv.seed_object("keep.txt", b"precious").await;
+    let expected_src = ExpectedEntryState {
+        exists: true,
+        kind: Some(EntryKind::File),
+        size: Some(8),
+        mtime_ms: None,
+        file_id: None,
+        etag: Some(etag),
+        ctag: None,
+        expected_hash: None,
+    };
+
+    // 1. HTTP 307 redirect on CopyObject must fail closed without deleting source.
+    srv.fail_next_copy_status(307).await;
+    let err = ep
+        .move_entry_if_unchanged(
+            &rel("keep.txt"),
+            &rel("dst1.txt"),
+            &expected_src,
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient on CopyObject 307, got {err:?}"
+    );
+    assert_eq!(
+        srv.read_object("keep.txt").await.as_deref(),
+        Some(&b"precious"[..])
+    );
+
+    // 2. HTTP 200 OK with in-body `<Error>` XML must fail closed without deleting source.
+    srv.set_copy_returns_200_error(true).await;
+    let err = ep
+        .move_entry_if_unchanged(
+            &rel("keep.txt"),
+            &rel("dst2.txt"),
+            &expected_src,
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient on CopyObject 200 <Error>, got {err:?}"
+    );
+    assert_eq!(
+        srv.read_object("keep.txt").await.as_deref(),
+        Some(&b"precious"[..])
+    );
+}
+
+#[tokio::test]
+async fn unreachable_s3_endpoint_returns_root_unavailable_on_probe_and_scan() {
+    // Bind and immediately drop a loopback listener to obtain a closed port deterministically.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let store = make_store("s3-unreach", "secret").await;
+    let ep = S3Endpoint::new(
+        "s3-unreach",
+        S3EndpointConfig {
+            profile_name: "s3-unreach".to_owned(),
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".to_owned(),
+            bucket: "b".to_owned(),
+            base_prefix: None,
+            root_path: None,
+            access_key_id: "AKIA".to_owned(),
+            path_style: true,
+            allow_insecure_http: false,
+            secret_store: store,
+        },
+    )
+    .unwrap();
+
+    assert!(
+        matches!(ep.probe_root().await, Err(StorageError::RootUnavailable(_))),
+        "unreachable S3 host on probe_root() must return RootUnavailable (I8)"
+    );
+    assert!(
+        matches!(ep.scan(None).await, Err(StorageError::RootUnavailable(_))),
+        "unreachable S3 host on scan() must return RootUnavailable (I8)"
+    );
+}
+
+#[tokio::test]
+async fn list_objects_v2_pagination_faults_fail_closed() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    for i in 0..5 {
+        srv.seed_object(&format!("f{i}.txt"), b"x").await;
+    }
+    srv.set_list_page_size(Some(2)).await;
+    let ep = make_endpoint(&srv, "s3-page-fault", "AKIA", "secret", None).await;
+
+    // 1. Page-2 HTTP 500 -> Transient.
+    srv.fail_list_page(2, 500).await;
+    assert!(matches!(
+        ep.scan(None).await,
+        Err(StorageError::Transient(_))
+    ));
+
+    // 2. IsTruncated=true with missing NextContinuationToken -> Transient (no infinite loop!).
+    srv.set_omit_next_continuation_token(true).await;
+    assert!(matches!(
+        ep.scan(None).await,
+        Err(StorageError::Transient(_))
+    ));
+    srv.set_omit_next_continuation_token(false).await;
+
+    // 3. Repeated NextContinuationToken -> Transient (no infinite loop!).
+    srv.set_repeat_continuation_token(true).await;
+    assert!(matches!(
+        ep.scan(None).await,
+        Err(StorageError::Transient(_))
+    ));
+    srv.set_repeat_continuation_token(false).await;
+
+    // 4. Clean multi-page listing succeeds with all 5 entries.
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("multi-page scan ok") else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(snapshot.entries.len(), 5);
+}
+
+#[tokio::test]
+async fn file_and_prefix_collision_emits_scan_issue_and_omits_both() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    srv.seed_object("foo", b"file-contents").await;
+    srv.seed_object("foo/bar.txt", b"nested").await;
+    srv.seed_object("clean.txt", b"ok").await;
+
+    let ep = make_endpoint(&srv, "s3-collide", "AKIA", "secret", None).await;
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan") else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.entries.contains_key(&rel("clean.txt")));
+    assert!(!snapshot.entries.contains_key(&rel("foo")));
+    assert!(!snapshot.entries.contains_key(&rel("foo/bar.txt")));
+    assert!(
+        snapshot.issues.iter().any(|i| matches!(
+            i,
+            ScanIssue::NormalizationCollision { normalized_path, .. } if normalized_path == &rel("foo")
+        )),
+        "expected NormalizationCollision issue for 'foo', got {:?}",
+        snapshot.issues
+    );
+}
+
+#[tokio::test]
+async fn post_write_etag_mismatch_and_mid_stream_416_fail_closed() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-etag-416", "AKIA", "secret", None).await;
+
+    // 1. Post-write ETag mismatch fails closed with Transient.
+    srv.override_next_head_etag("\"different-etag\"".to_owned())
+        .await;
+    let err = ep
+        .write_stream(
+            "op-etag-mismatch",
+            &rel("race-etag.txt"),
+            4,
+            0,
+            reader_of(b"data"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient on post-write ETag mismatch, got {err:?}"
+    );
+
+    // 2. Mid-stream 416 returns Err instead of clean EOF, and sends GET If-Match.
+    let etag = srv.seed_object("big.dat", &vec![0x55u8; 200 * 1024]).await;
+    let _ = srv.take_requests().await;
+    srv.force_next_range_416().await;
+    let mut rd = ep.read_stream(&rel("big.dat"), 0).await.unwrap();
+    let mut buf = Vec::new();
+    let err = rd.read_to_end(&mut buf).await.unwrap_err();
+    assert!(
+        err.to_string().contains("416") || err.to_string().contains("shrank"),
+        "expected 416 truncation error, got {err}"
+    );
+    let reqs = srv.take_requests().await;
+    assert!(
+        reqs.iter().any(|r| r.method == "GET"
+            && r.key == "big.dat"
+            && r.if_match.as_deref() == Some(etag.as_str())),
+        "expected ranged GET to send If-Match strong ETag, got {reqs:?}"
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_s3_multipart_part_size_stays_within_10000_parts(size in 0u64..=(5u64 * 1024 * 1024 * 1024 * 1024)) {
+        let part = sumsync_remote::s3::multipart_part_size_for(size) as u64;
+        proptest::prop_assert!(part >= sumsync_remote::s3::S3_MULTIPART_PART_SIZE as u64);
+        proptest::prop_assert!(size.div_ceil(part) <= sumsync_remote::s3::S3_MAX_MULTIPART_PARTS);
+    }
 }
