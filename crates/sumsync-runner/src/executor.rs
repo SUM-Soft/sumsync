@@ -1740,7 +1740,7 @@ impl WorkerEnv {
                 return Err(RunnerError::Storage(err));
             }
         };
-        let live_source_state = live_source.as_ref().map(ExpectedEntryState::from_entry);
+        let mut live_source_state = live_source.as_ref().map(ExpectedEntryState::from_entry);
 
         let mut adopted: Option<(String, ResumeContext)> = None;
         if let Some(ref old) = latest_resumable {
@@ -1753,14 +1753,70 @@ impl WorkerEnv {
                 } if old_from == *from && old_to == *to
             );
             let unexpired = old.session_expires_ms.filter(|&exp| exp > now_ms);
-            let source_matches = matches!(
-                (&old.source_pre_state, &live_source_state),
-                (Some(old_src), Some(cur_src)) if old_src.exists && old_src == cur_src
-            );
-
+            let mut source_matches = false;
             if old.run_id != self.run_id
                 && same_direction
-                && source_matches
+                && unexpired.is_some()
+                && let (Some(old_src), Some(cur_src)) =
+                    (&old.source_pre_state, &mut live_source_state)
+                && old_src.exists
+                && expected_state_metadata_matches(old_src, cur_src)
+            {
+                source_matches = match (&old_src.expected_hash, &cur_src.expected_hash) {
+                    (Some(exp_hash), Some(cur_hash)) => cur_hash == exp_hash,
+                    (Some(exp_hash), None) => {
+                        if self.caps(*from).supported_hashes.contains(&exp_hash.alg) {
+                            match self.endpoint(*from).compute_hash(path, exp_hash.alg).await {
+                                Ok(live_hash) if live_hash == *exp_hash => {
+                                    cur_src.expected_hash = Some(live_hash);
+                                    true
+                                }
+                                Ok(_) | Err(StorageError::PreconditionFailed { .. }) => false,
+                                Err(err) => {
+                                    // If the source entry vanished between `stat` and
+                                    // `compute_hash`, treat as mismatch so we abort the stale
+                                    // resumable row and let the fresh copy skip cleanly.
+                                    let vanished = matches!(err, StorageError::Permanent(_))
+                                        && matches!(
+                                            self.endpoint(*from).stat(path).await,
+                                            Ok(None)
+                                        );
+                                    if vanished {
+                                        false
+                                    } else {
+                                        self.verify_lease_held()?;
+                                        let mut entry = template;
+                                        entry.status = JournalStatus::InProgress;
+                                        {
+                                            let mut guard = self
+                                                .store
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            guard
+                                                .insert_journal_entries(&self.lease, &[entry])
+                                                .map_err(|e| {
+                                                    self.lease_monitor
+                                                        .map_state_err(e, &self.emitter)
+                                                })?;
+                                        }
+                                        if self.cancel.is_cancelled() {
+                                            return Err(RunnerError::Cancelled);
+                                        }
+                                        return Err(RunnerError::Storage(err));
+                                    }
+                                }
+                            }
+                        } else {
+                            // Fail closed if the source endpoint can no longer verify the pinned
+                            // content hash recorded on the prior resumable upload.
+                            false
+                        }
+                    }
+                    (None, Some(_) | None) => true,
+                };
+            }
+
+            if source_matches
                 && let (Some(expires_ms), Some(old_enc), Some(protector)) = (
                     unexpired,
                     old.upload_session_url_enc.as_deref(),
@@ -5720,6 +5776,16 @@ fn build_pending_journal_entry(
         last_error: None,
         updated_at_ms: now_ms,
     }
+}
+
+fn expected_state_metadata_matches(left: &ExpectedEntryState, right: &ExpectedEntryState) -> bool {
+    left.exists == right.exists
+        && left.kind == right.kind
+        && left.size == right.size
+        && left.mtime_ms == right.mtime_ms
+        && left.file_id == right.file_id
+        && left.etag == right.etag
+        && left.ctag == right.ctag
 }
 
 fn select_transfer_hash_alg(
