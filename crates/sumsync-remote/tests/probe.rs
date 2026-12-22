@@ -327,3 +327,294 @@ async fn read_only_local_root_falls_back_to_unicode_full() {
     );
     assert_eq!(count_caseprobe_leftovers(&dir.path), 0);
 }
+
+// ============================================================================
+// Issue #134 regression tests: concurrency, cleanup fail-closed & symlink traps
+// ============================================================================
+
+/// `CaseProbeOps` mock that returns `PermissionDenied` on every `probe_remove` call.
+struct RemoveDeniedEndpoint {
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+#[async_trait]
+impl CaseProbeOps for RemoveDeniedEndpoint {
+    async fn probe_write(&self, path: &RelPath, content: &[u8]) -> Result<(), StorageError> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.as_str().to_owned(), content.to_vec());
+        Ok(())
+    }
+
+    async fn probe_read(&self, path: &RelPath) -> Result<Vec<u8>, StorageError> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path.as_str())
+            .cloned()
+            .ok_or_else(|| StorageError::Permanent(format!("missing '{path}'")))
+    }
+
+    async fn probe_exists(&self, path: &RelPath) -> Result<bool, StorageError> {
+        Ok(self.files.lock().unwrap().contains_key(path.as_str()))
+    }
+
+    async fn probe_remove(&self, path: &RelPath) -> Result<(), StorageError> {
+        Err(StorageError::PermissionDenied(format!(
+            "cannot remove probe file '{path}'"
+        )))
+    }
+}
+
+#[tokio::test]
+async fn cleanup_failure_fails_closed_to_unicode_full_and_reports_errors() {
+    let ep = RemoveDeniedEndpoint {
+        files: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let outcome = sumsync_remote::common::probe_case_sensitivity_with_report(&ep, JOB_ID).await;
+    assert_eq!(
+        outcome.mode,
+        CaseFoldingMode::UnicodeFull,
+        "cleanup failure must fail closed to UnicodeFull even on a case-sensitive mock (I6)"
+    );
+    assert_eq!(
+        outcome.cleanup_errors.len(),
+        2,
+        "both cleanup failures must be collected and surfaced: {:?}",
+        outcome.cleanup_errors
+    );
+}
+
+/// Deterministic interleaving mock: pauses Caller A after its `probe_write(upper)` until Caller B
+/// writes its own lowercase probe file, reproducing the exact static-filename race from #134 on a
+/// case-insensitive store.
+struct InterleavingCaseInsensitiveMock {
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    a_upper_written: Arc<tokio::sync::Notify>,
+    b_lower_written: Arc<tokio::sync::Notify>,
+    a_nonce: String,
+    b_nonce: String,
+}
+
+#[async_trait]
+impl CaseProbeOps for InterleavingCaseInsensitiveMock {
+    async fn probe_write(&self, path: &RelPath, content: &[u8]) -> Result<(), StorageError> {
+        let key = path.as_str().to_ascii_lowercase();
+        let name = path.as_str();
+        self.files.lock().unwrap().insert(key, content.to_vec());
+        if name.contains(&self.a_nonce) && name.ends_with("-A") {
+            self.a_upper_written.notify_one();
+            self.b_lower_written.notified().await;
+        } else if name.contains(&self.b_nonce) && name.ends_with("-a") {
+            self.b_lower_written.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn probe_read(&self, path: &RelPath) -> Result<Vec<u8>, StorageError> {
+        let key = path.as_str().to_ascii_lowercase();
+        self.files
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| StorageError::Permanent(format!("missing '{path}'")))
+    }
+
+    async fn probe_exists(&self, path: &RelPath) -> Result<bool, StorageError> {
+        let key = path.as_str().to_ascii_lowercase();
+        Ok(self.files.lock().unwrap().contains_key(&key))
+    }
+
+    async fn probe_remove(&self, path: &RelPath) -> Result<(), StorageError> {
+        let key = path.as_str().to_ascii_lowercase();
+        self.files.lock().unwrap().remove(&key);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn concurrent_case_probes_on_case_insensitive_mock_retain_unicode_full() {
+    let a_nonce = "aaaa1111bbbb2222cccc3333dddd4444".to_owned();
+    let b_nonce = "eeee5555ffff66667777888899990000".to_owned();
+    let ep = Arc::new(InterleavingCaseInsensitiveMock {
+        files: Arc::new(Mutex::new(HashMap::new())),
+        a_upper_written: Arc::new(tokio::sync::Notify::new()),
+        b_lower_written: Arc::new(tokio::sync::Notify::new()),
+        a_nonce: a_nonce.clone(),
+        b_nonce: b_nonce.clone(),
+    });
+
+    let ep_a = Arc::clone(&ep);
+    let ep_b = Arc::clone(&ep);
+    let task_a = tokio::spawn(async move {
+        sumsync_remote::common::probe_case_sensitivity_with_nonce(ep_a.as_ref(), JOB_ID, &a_nonce)
+            .await
+    });
+    let task_b = tokio::spawn(async move {
+        ep_b.a_upper_written.notified().await;
+        sumsync_remote::common::probe_case_sensitivity_with_nonce(ep_b.as_ref(), JOB_ID, &b_nonce)
+            .await
+    });
+
+    let (res_a, res_b) = tokio::join!(task_a, task_b);
+    assert_eq!(res_a.unwrap().mode, CaseFoldingMode::UnicodeFull);
+    assert_eq!(res_b.unwrap().mode, CaseFoldingMode::UnicodeFull);
+    assert!(
+        ep.files.lock().unwrap().is_empty(),
+        "concurrent probes must leave zero probe residue"
+    );
+}
+
+/// Returns `true` when symlink creation succeeds on the current host (may fail on Windows without
+/// Developer Mode / elevated privileges).
+fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+#[tokio::test]
+async fn local_endpoint_probe_refuses_symlink_trap_and_preserves_outside_sentinel() {
+    let dir = TempDir::new("local-symlink-root");
+    let outside = TempDir::new("local-symlink-outside");
+    let sentinel = outside.path.join("sentinel.txt");
+    let original = b"outside-sentinel-do-not-touch".to_vec();
+    std::fs::write(&sentinel, &original).expect("write sentinel");
+
+    let job8 = sumsync_storage::job_prefix(JOB_ID);
+    let nonce = "1234567890abcdef1234567890abcdef";
+    let lower_name = sumsync_storage::temp_file_name(&job8, &format!("caseprobe-{nonce}-a"));
+    let link_path = dir.path.join(&lower_name);
+    if !try_symlink_file(&sentinel, &link_path) {
+        return;
+    }
+
+    let ep = LocalEndpoint::new("local", &dir.path)
+        .expect("open local endpoint")
+        .with_job_id(JOB_ID)
+        .with_symlink_policy(SymlinkPolicy::Skip);
+
+    let lower_rel = RelPath::new(&lower_name).unwrap();
+    assert!(ep.probe_write(&lower_rel, b"clobber").await.is_err());
+    assert!(ep.probe_read(&lower_rel).await.is_err());
+    assert!(!ep.probe_exists(&lower_rel).await.unwrap());
+    assert!(matches!(
+        ep.probe_remove(&lower_rel).await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+
+    // Also verify the full driver fails closed on the trapped nonce.
+    let outcome =
+        sumsync_remote::common::probe_case_sensitivity_with_nonce(&ep, JOB_ID, nonce).await;
+    assert_eq!(outcome.mode, CaseFoldingMode::UnicodeFull);
+    assert_ne!(outcome.cleanup_errors, [] as [String; 0]);
+
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        original,
+        "outside sentinel MUST remain completely untouched"
+    );
+}
+
+#[tokio::test]
+async fn sftp_endpoint_probe_refuses_symlink_trap_and_preserves_outside_sentinel() {
+    use secrecy::SecretString;
+    use sumsync_remote::KnownHostsPolicy;
+    use sumsync_remote::mock::TestSftpServer;
+    use sumsync_remote::sftp::{SftpAuthMethod, SftpEndpoint, SftpEndpointConfig};
+    use sumsync_storage::{MemorySecretStore, SecretStore};
+
+    let root = TempDir::new("sftp-symlink-root");
+    let outside = TempDir::new("sftp-symlink-outside");
+    let sentinel = outside.path.join("sentinel.txt");
+    let original = b"sftp-outside-sentinel-do-not-touch".to_vec();
+    std::fs::write(&sentinel, &original).expect("write sentinel");
+
+    let job8 = sumsync_storage::job_prefix(JOB_ID);
+    let nonce = "fedcba0987654321fedcba0987654321";
+    let lower_name = sumsync_storage::temp_file_name(&job8, &format!("caseprobe-{nonce}-a"));
+    if !try_symlink_file(&sentinel, &root.path.join(&lower_name)) {
+        return;
+    }
+
+    let server = TestSftpServer::start(root.path.clone(), true)
+        .await
+        .expect("start sftp server");
+    let kh_dir = TempDir::new("sftp-symlink-kh");
+    let kh_path = kh_dir.path.join("known_hosts");
+    std::fs::write(
+        &kh_path,
+        format!(
+            "[127.0.0.1]:{} {}\n",
+            server.port(),
+            server.host_key_public_openssh().trim()
+        ),
+    )
+    .expect("write known_hosts");
+
+    let store = Arc::new(MemorySecretStore::new());
+    store
+        .set_secret(
+            "sumsync:remote:sftp:password:v1:probeprof",
+            SecretString::from("pw"),
+        )
+        .await
+        .unwrap();
+
+    let ep = SftpEndpoint::new(
+        "sftp-probe",
+        SftpEndpointConfig {
+            profile_name: "probeprof".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: server.port(),
+            username: "testuser".to_owned(),
+            base_path: Some("/".to_owned()),
+            root_path: None,
+            auth_method: SftpAuthMethod::Password,
+            private_key_path: None,
+            known_hosts_policy: KnownHostsPolicy::Strict,
+            known_hosts_path: kh_path,
+            secret_store: store,
+        },
+    )
+    .unwrap()
+    .with_job_id(JOB_ID);
+
+    let lower_rel = RelPath::new(&lower_name).unwrap();
+    assert!(matches!(
+        ep.probe_write(&lower_rel, b"clobber").await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ep.probe_read(&lower_rel).await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert!(!ep.probe_exists(&lower_rel).await.unwrap());
+    assert!(matches!(
+        ep.probe_remove(&lower_rel).await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+
+    let outcome =
+        sumsync_remote::common::probe_case_sensitivity_with_nonce(&ep, JOB_ID, nonce).await;
+    assert_eq!(outcome.mode, CaseFoldingMode::UnicodeFull);
+    assert_ne!(outcome.cleanup_errors, [] as [String; 0]);
+
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        original,
+        "outside sentinel MUST remain completely untouched"
+    );
+    server.shutdown();
+}

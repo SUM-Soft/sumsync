@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::sync::OnceLock;
 
-use http::header::{HeaderName, HeaderValue, IF_MATCH, RETRY_AFTER};
+use http::header::{HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
 use http::{Request, Response};
 use opendal::Buffer;
 use opendal::raw::{HttpBody, HttpClient, HttpFetch};
@@ -32,6 +32,8 @@ static HEADER_OVERWRITE: HeaderName = HeaderName::from_static("overwrite");
 pub(crate) struct HttpRequestOverrides {
     /// Optional `If-Match` header value (MUST be a strong `ETag`, never `W/...`).
     pub if_match: Option<String>,
+    /// Optional `If-None-Match` header value (e.g. `"*"` for exclusive `PUT` creation).
+    pub if_none_match: Option<&'static str>,
     /// Optional `Overwrite` header override (`"T"` or `"F"`).
     pub overwrite: Option<&'static str>,
 }
@@ -135,6 +137,12 @@ impl HttpFetch for WebDavHttpFetch {
                 && let Ok(val) = HeaderValue::from_str(etag)
             {
                 req.headers_mut().insert(IF_MATCH, val);
+            }
+            if method == "PUT"
+                && let Some(if_none_match) = overrides.if_none_match
+            {
+                req.headers_mut()
+                    .insert(IF_NONE_MATCH, HeaderValue::from_static(if_none_match));
             }
             if matches!(method.as_str(), "MOVE" | "COPY")
                 && let Some(overwrite) = overrides.overwrite

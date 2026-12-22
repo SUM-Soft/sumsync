@@ -276,6 +276,17 @@ impl SftpEndpoint {
         self
     }
 
+    /// Overrides the end-to-end SSH/SFTP session establishment timeout (rebuilds the pool).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: std::time::Duration) -> Self {
+        let mut spec = (*self.spec).clone();
+        spec.connect_timeout = connect_timeout;
+        let spec = Arc::new(spec);
+        self.pool = SftpPool::new(Arc::clone(&spec), self.max_concurrency);
+        self.spec = spec;
+        self
+    }
+
     /// Forces `supports_atomic_rename = false` regardless of the server's advertised extensions,
     /// exercising the non-atomic fallback path (versioning / `allow_non_atomic_overwrite` + Case C
     /// recovery per **I4**) in integration tests.
@@ -565,6 +576,26 @@ pub fn private_key_is_encrypted(path: &Path) -> Result<bool, StorageError> {
             path.display()
         ))),
     }
+}
+
+/// Validates that an encrypted OpenSSH/PEM private key at `path` can be decrypted with
+/// `passphrase` (never logging or echoing the passphrase).
+///
+/// # Errors
+/// Returns [`StorageError::PermissionDenied`] when the passphrase is rejected or the key cannot
+/// be loaded.
+pub fn validate_private_key_passphrase(
+    path: &Path,
+    passphrase: &secrecy::SecretString,
+) -> Result<(), StorageError> {
+    use secrecy::ExposeSecret;
+    russh::keys::load_secret_key(path, Some(passphrase.expose_secret())).map_err(|err| {
+        StorageError::PermissionDenied(format!(
+            "failed to decrypt SFTP private key '{}': {err}",
+            path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 fn write_state(state: &RwLock<RuntimeState>) -> RwLockWriteGuard<'_, RuntimeState> {

@@ -333,16 +333,23 @@ impl SmbEndpoint {
         join_share_paths(&parts)
     }
 
-    /// Builds the share-relative path for a root-relative [`RelPath`], honoring sparse `raw_rel`
-    /// overrides via longest-mapped-ancestor walk (§8.3.3).
-    pub(crate) fn remote_path(&self, rel: &RelPath) -> String {
+    /// Builds the share-relative path for a root-relative [`RelPath`], validating every segment
+    /// with [`validate_smb_segment`] and honoring sparse `raw_rel` overrides via
+    /// longest-mapped-ancestor walk (§8.3.3).
+    pub(crate) fn remote_path(&self, rel: &RelPath) -> Result<String, StorageError> {
         let state = read_state(&self.state);
         let mut parts: Vec<&str> = Vec::new();
         if let Some(ref base) = self.base_path {
-            parts.push(base.as_str());
+            for seg in base.split('/') {
+                if !seg.is_empty() {
+                    validate_smb_segment(seg)?;
+                    parts.push(seg);
+                }
+            }
         }
         if let Some(ref root) = self.root_path {
             for seg in root.segments() {
+                validate_smb_segment(seg)?;
                 parts.push(seg);
             }
         }
@@ -353,20 +360,25 @@ impl SmbEndpoint {
             .and_then(|(_, mapped)| rel.strip_prefix(mapped));
         match raw_hit {
             Some((raw_rel, _)) => {
-                parts.push(raw_rel);
+                for seg in raw_rel.split('/') {
+                    validate_smb_segment(seg)?;
+                    parts.push(seg);
+                }
                 if let Some(ref rest) = rest {
                     for seg in rest.segments() {
+                        validate_smb_segment(seg)?;
                         parts.push(seg);
                     }
                 }
             }
             None => {
                 for seg in rel.segments() {
+                    validate_smb_segment(seg)?;
                     parts.push(seg);
                 }
             }
         }
-        join_share_paths(&parts)
+        Ok(join_share_paths(&parts))
     }
 
     /// Builds the share-relative path of a root-level reserved probe file.
@@ -376,7 +388,7 @@ impl SmbEndpoint {
         let rel = RelPath::new(&name).map_err(|err| {
             StorageError::Permanent(format!("invalid SMB probe file name '{name}': {err}"))
         })?;
-        Ok(self.remote_path(&rel))
+        self.remote_path(&rel)
     }
 
     /// Builds the share-relative path of `.sumsync.tmp.<job8>.<op_id>` staged inside
@@ -391,8 +403,9 @@ impl SmbEndpoint {
         let temp_seg = RelPath::new(&temp_name).map_err(|err| {
             StorageError::Permanent(format!("invalid temp op_id '{op_id}': {err}"))
         })?;
+        validate_smb_segment(temp_seg.as_str())?;
         let parent_remote = match path.parent() {
-            Some(parent) => self.remote_path(&parent),
+            Some(parent) => self.remote_path(&parent)?,
             None => self.remote_root(),
         };
         Ok(join_share_paths(&[
@@ -516,11 +529,19 @@ pub(crate) fn validate_smb_config(
             "SMB username must not be empty".to_owned(),
         ));
     }
+    if let Some(ref root) = config.root_path {
+        for seg in root.segments() {
+            validate_smb_segment(seg)?;
+        }
+    }
     match config.base_path.as_deref() {
         Some(raw) => {
             validate_remote_base_path(raw)
                 .map_err(|err| StorageError::Permanent(err.to_string()))?;
             let normalized = raw.trim_matches('/').to_owned();
+            for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+                validate_smb_segment(seg)?;
+            }
             if normalized.is_empty() {
                 Ok(None)
             } else {
@@ -572,19 +593,21 @@ pub fn mtime_ms_to_filetime(mtime_ms: i64) -> FileTime {
     })
 }
 
-/// Joins share-relative path segments with `/`, stripping leading/trailing slashes and skipping
-/// empty segments.
+/// Joins share-relative path segments with `/`, stripping leading/trailing `/` and skipping
+/// empty segments. Does NOT rewrite `\` -> `/`: callers must validate every segment with
+/// [`validate_smb_segment`] so malicious server-supplied `..\escape` names are rejected rather
+/// than silently rewritten into traversal paths.
 pub(crate) fn join_share_paths(parts: &[&str]) -> String {
     let mut out = String::new();
     for part in parts {
-        let trimmed = part.trim_matches(['/', '\\']);
+        let trimmed = part.trim_matches('/');
         if trimmed.is_empty() {
             continue;
         }
         if !out.is_empty() {
             out.push('/');
         }
-        out.push_str(&trimmed.replace('\\', "/"));
+        out.push_str(trimmed);
     }
     out
 }
@@ -859,6 +882,21 @@ mod tests {
 
         let mut bad = base.clone();
         bad.base_path = Some("../escape".to_owned());
+        assert!(matches!(
+            SmbEndpoint::new("nas", bad),
+            Err(StorageError::Permanent(_))
+        ));
+
+        let mut bad = base.clone();
+        bad.base_path = Some(r"sub\..\escape".to_owned());
+        assert!(matches!(
+            SmbEndpoint::new("nas", bad),
+            Err(StorageError::Permanent(_))
+        ));
+
+        let mut bad = base.clone();
+        bad.root_path =
+            Some(RelPath::new(r"..\escape").expect("RelPath allows backslash on POSIX"));
         assert!(matches!(
             SmbEndpoint::new("nas", bad),
             Err(StorageError::Permanent(_))

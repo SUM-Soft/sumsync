@@ -431,6 +431,9 @@ async fn directory_move_and_non_empty_dir_delete_rejection() {
 
     let ep = make_endpoint(&srv, "dav-dir", None, Arc::new(MemorySecretStore::new()));
     ep.probe_root().await.unwrap();
+    // Ignore `If-Match` headers sent by `probe_root()`'s identity-checked regular-file probe
+    // cleanup; the assertions below strictly verify directory MOVE/DELETE omit `If-Match`.
+    let after_probe = srv.seen_if_match().await.len();
 
     // 1. Directory MOVE must succeed despite supports_dir_move = true, AND must NOT send
     //    `If-Match` even when expected_source carries a stale directory ETag.
@@ -455,7 +458,9 @@ async fn directory_move_and_non_empty_dir_delete_rejection() {
     assert_eq!(moved.kind, EntryKind::Directory);
     assert_eq!(moved.path, rel("dst_dir"));
     assert!(
-        !srv.seen_if_match().await.iter().any(|(m, _)| m == "MOVE"),
+        !srv.seen_if_match().await[after_probe..]
+            .iter()
+            .any(|(m, _)| m == "MOVE"),
         "directory MOVE must not send If-Match"
     );
     assert_eq!(
@@ -507,7 +512,9 @@ async fn directory_move_and_non_empty_dir_delete_rejection() {
     .await
     .expect("empty directory DELETE succeeds without If-Match");
     assert!(
-        !srv.seen_if_match().await.iter().any(|(m, _)| m == "DELETE"),
+        !srv.seen_if_match().await[after_probe..]
+            .iter()
+            .any(|(m, _)| m == "DELETE"),
         "directory DELETE must not send If-Match"
     );
 }

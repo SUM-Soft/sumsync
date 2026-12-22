@@ -1977,3 +1977,286 @@ async fn concurrent_accept_new_pinning_preserves_existing_entries() {
     );
     env.server.shutdown();
 }
+
+// ============================================================================
+// Issue #134 regression tests: ancestor containment, O_EXCL, timeouts & I10
+// ============================================================================
+
+#[tokio::test]
+async fn escaping_ancestor_symlink_blocked_across_all_ops_in_skip_mode() {
+    let env = TestEnv::new(true).await;
+    let outside = TempDir::new("outside-anc");
+    let sentinel_path = outside.join("victim.txt");
+    let original = b"outside-victim-bytes".to_vec();
+    fs::write(&sentinel_path, &original).expect("write outside sentinel");
+
+    let escape_link = env.root.join("escape");
+    if !try_create_symlink(outside.path(), &escape_link) {
+        env.server.shutdown();
+        return;
+    }
+    env.seed_local("inside.txt", b"inside");
+
+    let ep = env.endpoint_with(|ep| ep.with_symlink_policy(SymlinkPolicy::Skip));
+    let victim_rel = rel("escape/victim.txt");
+    let new_rel = rel("escape/created.txt");
+
+    // 1. stat (Skip mode)
+    assert!(matches!(
+        ep.stat(&victim_rel).await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    // 2. read_stream (Skip mode)
+    assert!(matches!(
+        ep.read_stream(&victim_rel, 0).await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    // 3. write_stream
+    assert!(matches!(
+        ep.write_stream(
+            "op-esc-w",
+            &victim_rel,
+            3,
+            1_700_000_000,
+            stream_of(b"bad".to_vec()),
+            None,
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    // 4. move_entry_if_unchanged (both target and source)
+    assert!(matches!(
+        ep.move_entry_if_unchanged(
+            &rel("inside.txt"),
+            &new_rel,
+            &ExpectedEntryState::absent(),
+            &ExpectedEntryState::absent(),
+        )
+        .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ep.move_entry_if_unchanged(
+            &victim_rel,
+            &rel("stolen.txt"),
+            &ExpectedEntryState::absent(),
+            &ExpectedEntryState::absent(),
+        )
+        .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    // 5. delete_entry_if_unchanged
+    assert!(matches!(
+        ep.delete_entry_if_unchanged(&victim_rel, &ExpectedEntryState::absent())
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    // 6. create_symlink (all policies)
+    assert!(matches!(
+        ep.create_symlink(&new_rel, "inside.txt", &ExpectedEntryState::absent())
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+
+    // Outside sentinel must be completely untouched and nothing created outside.
+    assert_eq!(fs::read(&sentinel_path).unwrap(), original);
+    assert!(!outside.join("created.txt").exists());
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn write_stream_existing_temp_returns_precondition_failed_without_deleting_it() {
+    let env = TestEnv::new(true).await;
+    let ep = env.endpoint();
+    ep.probe_root().await.unwrap();
+
+    let job8 = job_prefix(JOB_ID);
+    let preexisting = format!(".sumsync.tmp.{job8}.collop");
+    env.seed_local(&preexisting, b"other-owner-temp");
+
+    let err = ep
+        .write_stream(
+            "collop",
+            &rel("target.txt"),
+            3,
+            1_700_000_000,
+            stream_of(b"new".to_vec()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed on O_EXCL temp collision, got: {err:?}"
+    );
+    assert_eq!(
+        env.read_local(&preexisting).as_deref(),
+        Some(&b"other-owner-temp"[..]),
+        "pre-existing temp file must NOT be deleted on O_EXCL collision"
+    );
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn cleanup_temp_files_propagates_root_errors() {
+    let env = TestEnv::new(true).await;
+    let config = SftpEndpointConfig {
+        profile_name: PROFILE.to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: env.server.port(),
+        username: "testuser".to_owned(),
+        base_path: Some("/does-not-exist-root".to_owned()),
+        root_path: None,
+        auth_method: SftpAuthMethod::Password,
+        private_key_path: None,
+        known_hosts_policy: KnownHostsPolicy::Strict,
+        known_hosts_path: env.known_hosts_path.clone(),
+        secret_store: env.store.clone(),
+    };
+    let ep = SftpEndpoint::new("missing-root", config)
+        .unwrap()
+        .with_job_id(JOB_ID);
+
+    assert!(
+        matches!(
+            ep.cleanup_temp_files(None).await,
+            Err(StorageError::RootUnavailable(_))
+        ),
+        "cleanup_temp_files must propagate missing-root error instead of returning Ok(0)"
+    );
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn connect_session_bounds_stalled_handshake_with_connect_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled listener");
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        // Accept TCP and hold the socket open without sending an SSH banner.
+        let (_sock, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let kh_dir = TempDir::new("stalled-kh");
+    let store = Arc::new(MemorySecretStore::new());
+    store
+        .set_secret(
+            &format!("sumsync:remote:sftp:password:v1:{PROFILE}"),
+            SecretString::from(PASSWORD),
+        )
+        .await
+        .unwrap();
+
+    let ep = SftpEndpoint::new(
+        "stalled",
+        SftpEndpointConfig {
+            profile_name: PROFILE.to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            username: "testuser".to_owned(),
+            base_path: Some("/".to_owned()),
+            root_path: None,
+            auth_method: SftpAuthMethod::Password,
+            private_key_path: None,
+            known_hosts_policy: KnownHostsPolicy::AcceptNew,
+            known_hosts_path: kh_dir.join("known_hosts"),
+            secret_store: store,
+        },
+    )
+    .unwrap()
+    .with_job_id(JOB_ID)
+    .with_connect_timeout(Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    let err = ep.probe_root().await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "stalled handshake must fail with Transient timeout, got: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "connect_timeout was not enforced (took {elapsed:?})"
+    );
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn scan_fails_closed_on_vanished_subdirectory_mid_scan() {
+    let env = TestEnv::new(true).await;
+    env.seed_local("sub/keep.txt", b"data");
+    env.server.add_vanished_dir("sub");
+
+    let ep = env.endpoint();
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "vanished subdir mid-scan must abort with Transient (I10), got: {err:?}"
+    );
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn connect_session_bounds_stalled_auth_with_connect_timeout() {
+    let env = TestEnv::new(true).await;
+    // Stall strictly inside `auth_password` (AFTER TCP + KEX + `known_hosts` complete).
+    env.server.set_auth_delay(Duration::from_secs(5));
+
+    let ep = env.endpoint_with(|ep| ep.with_connect_timeout(Duration::from_millis(400)));
+    let started = std::time::Instant::now();
+    let err = ep.probe_root().await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "post-KEX stalled auth must fail with Transient timeout, got: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "connect_timeout did not bound post-KEX auth stall (took {elapsed:?})"
+    );
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn cleanup_temp_files_propagates_subdir_opendir_and_readdir_errors() {
+    let env = TestEnv::new(true).await;
+    env.seed_local("fail_open/file.txt", b"data");
+    env.server.add_fail_opendir_dir("fail_open");
+
+    let ep = env.endpoint();
+    assert!(
+        matches!(
+            ep.cleanup_temp_files(None).await,
+            Err(StorageError::Transient(_))
+        ),
+        "cleanup_temp_files must propagate subdir opendir StatusCode::Failure instead of returning Ok(0)"
+    );
+    env.server.shutdown();
+
+    let env2 = TestEnv::new(true).await;
+    env2.seed_local("fail_read/file.txt", b"data");
+    env2.server.add_fail_readdir_dir("fail_read");
+
+    let ep2 = env2.endpoint();
+    assert!(
+        matches!(
+            ep2.cleanup_temp_files(None).await,
+            Err(StorageError::Transient(_))
+        ),
+        "cleanup_temp_files must propagate subdir readdir StatusCode::Failure instead of returning Ok(0)"
+    );
+    env2.server.shutdown();
+}

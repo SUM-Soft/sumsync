@@ -2176,17 +2176,26 @@ impl CaseProbeOps for LocalEndpoint {
                         }
                     })?;
                 }
-                let mut file =
-                    os::open_probe_file_write_at(cur_fd.as_raw_fd(), OsStr::new(path.file_name()))
-                        .map_err(|err| {
-                            if err.raw_os_error() == Some(libc::ELOOP) {
-                                StorageError::PermissionDenied(format!(
-                                    "refusing to write through symlink probe path '{path}'"
-                                ))
-                            } else {
-                                os::map_io_error(&err, &path)
-                            }
-                        })?;
+                let mut file = os::open_temp_file_exclusive_at(
+                    cur_fd.as_raw_fd(),
+                    OsStr::new(path.file_name()),
+                )
+                .map_err(|err| {
+                    if err.kind() == ErrorKind::AlreadyExists {
+                        StorageError::PreconditionFailed {
+                            path: path.clone(),
+                            reason: format!(
+                                "probe file '{path}' already exists (exclusive no-follow create)"
+                            ),
+                        }
+                    } else if err.raw_os_error() == Some(libc::ELOOP) {
+                        StorageError::PermissionDenied(format!(
+                            "refusing to write through symlink probe path '{path}'"
+                        ))
+                    } else {
+                        os::map_io_error(&err, &path)
+                    }
+                })?;
                 file.write_all(&content)
                     .map_err(|err| os::map_io_error(&err, &path))?;
                 file.flush().map_err(|err| os::map_io_error(&err, &path))?;
@@ -2212,7 +2221,8 @@ impl CaseProbeOps for LocalEndpoint {
                     }
                 }
                 let full = os::to_extended_path(&cur.join(path.file_name()));
-                let mut file = os::open_probe_file_write_contained(&full, &guard.canonical_root)?;
+                let mut file =
+                    os::open_temp_file_exclusive_contained(&full, &guard.canonical_root, &path)?;
                 file.write_all(&content)
                     .map_err(|err| os::map_io_error(&err, full.display()))?;
                 file.flush()
@@ -2412,7 +2422,18 @@ impl CaseProbeOps for LocalEndpoint {
                         Err(err) => return Err(os::map_io_error(&err, &path)),
                     };
                 }
-                match os::unlinkat_entry(cur_fd.as_raw_fd(), OsStr::new(path.file_name()), false) {
+                let leaf = OsStr::new(path.file_name());
+                match os::fstatat_nofollow(cur_fd.as_raw_fd(), leaf) {
+                    Ok(meta) if !meta.is_file() => {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "refusing to remove non-regular probe path '{path}'"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(os::map_io_error(&err, &path)),
+                }
+                match os::unlinkat_entry(cur_fd.as_raw_fd(), leaf, false) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
                     Err(err) => Err(os::map_io_error(&err, &path)),

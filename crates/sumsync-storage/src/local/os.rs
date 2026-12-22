@@ -788,21 +788,6 @@ mod imp {
         }
     }
 
-    pub fn open_probe_file_write_at(dirfd: RawFd, name: &OsStr) -> io::Result<File> {
-        let c_name = cstr_from_os(name)?;
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `dirfd` is valid and `c_name` is NUL-terminated; mode 0o666 respects process umask.
-        let fd =
-            unsafe { libc::openat(dirfd, c_name.as_ptr(), flags, libc::c_uint::from(0o666u16)) };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: `fd` is a valid newly opened file descriptor.
-            Ok(unsafe { File::from_raw_fd(fd) })
-        }
-    }
-
     pub fn open_temp_file_exclusive_at(dirfd: RawFd, name: &OsStr) -> io::Result<File> {
         let c_name = cstr_from_os(name)?;
         let flags =
@@ -2509,52 +2494,6 @@ mod imp {
         Ok(DirContainment::Contained)
     }
 
-    /// Opens a probe file for direct write without following reparse points and verifies handle
-    /// containment via `GetFinalPathNameByHandleW`.
-    pub fn open_probe_file_write_contained(
-        path: &Path,
-        canonical_root: &Path,
-    ) -> Result<File, StorageError> {
-        use std::os::windows::io::AsRawHandle;
-
-        let ext = to_extended_path(path);
-        let root_ext = to_extended_path(canonical_root);
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&ext)
-            .map_err(|err| map_io_error(&err, ext.display()))?;
-        let final_path = query_handle_final_path(file.as_raw_handle().cast())
-            .map_err(|err| map_io_error(&err, ext.display()))?;
-        if !final_path.starts_with(&root_ext) {
-            return Err(StorageError::PermissionDenied(format!(
-                "probe file '{}' escaped canonical sync root",
-                ext.display()
-            )));
-        }
-        let meta = file
-            .metadata()
-            .map_err(|err| map_io_error(&err, ext.display()))?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            let tag = query_handle_reparse_tag(file.as_raw_handle().cast());
-            if classify_reparse_point_tag(&tag) {
-                return Err(StorageError::PermissionDenied(format!(
-                    "refusing to write through symlink/junction probe path '{}'",
-                    ext.display()
-                )));
-            }
-        }
-        if !meta.is_file() {
-            return Err(StorageError::Permanent(format!(
-                "probe path '{}' is not a regular file",
-                ext.display()
-            )));
-        }
-        Ok(file)
-    }
-
     pub fn open_temp_file_exclusive_contained(
         path: &Path,
         canonical_root: &Path,
@@ -3383,16 +3322,16 @@ pub use imp::rename_noreplace;
 #[cfg(windows)]
 pub use imp::{
     DirContainment, atomic_rename_replace, create_platform_symlink, dir_stamp,
-    exact_on_disk_basename, open_probe_file_write_contained, open_temp_file_exclusive_contained,
-    remove_empty_dir, remove_entry_non_dir, remove_temp_entry, remove_temp_entry_contained,
-    rename_noreplace, sync_dir, sync_parent_dir, verify_dir_contained,
+    exact_on_disk_basename, open_temp_file_exclusive_contained, remove_empty_dir,
+    remove_entry_non_dir, remove_temp_entry, remove_temp_entry_contained, rename_noreplace,
+    sync_dir, sync_parent_dir, verify_dir_contained,
 };
 #[cfg(unix)]
 pub use imp::{
     RootAnchor, UnixEntryMeta, fstat_fd, fstatat_nofollow, mkdirat_dir, open_dir_nofollow_at,
-    open_dir_nofollow_segments, open_probe_file_write_at, open_regular_file_readonly_at,
-    open_root_anchor, open_temp_file_exclusive_at, read_dir_fd, readlinkat_os, renameat_noreplace,
-    renameat_replace, symlinkat_entry, sync_fd, unlinkat_entry,
+    open_dir_nofollow_segments, open_regular_file_readonly_at, open_root_anchor,
+    open_temp_file_exclusive_at, read_dir_fd, readlinkat_os, renameat_noreplace, renameat_replace,
+    symlinkat_entry, sync_fd, unlinkat_entry,
 };
 pub use imp::{
     detect_root_platform_info, dir_identity, ensure_root_available_verified, entry_etag,
