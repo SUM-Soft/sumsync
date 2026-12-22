@@ -680,6 +680,7 @@ async fn i5_folder_rename_uses_zero_byte_patch_move_and_modified_descendant_bloc
                 file_id: None,
                 etag: None,
                 ctag: None,
+                expected_hash: None,
             },
             &sumsync_model::ExpectedEntryState::absent(),
         )
@@ -729,6 +730,7 @@ async fn i5_folder_rename_uses_zero_byte_patch_move_and_modified_descendant_bloc
                 file_id: None,
                 etag: None,
                 ctag: None,
+                expected_hash: None,
             },
             &sumsync_model::ExpectedEntryState::absent(),
         )
@@ -1136,6 +1138,7 @@ async fn i11_onedrive_type_conflict_replace_subtree_and_two_step_case_only_renam
                 file_id: None,
                 etag: None,
                 ctag: None,
+                expected_hash: None,
             },
             &sumsync_model::ExpectedEntryState::absent(),
         )

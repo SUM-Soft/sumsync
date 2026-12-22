@@ -219,6 +219,10 @@ pub struct ExpectedEntryState {
     pub file_id: Option<String>,
     pub etag: Option<String>,
     pub ctag: Option<String>,
+    /// Optional content-hash precondition for volatile-`file_id` (e.g. `FAT32`/`exFAT`) or
+    /// `ContentHashAlways` endpoints where same-size/same-mtime edits can escape metadata checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<ContentHash>,
 }
 
 impl ExpectedEntryState {
@@ -233,13 +237,14 @@ impl ExpectedEntryState {
             file_id: None,
             etag: None,
             ctag: None,
+            expected_hash: None,
         }
     }
 
     /// Builds a precondition snapshot from a scanned [`FileEntry`].
     ///
-    /// For [`EntryKind::Directory`], `size` and `mtime_ms` are intentionally left `None`
-    /// because creating or deleting children mutates parent directory timestamps.
+    /// For [`EntryKind::Directory`], `size`, `mtime_ms`, and `expected_hash` are intentionally left
+    /// `None` because creating or deleting children mutates parent directory timestamps.
     #[must_use]
     pub fn from_entry(entry: &FileEntry) -> Self {
         let is_dir = entry.kind == EntryKind::Directory;
@@ -251,6 +256,7 @@ impl ExpectedEntryState {
             file_id: entry.file_id.clone(),
             etag: entry.etag.clone(),
             ctag: entry.ctag.clone(),
+            expected_hash: if is_dir { None } else { entry.hash.clone() },
         }
     }
 }

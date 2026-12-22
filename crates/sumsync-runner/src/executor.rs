@@ -1416,6 +1416,7 @@ enum WorkerSuccess {
         path: RelPath,
         target: String,
         created: FileEntry,
+        verified_source: Option<Box<FileEntry>>,
     },
     Copied {
         from: Side,
@@ -1882,6 +1883,7 @@ impl WorkerEnv {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_create_symlink_io(
         &self,
         op_id: &str,
@@ -1891,7 +1893,36 @@ impl WorkerEnv {
         refreshed_target: &ExpectedEntryState,
     ) -> Result<WorkerSuccess, RunnerError> {
         self.check_lease_and_cancel()?;
+        let source_side = side.other();
+        let source_ep = self.endpoint(source_side);
         let ep = self.endpoint(side);
+
+        // Re-stat the source symlink before versioning/mutating the target so a retargeted,
+        // deleted, or replaced source symlink never commits a stale symlink or baseline (I12).
+        let source_pre = match source_ep.stat(path).await? {
+            Some(entry)
+                if entry.kind == EntryKind::Symlink
+                    && entry.symlink_target.as_deref() == Some(target) =>
+            {
+                entry
+            }
+            Some(entry) => {
+                return Ok(WorkerSuccess::SkippedConcurrent {
+                    side: source_side,
+                    reason: format!(
+                        "source symlink '{path}' changed before CreateSymlink (kind={:?}, target={:?})",
+                        entry.kind, entry.symlink_target
+                    ),
+                });
+            }
+            None => {
+                return Ok(WorkerSuccess::SkippedConcurrent {
+                    side: source_side,
+                    reason: format!("source symlink '{path}' vanished before CreateSymlink"),
+                });
+            }
+        };
+
         let mut effective_expected = refreshed_target.clone();
         let mut versioned_victim: Option<RelPath> = None;
 
@@ -1960,11 +1991,25 @@ impl WorkerEnv {
             }
         };
 
+        // Re-stat the source symlink after target creation before committing baseline so a
+        // mid-flight retarget or deletion never marks the stale target synced (I12).
+        let verified_source = match source_ep.stat(path).await? {
+            Some(post)
+                if post.kind == EntryKind::Symlink
+                    && post.symlink_target.as_deref() == Some(target)
+                    && source_stable_across_read(&source_pre, &post) =>
+            {
+                Some(Box::new(post))
+            }
+            _ => None,
+        };
+
         Ok(WorkerSuccess::CreatedSymlink {
             side,
             path: path.clone(),
             target: target.to_owned(),
             created,
+            verified_source,
         })
     }
 
@@ -2994,6 +3039,7 @@ impl ExecutionContext<'_> {
                 path,
                 target,
                 created,
+                verified_source,
             } => {
                 self.snapshot_mut(side)
                     .entries
@@ -3001,11 +3047,15 @@ impl ExecutionContext<'_> {
                 self.counters.files_copied += 1;
                 let now_ms = self.now_ms();
                 let mut mutations = Vec::new();
-                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path)
+                if let Some(other_entry) = verified_source
                     && other_entry.kind == EntryKind::Symlink
                     && other_entry.symlink_target.as_deref() == Some(target.as_str())
                 {
-                    let (left_e, right_e) = order_pair(side, &created, other_entry);
+                    let other_entry = *other_entry;
+                    self.snapshot_mut(side.other())
+                        .entries
+                        .insert(path.clone(), other_entry.clone());
+                    let (left_e, right_e) = order_pair(side, &created, &other_entry);
                     mutations.push(BaselineMutation::Upsert(build_baseline_entry(
                         &path, left_e, right_e, None, now_ms,
                     )));
@@ -3917,6 +3967,35 @@ impl ExecutionContext<'_> {
             && refreshed.etag == *orig_etag
         {
             refreshed.etag.clone_from(latest_etag);
+        }
+        // Attach expected content hash for volatile-`file_id` (e.g. FAT32/exFAT) or
+        // `ContentHashAlways` endpoints so same-size/same-mtime edits cannot escape
+        // `verify_expected_state` (issue #133, Invariant I12).
+        if refreshed.exists
+            && refreshed.kind == Some(EntryKind::File)
+            && refreshed.expected_hash.is_none()
+        {
+            if let Some(snap_hash) = self
+                .snapshot(side)
+                .entries
+                .get(path)
+                .and_then(|e| e.hash.clone())
+            {
+                refreshed.expected_hash = Some(snap_hash);
+            } else if (refreshed.file_id.is_none()
+                || self.env.compare_method == CompareMethod::ContentHashAlways)
+                && let Some(base) = self.live_baseline.get(path)
+                && let Some(ref base_hash) = base.hash
+                && self.snapshot(side).entries.get(path).is_some_and(|e| {
+                    e.kind == EntryKind::File
+                        && e.size == base.size
+                        && e.mtime_ms == base.mtime_ms_on(side)
+                        && e.file_id.as_deref() == base.file_id_on(side)
+                        && e.etag.as_deref() == base.etag_on(side)
+                })
+            {
+                refreshed.expected_hash = Some(base_hash.clone());
+            }
         }
         refreshed
     }

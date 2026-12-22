@@ -340,6 +340,7 @@ async fn multi_chunk_upload_new_and_overwrite_refreshes_expiry_per_checkpoint_an
         file_id: Some("item-existing-1".to_owned()),
         etag: Some("\"etag-v1\"".to_owned()),
         ctag: None,
+        expected_hash: None,
     };
 
     let receipt2 = endpoint
@@ -1124,6 +1125,7 @@ async fn session_create_412_409_no_unconditional_overwrite_and_chunk_size_valida
         file_id: Some("item-412".to_owned()),
         etag: Some("\"stale-etag\"".to_owned()),
         ctag: None,
+        expected_hash: None,
     };
     let err_412 = endpoint
         .write_stream(

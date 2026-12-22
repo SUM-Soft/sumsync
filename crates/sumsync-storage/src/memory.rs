@@ -86,6 +86,13 @@ impl Node {
         }
     }
 
+    fn file_data(&self) -> Option<&[u8]> {
+        match self {
+            Self::File(f) => Some(f.data.as_ref()),
+            Self::Directory(_) | Self::Symlink(_) => None,
+        }
+    }
+
     fn to_file_entry(&self, path: RelPath, emit_file_ids: bool) -> FileEntry {
         let filter_id = |id: &Option<String>| {
             if emit_file_ids { id.clone() } else { None }
@@ -1404,12 +1411,14 @@ impl MemoryEndpoint {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn verify_expected_state(
         &self,
         path: &RelPath,
         expected: &ExpectedEntryState,
         actual: Option<&FileEntry>,
         case_collision_exists: bool,
+        actual_data: Option<&[u8]>,
     ) -> Result<(), StorageError> {
         if !expected.exists {
             if let Some(existing) = actual {
@@ -1499,6 +1508,38 @@ impl MemoryEndpoint {
                 path: path.clone(),
                 reason: format!("expected ctag '{expected_ctag}', found {:?}", actual.ctag),
             });
+        }
+
+        if let Some(ref expected_hash) = expected.expected_hash
+            && actual.kind == EntryKind::File
+        {
+            if let Some(ref live_hash) = actual.hash {
+                if live_hash != expected_hash {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "expected content hash {}, found {}",
+                            expected_hash.value, live_hash.value
+                        ),
+                    });
+                }
+            } else if let Some(bytes) = actual_data
+                && self
+                    .capabilities
+                    .supported_hashes
+                    .contains(&expected_hash.alg)
+            {
+                let live_hash = compute_bytes_hash(bytes, expected_hash.alg);
+                if live_hash != *expected_hash {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "expected content hash {}, found {}",
+                            expected_hash.value, live_hash.value
+                        ),
+                    });
+                }
+            }
         }
 
         Ok(())
@@ -1894,7 +1935,22 @@ impl StorageEndpoint for MemoryEndpoint {
             }
 
             if let Some(exp) = expected_target {
-                self.verify_expected_state(path, exp, existing_entry.as_ref(), case_collision)?;
+                let actual_data = existing_raw
+                    .as_deref()
+                    .and_then(|raw| {
+                        get_dir_by_raw_path(&guard.root, &parent_raw)
+                            .ok()?
+                            .children
+                            .get(raw)
+                    })
+                    .and_then(Node::file_data);
+                self.verify_expected_state(
+                    path,
+                    exp,
+                    existing_entry.as_ref(),
+                    case_collision,
+                    actual_data,
+                )?;
             } else if existing_raw.is_none()
                 && !self.capabilities.is_case_sensitive()
                 && case_collision
@@ -2295,9 +2351,22 @@ impl StorageEndpoint for MemoryEndpoint {
             }
 
             if let Some(exp) = expected_target {
-                if let Err(err) =
-                    self.verify_expected_state(path, exp, existing_entry.as_ref(), case_collision)
-                {
+                let actual_data = existing_raw
+                    .as_deref()
+                    .and_then(|raw| {
+                        get_dir_by_raw_path(&guard.root, &final_parent_raw)
+                            .ok()?
+                            .children
+                            .get(raw)
+                    })
+                    .and_then(Node::file_data);
+                if let Err(err) = self.verify_expected_state(
+                    path,
+                    exp,
+                    existing_entry.as_ref(),
+                    case_collision,
+                    actual_data,
+                ) {
                     cleanup_staged(&mut guard, Some(&final_parent_raw));
                     return Err(err);
                 }
@@ -2595,11 +2664,21 @@ impl StorageEndpoint for MemoryEndpoint {
             });
         }
 
+        let existing_data = existing_raw
+            .as_deref()
+            .and_then(|raw| {
+                get_dir_by_raw_path(&guard.root, &parent_raw)
+                    .ok()?
+                    .children
+                    .get(raw)
+            })
+            .and_then(Node::file_data);
         self.verify_expected_state(
             path,
             expected_target,
             existing_entry.as_ref(),
             case_collision,
+            existing_data,
         )?;
 
         let target_raw = existing_raw.unwrap_or_else(|| path.file_name().to_owned());
@@ -2703,7 +2782,11 @@ impl StorageEndpoint for MemoryEndpoint {
             }
             None => None,
         };
-        self.verify_expected_state(from, expected_source, src_entry.as_ref(), false)?;
+        let src_data = src_raw
+            .as_deref()
+            .and_then(|segs| get_node_by_raw_path(&guard.root, segs).ok())
+            .and_then(Node::file_data);
+        self.verify_expected_state(from, expected_source, src_entry.as_ref(), false, src_data)?;
 
         let Some(src_raw) = src_raw else {
             return Err(StorageError::PreconditionFailed {
@@ -2780,11 +2863,21 @@ impl StorageEndpoint for MemoryEndpoint {
             )
         };
 
+        let dst_data = dst_existing_raw
+            .as_deref()
+            .and_then(|raw| {
+                get_dir_by_raw_path(&guard.root, &dst_parent_raw)
+                    .ok()?
+                    .children
+                    .get(raw)
+            })
+            .and_then(Node::file_data);
         self.verify_expected_state(
             to,
             expected_target,
             dst_existing_entry.as_ref(),
             dst_case_collision,
+            dst_data,
         )?;
 
         if let Some(ref dst_existing) = dst_existing_entry
@@ -2920,7 +3013,11 @@ impl StorageEndpoint for MemoryEndpoint {
             None => None,
         };
 
-        self.verify_expected_state(path, expected, actual_entry.as_ref(), false)?;
+        let actual_data = raw_segs
+            .as_deref()
+            .and_then(|segs| get_node_by_raw_path(&guard.root, segs).ok())
+            .and_then(Node::file_data);
+        self.verify_expected_state(path, expected, actual_entry.as_ref(), false, actual_data)?;
 
         let Some(raw_segs) = raw_segs else {
             // `expected.exists == false` and entry is already absent: idempotent success.

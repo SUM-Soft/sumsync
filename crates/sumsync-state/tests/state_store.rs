@@ -113,6 +113,7 @@ fn copy_journal_entry(
             file_id: Some("left-1".to_owned()),
             etag: None,
             ctag: None,
+            expected_hash: None,
         }),
         target_pre_state: Some(ExpectedEntryState::absent()),
         expected_size: Some(4096),

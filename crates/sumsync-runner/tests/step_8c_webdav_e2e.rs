@@ -337,6 +337,7 @@ async fn i4_non_atomic_webdav_blocks_overwrite_without_versioning_and_recovers_c
             file_id: None,
             etag: v1_etag,
             ctag: None,
+            expected_hash: None,
         };
         let v2_bytes = b"v2-updated";
         guard
@@ -497,6 +498,7 @@ async fn i4_case_c_webdav_restores_and_converges_after_60s_mtime_and_etag_shift(
             file_id: None,
             etag: Some("\"stale-pre-restore-etag\"".to_owned()),
             ctag: None,
+            expected_hash: None,
         };
         base.right_mtime_ms -= 60_000;
         base.right_etag = Some("\"stale-pre-restore-etag\"".to_owned());
@@ -631,6 +633,7 @@ async fn i2_case_c_webdav_tampered_backup_refuses_baseline_refresh_and_flags_con
             file_id: None,
             etag: Some("\"stale-pre-restore-etag\"".to_owned()),
             ctag: None,
+            expected_hash: None,
         };
         base.right_mtime_ms = backdated_mtime_ms;
         base.right_etag = Some("\"stale-pre-restore-etag\"".to_owned());

@@ -243,23 +243,12 @@ where
         }
         if bucket_ts_ms < cutoff_ms {
             check_active()?;
-            let bucket_path = LocalEndpoint::to_extended_path(&entry.path());
-            let bucket_meta = match fs::symlink_metadata(&bucket_path) {
-                Ok(m) => m,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            match LocalEndpoint::remove_dir_tree_nofollow(&canonical_root, &nfc_folder, name_str) {
+                Ok(true) => pruned += 1,
+                Ok(false) => {}
                 Err(source) => {
-                    return Err(RunnerError::Io {
-                        path: bucket_path,
-                        source,
-                    });
+                    return Err(RunnerError::Storage(source));
                 }
-            };
-            if bucket_meta.is_dir() && !is_symlink_or_reparse(&bucket_meta) {
-                fs::remove_dir_all(&bucket_path).map_err(|source| RunnerError::Io {
-                    path: bucket_path,
-                    source,
-                })?;
-                pruned += 1;
             }
         }
     }
