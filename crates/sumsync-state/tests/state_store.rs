@@ -2662,3 +2662,110 @@ fn clear_stale_lease_respects_expiry_and_preserves_fencing_token() {
     assert!(row2.owner_id.is_none());
     assert_eq!(row2.fencing_token, 2);
 }
+
+#[test]
+fn sqlite_busy_timeout_exhaustion_readonly_and_raw_corruption_fail_closed() {
+    struct RestoreWritable(std::path::PathBuf);
+    impl Drop for RestoreWritable {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+            }
+            #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
+            if let Ok(meta) = std::fs::metadata(&self.0) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, perms);
+            }
+        }
+    }
+
+    let tmp = TempDir::new("sqlite-faults");
+    let db_path = tmp.path.join("state.db");
+    let mut store = StateStore::open(&db_path).unwrap();
+    let job = store.create_job(&sample_job("job-fault", "Fault")).unwrap();
+
+    // 1. SQLITE_BUSY timeout exhaustion directly through `StateStore` APIs:
+    //    hold an EXCLUSIVE write transaction on another connection until `PRAGMA busy_timeout`
+    //    (5 000 ms) expires and `store.create_job(...)` returns `StateError::Sqlite(DatabaseBusy)`.
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let busy_err = store
+        .create_job(&sample_job("job-blocked", "Blocked"))
+        .unwrap_err();
+    assert!(
+        matches!(
+            busy_err,
+            StateError::Sqlite(rusqlite::Error::SqliteFailure(ref f, _))
+                if f.code == rusqlite::ErrorCode::DatabaseBusy
+        ),
+        "expected StateError::Sqlite(DatabaseBusy) from StateStore under exclusive lock, got {busy_err:?}"
+    );
+    blocker.execute_batch("ROLLBACK;").unwrap();
+    drop(blocker);
+
+    // 2. Read-only DB file exercised through `StateStore`: mark the DB file read-only (and close
+    //    the writer connection first so SQLite opens fresh against the read-only file).
+    drop(store);
+    let writable_guard = RestoreWritable(db_path.clone());
+    let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&db_path, perms).unwrap();
+    let ro_outcome = StateStore::open(&db_path).and_then(|mut s| {
+        s.create_job(&sample_job("job-ro", "ReadOnly"))?;
+        Ok(())
+    });
+    // Running as root on Unix bypasses chmod 0444 via CAP_DAC_OVERRIDE.
+    #[cfg(unix)]
+    let skip_ro = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.trim() == "0");
+    #[cfg(not(unix))]
+    let skip_ro = false;
+    if !skip_ro {
+        let ro_err = ro_outcome.expect_err("read-only DB must fail StateStore open/write");
+        assert!(
+            matches!(ro_err, StateError::Sqlite(_)),
+            "expected StateError::Sqlite on read-only DB, got {ro_err:?}"
+        );
+    }
+    drop(writable_guard);
+    let store = StateStore::open(&db_path).unwrap();
+
+    // 3. Raw DB corruption (`SQLITE_CORRUPT` / `SQLITE_NOTADB`): overwrite header with garbage.
+    let corrupt_path = tmp.path.join("corrupt.db");
+    std::fs::write(
+        &corrupt_path,
+        b"not-a-sqlite-database-file-corrupt-header!!",
+    )
+    .unwrap();
+    let corrupt_err = StateStore::open(&corrupt_path).unwrap_err();
+    assert!(
+        matches!(corrupt_err, StateError::Sqlite(_)),
+        "corrupt database must fail closed with StateError::Sqlite, got {corrupt_err:?}"
+    );
+
+    // 4. Corrupt `baseline_entries` row (invalid JSON / unknown enum value) fails closed.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO baseline_entries (job_id, rel_path, kind, size_bytes, left_mtime_ms, right_mtime_ms, hash_alg, hash_value, synced_at_ms)
+             VALUES (?1, 'bad.txt', 'file', 10, 0, 0, 'invalid_alg', 'deadbeef', 1000)",
+            [&job.job_id],
+        )
+        .unwrap();
+    }
+    let bad_base_err = store.load_baseline(&job.job_id).unwrap_err();
+    assert!(
+        matches!(bad_base_err, StateError::CorruptData(_)),
+        "corrupt baseline_entries row must fail closed with CorruptData, got {bad_base_err:?}"
+    );
+}

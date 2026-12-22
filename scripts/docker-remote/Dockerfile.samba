@@ -4,8 +4,8 @@ RUN apk add --no-cache samba \
     && addgroup -g 1000 syncuser \
     && adduser -D -u 1000 -G syncuser -s /sbin/nologin syncuser \
     && printf '%s\n%s\n' 'SumSyncSmbTestPass1!' 'SumSyncSmbTestPass1!' | smbpasswd -s -a syncuser \
-    && mkdir -p /shares/cs/barrier/unreadable /shares/ci /run/samba /var/log/samba /var/lib/samba/private \
-    && chown -R syncuser:syncuser /shares/cs /shares/ci \
+    && mkdir -p /shares/cs/barrier/unreadable /shares/ci /shares/enc /run/samba /var/log/samba /var/lib/samba/private \
+    && chown -R syncuser:syncuser /shares/cs /shares/ci /shares/enc \
     && chown root:root /shares/cs/barrier/unreadable \
     && chmod 0700 /shares/cs/barrier/unreadable
 

@@ -870,3 +870,210 @@ impl Drop for SessionGuard {
         // reclaims the socket and the remote server reaps the session.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KnownHostsPolicy;
+    use crate::mock::TestSftpServer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn map_sftp_error_and_transport_classification() {
+        assert!(matches!(
+            map_sftp_error(&SftpError::Timeout),
+            StorageError::Transient(_)
+        ));
+        assert!(sftp_error_is_transport(&SftpError::Timeout));
+        assert!(sftp_error_is_transport(&SftpError::IO("reset".to_owned())));
+        assert!(sftp_error_is_transport(&SftpError::UnexpectedPacket));
+        assert!(sftp_error_is_transport(&SftpError::UnexpectedBehavior(
+            "bad".to_owned()
+        )));
+        assert!(!sftp_error_is_transport(&SftpError::Limited(
+            "too big".to_owned()
+        )));
+        assert!(matches!(
+            map_sftp_error(&SftpError::Limited("too big".to_owned())),
+            StorageError::Permanent(_)
+        ));
+        for code in [StatusCode::NoConnection, StatusCode::ConnectionLost] {
+            let err = SftpError::Status(russh_sftp::protocol::Status {
+                id: 1,
+                status_code: code,
+                error_message: "lost".to_owned(),
+                language_tag: "en-US".to_owned(),
+            });
+            assert!(matches!(map_sftp_error(&err), StorageError::Transient(_)));
+            assert!(sftp_error_is_transport(&err));
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_agent_empty_identities_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "sumsync_agent_empty_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let server = TestSftpServer::start(root.clone(), true)
+            .await
+            .expect("start mock SFTP server");
+
+        let client_cfg = Arc::new(russh::client::Config::default());
+        let kh_path = root.join("known_hosts");
+        std::fs::write(
+            &kh_path,
+            format!(
+                "[127.0.0.1]:{} {}\n",
+                server.port(),
+                server.host_key_public_openssh().trim()
+            ),
+        )
+        .expect("write known_hosts");
+        let verifier = KnownHostsVerifier::new(kh_path, KnownHostsPolicy::Strict);
+        let mut handle = russh::client::connect(
+            client_cfg,
+            ("127.0.0.1", server.port()),
+            SftpClientHandler {
+                verifier,
+                host: "127.0.0.1".to_owned(),
+                port: server.port(),
+            },
+        )
+        .await
+        .expect("connect SSH");
+
+        // Minimal in-process SSH agent responder returning SSH_AGENT_IDENTITIES_ANSWER (type 12)
+        // with count = 0.
+        let (client_stream, mut server_stream) = tokio::io::duplex(256);
+        let agent_task = tokio::spawn(async move {
+            let mut len_buf = [0u8; 4];
+            if server_stream.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req = vec![0u8; len];
+                let _ = server_stream.read_exact(&mut req).await;
+                // Response: length=5, msg_type=12 (SSH_AGENT_IDENTITIES_ANSWER), nkeys=0
+                let resp: [u8; 9] = [0, 0, 0, 5, 12, 0, 0, 0, 0];
+                let _ = server_stream.write_all(&resp).await;
+                let _ = server_stream.flush().await;
+            }
+        });
+
+        let spec = SessionSpec {
+            host: "127.0.0.1".to_owned(),
+            port: server.port(),
+            username: "testuser".to_owned(),
+            auth_method: SftpAuthMethod::SshAgent,
+            private_key_path: None,
+            known_hosts: KnownHostsVerifier::new(
+                root.join("known_hosts"),
+                KnownHostsPolicy::Strict,
+            ),
+            secret_store: Arc::new(sumsync_storage::MemorySecretStore::new()),
+            password_secret_key: "unused".to_owned(),
+            passphrase_secret_key: "unused".to_owned(),
+            connect_timeout: Duration::from_secs(5),
+            sftp_config: russh_sftp::client::Config::default(),
+        };
+        let agent = AgentClient::connect(client_stream);
+        let err = authenticate_with_agent(&mut handle, &spec, agent)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::PermissionDenied(ref msg) if msg.contains("no identities")),
+            "expected PermissionDenied for empty SSH agent, got {err:?}"
+        );
+
+        let _ = agent_task.await;
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ssh_agent_unreachable_and_broken_transport_fail_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "sumsync_agent_unreach_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let server = TestSftpServer::start(root.clone(), true)
+            .await
+            .expect("start mock SFTP server");
+
+        let client_cfg = Arc::new(russh::client::Config::default());
+        let kh_path = root.join("known_hosts");
+        std::fs::write(
+            &kh_path,
+            format!(
+                "[127.0.0.1]:{} {}\n",
+                server.port(),
+                server.host_key_public_openssh().trim()
+            ),
+        )
+        .expect("write known_hosts");
+        let verifier = KnownHostsVerifier::new(kh_path.clone(), KnownHostsPolicy::Strict);
+        let mut handle = russh::client::connect(
+            client_cfg,
+            ("127.0.0.1", server.port()),
+            SftpClientHandler {
+                verifier,
+                host: "127.0.0.1".to_owned(),
+                port: server.port(),
+            },
+        )
+        .await
+        .expect("connect SSH");
+
+        let spec = SessionSpec {
+            host: "127.0.0.1".to_owned(),
+            port: server.port(),
+            username: "testuser".to_owned(),
+            auth_method: SftpAuthMethod::SshAgent,
+            private_key_path: None,
+            known_hosts: KnownHostsVerifier::new(kh_path, KnownHostsPolicy::Strict),
+            secret_store: Arc::new(sumsync_storage::MemorySecretStore::new()),
+            password_secret_key: "unused".to_owned(),
+            passphrase_secret_key: "unused".to_owned(),
+            connect_timeout: Duration::from_secs(5),
+            sftp_config: russh_sftp::client::Config::default(),
+        };
+
+        // 1. Closed / broken SSH agent stream fails closed with PermissionDenied.
+        let (client_stream, server_stream) = tokio::io::duplex(64);
+        drop(server_stream);
+        let agent = AgentClient::connect(client_stream);
+        let err = authenticate_with_agent(&mut handle, &spec, agent)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::PermissionDenied(ref msg) if msg.contains("identity request failed")),
+            "expected PermissionDenied for broken SSH agent transport, got {err:?}"
+        );
+
+        // 2. Unreachable agent socket via authenticate_agent fails closed on Unix/Windows
+        //    (when no live SSH agent is bound on this host).
+        #[cfg(unix)]
+        {
+            let missing_sock = root.join("nonexistent-agent.sock");
+            // SAFETY: single test-scoped env var check on a nonexistent path isn't needed if we
+            // test `AgentClient::connect_uds` directly, avoiding mutating process env in parallel tests.
+            let uds_err = AgentClient::connect_uds(&missing_sock).await;
+            assert!(uds_err.is_err(), "nonexistent agent socket must fail");
+        }
+        #[cfg(windows)]
+        {
+            let missing_pipe =
+                format!(r"\\.\pipe\sumsync-nonexistent-agent-{}", std::process::id());
+            let pipe_err = AgentClient::connect_named_pipe(&missing_pipe).await;
+            assert!(pipe_err.is_err(), "nonexistent agent named pipe must fail");
+        }
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

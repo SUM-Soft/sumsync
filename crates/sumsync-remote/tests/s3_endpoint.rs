@@ -1219,6 +1219,167 @@ async fn post_write_etag_mismatch_and_mid_stream_416_fail_closed() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_multipart_uploads_to_same_key_enforce_if_none_match_and_clean_up() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep1 = Arc::new(make_endpoint(&srv, "s3-cmp-1", "AKIA", "secret", None).await);
+    let ep2 = Arc::new(make_endpoint(&srv, "s3-cmp-2", "AKIA", "secret", None).await);
+
+    let size = (sumsync_remote::s3::S3_MULTIPART_PART_SIZE + 64 * 1024) as u64;
+    let payload_a = vec![0xAAu8; usize::try_from(size).unwrap()];
+    let payload_b = vec![0xBBu8; usize::try_from(size).unwrap()];
+    let path = rel("race-multipart.bin");
+
+    let e1 = Arc::clone(&ep1);
+    let e2 = Arc::clone(&ep2);
+    let p1 = path.clone();
+    let p2 = path.clone();
+    let (r1, r2) = tokio::join!(
+        async move {
+            e1.write_stream(
+                "op-a",
+                &p1,
+                size,
+                0,
+                reader_of(&payload_a),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+        },
+        async move {
+            e2.write_stream(
+                "op-b",
+                &p2,
+                size,
+                0,
+                reader_of(&payload_b),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+        }
+    );
+
+    // Exactly one writer wins `If-None-Match: *`; the loser fails with PreconditionFailed.
+    let (wins, losses) = match (&r1, &r2) {
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => (err, 1),
+        other => panic!("expected exactly one winner and one PreconditionFailed, got {other:?}"),
+    };
+    assert_eq!(losses, 1);
+    assert!(
+        matches!(wins, StorageError::PreconditionFailed { .. }),
+        "loser must fail with PreconditionFailed, got {wins:?}"
+    );
+    assert_eq!(srv.active_multipart_uploads().await, 0);
+    let stored = srv.read_object("race-multipart.bin").await.unwrap();
+    assert_eq!(stored.len(), usize::try_from(size).unwrap());
+    assert!(
+        stored.iter().all(|&b| b == 0xAA) || stored.iter().all(|&b| b == 0xBB),
+        "stored object must contain an uncorrupted winning payload"
+    );
+}
+
+#[tokio::test]
+async fn dropped_multipart_upload_future_does_not_commit_partial_object() {
+    struct StallAfterFirstChunk {
+        sent: usize,
+        limit: usize,
+    }
+    impl tokio::io::AsyncRead for StallAfterFirstChunk {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.sent >= self.limit {
+                return std::task::Poll::Pending;
+            }
+            let take = buf.remaining().min(self.limit - self.sent).min(64 * 1024);
+            let zeros = vec![0x33u8; take];
+            buf.put_slice(&zeros);
+            self.sent += take;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-drop-mp", "AKIA", "secret", None).await;
+    let size = (sumsync_remote::s3::S3_MULTIPART_PART_SIZE + 128 * 1024) as u64;
+
+    let stalled_reader: BoxAsyncRead = Box::pin(StallAfterFirstChunk {
+        sent: 0,
+        limit: sumsync_remote::s3::S3_MULTIPART_PART_SIZE + 1024,
+    });
+    let res = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        ep.write_stream(
+            "op-drop-fut",
+            &rel("aborted.bin"),
+            size,
+            0,
+            stalled_reader,
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        ),
+    )
+    .await;
+    assert!(res.is_err(), "future should time out and be dropped");
+    assert!(
+        srv.read_object("aborted.bin").await.is_none(),
+        "dropped multipart upload must never commit a partial object"
+    );
+    // Give any spawned abort task a brief moment to settle if used.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(srv.complete_count().await, 0);
+}
+
+#[tokio::test]
+async fn list_objects_v2_duplicate_boundary_key_and_mid_page_error() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    for i in 0..5 {
+        srv.seed_object(&format!("item-{i}.txt"), b"data").await;
+    }
+    srv.set_list_page_size(Some(2)).await;
+    srv.set_duplicate_list_boundary_key(true).await;
+
+    let ep = make_endpoint(&srv, "s3-dup-page", "AKIA", "secret", None).await;
+    let scan_res = ep.scan(None).await;
+    match scan_res {
+        Ok(ScanResult::Full { snapshot, .. }) => {
+            // If deduplicated, all 5 unique keys must be present cleanly (no duplicate corruption).
+            assert_eq!(snapshot.entries.len(), 5);
+        }
+        Err(err) => {
+            // Failing closed on duplicate key across pages is also valid safe behavior.
+            assert!(
+                matches!(err, StorageError::Transient(_) | StorageError::Permanent(_)),
+                "unexpected error for duplicate boundary key: {err:?}"
+            );
+        }
+        Ok(ScanResult::Delta { .. }) => panic!("expected Full scan"),
+    }
+
+    // Mid-page HTTP 500 on page 2 MUST fail closed (never return partial page-1 snapshot).
+    srv.set_duplicate_list_boundary_key(false).await;
+    srv.fail_list_page(srv.list_page_count().await + 2, 500)
+        .await;
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient on page-2 ListObjectsV2 500, got {err:?}"
+    );
+}
+
 proptest::proptest! {
     #[test]
     fn prop_s3_multipart_part_size_stays_within_10000_parts(size in 0u64..=(5u64 * 1024 * 1024 * 1024 * 1024)) {

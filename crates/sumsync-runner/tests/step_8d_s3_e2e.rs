@@ -1254,3 +1254,568 @@ async fn s3_move_case_a_recovery_after_clock_advance() {
     .expect("replan");
     assert_eq!(replan.diff_plan.actions, [] as [Action; 0]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn s3_complete_multipart_lost_response_reconciles_case_a_without_reupload() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let local = TempDir::new("mp-lost-local");
+    let state = TempDir::new("mp-lost-state");
+    let big_size = S3_MULTIPART_PART_SIZE + 128 * 1024;
+    let payload = vec![0x6Bu8; big_size];
+    fs::write(local.join("big-lost.bin"), &payload).unwrap();
+
+    let (store, job) = open_job(
+        &state,
+        local.path(),
+        "s3-mp-lost",
+        job_config(VersioningPolicy::default()),
+    );
+    let left = build_local_ep(local.path(), &job);
+    let right1: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, "s3-mp-lost", &job.job_id).await;
+
+    // CompleteMultipartUpload commits the object on S3, then drops the TCP connection!
+    srv.arm_drop_after_complete().await;
+    let r1 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        right1,
+        sync_opts(1),
+    )
+    .await
+    .expect("sync returns outcome after lost CompleteMultipartUpload response");
+    assert_eq!(r1.actions_failed, 1);
+    assert_eq!(srv.complete_count().await, 1);
+    assert_eq!(
+        srv.read_object("big-lost.bin").await.map(|b| b.len()),
+        Some(big_size),
+        "object must already be committed on S3 after dropped CompleteMultipartUpload reply"
+    );
+
+    // Run 2 uses a BRAND-NEW unprobed S3Endpoint (real restart) -> reconciles Case A without
+    // re-uploading the multipart object!
+    let right2: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, "s3-mp-lost", &job.job_id).await;
+    let r2 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right2),
+        sync_opts(1),
+    )
+    .await
+    .expect("recovery sync succeeds");
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert_eq!(
+        srv.complete_count().await,
+        1,
+        "Case A reconciliation must recognize the committed multipart object without re-uploading"
+    );
+    assert_eq!(r2.run.counters.conflicts_count, 0);
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .get_baseline_entry(&job.job_id, &rel("big-lost.bin"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn s3_i3_fresh_endpoint_i5_i7_i8_empty_i10_i11_i12() {
+    use sumsync_model::{PlanIssueKind, SafetyViolation};
+
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let local = TempDir::new("s3_mat_local");
+    let state = TempDir::new("s3_mat_state");
+    fs::write(local.join("alpha.txt"), b"alpha-v1").unwrap();
+    fs::create_dir_all(local.join("dir")).unwrap();
+    fs::write(local.join("dir/a.txt"), b"dir-a").unwrap();
+
+    let (store, job) = open_job(
+        &state,
+        local.path(),
+        "s3-mat",
+        job_config(VersioningPolicy::default()),
+    );
+    let left = build_local_ep(local.path(), &job);
+    let right1: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, "s3-mat", &job.job_id).await;
+    let out1 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        right1,
+        sync_opts(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out1.run.status, RunStatus::Completed);
+
+    // Fresh unprobed S3Endpoint cleans orphan temp file (I3/I4 real restart).
+    let job8 = sumsync_storage::job_prefix(&job.job_id);
+    let orphan = format!(".sumsync.tmp.{job8}.restart");
+    srv.seed_object(&orphan, b"orphan").await;
+    let right2: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, "s3-mat", &job.job_id).await;
+    let out2 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right2),
+        sync_opts(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.run.status, RunStatus::Completed);
+    assert!(srv.read_object(&orphan).await.is_none());
+
+    // I5: file rename + clean folder rename + modified-descendant veto.
+    fs::rename(local.join("alpha.txt"), local.join("alpha2.txt")).unwrap();
+    fs::rename(local.join("dir"), local.join("dir2")).unwrap();
+    let out_i5 = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right2),
+        sync_opts(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_i5.run.status, RunStatus::Completed);
+    assert!(srv.read_object("alpha.txt").await.is_none());
+    assert_eq!(
+        srv.read_object("alpha2.txt").await.as_deref(),
+        Some(&b"alpha-v1"[..])
+    );
+    assert_eq!(
+        srv.read_object("dir2/a.txt").await.as_deref(),
+        Some(&b"dir-a"[..])
+    );
+    // Modified-descendant veto.
+    fs::rename(local.join("dir2"), local.join("dir3")).unwrap();
+    srv.seed_object("dir2/a.txt", b"s3-modified-desc").await;
+    sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&right2),
+        sync_opts(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        srv.read_object("dir2/a.txt").await.as_deref(),
+        Some(&b"s3-modified-desc"[..]),
+        "I5 veto: modified descendant on S3 must survive folder rename on Left"
+    );
+
+    // I7: ContentHashAlways -> PlanIssueKind::HashUnavailable + .500s mtime quantization stability.
+    let mut i7_cfg = job_config(VersioningPolicy::default());
+    i7_cfg.compare_method = CompareMethod::ContentHashAlways;
+    let i7_state = TempDir::new("s3_i7_state");
+    let (_i7_store, i7_job) = open_job(&i7_state, local.path(), "s3-mat", i7_cfg);
+    let i7_plan = plan_job_with_endpoints(
+        &StateStore::open(i7_state.join("state.db")).unwrap(),
+        &i7_job,
+        left.as_ref(),
+        right2.as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        i7_plan
+            .diff_plan
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, PlanIssueKind::HashUnavailable { .. })),
+        "I7 violation: expected PlanIssueKind::HashUnavailable under ContentHashAlways on S3, got {:?}",
+        i7_plan.diff_plan.issues
+    );
+
+    let sub_local = TempDir::new("s3_i7_sub_local");
+    let sub_state = TempDir::new("s3_i7_sub_state");
+    let sub_file = sub_local.join("subsec.txt");
+    fs::write(&sub_file, b"subsec-s3").unwrap();
+    let sub_t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_333_500);
+    fs::File::options()
+        .write(true)
+        .open(&sub_file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(sub_t))
+        .unwrap();
+    let (sub_store, sub_job) = open_job(
+        &sub_state,
+        sub_local.path(),
+        "s3-sub",
+        job_config(VersioningPolicy::default()),
+    );
+    let sub_left = build_local_ep(sub_local.path(), &sub_job);
+    let sub_right: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&srv, "s3-sub", &sub_job.job_id).await;
+    sub_right.probe_root().await.unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&sub_store),
+        &sub_job,
+        Arc::clone(&sub_left),
+        Arc::clone(&sub_right),
+        sync_opts(2),
+    )
+    .await
+    .unwrap();
+    let sub_replan = plan_job_with_endpoints(
+        &StateStore::open(sub_state.join("state.db")).unwrap(),
+        &sub_job,
+        sub_left.as_ref(),
+        sub_right.as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        sub_replan.diff_plan.actions.is_empty(),
+        "I7 violation: expected 0 re-plan actions with .500s local mtime on S3, got {:?}",
+        sub_replan.diff_plan.actions
+    );
+
+    // I8: reachable-but-empty S3 bucket triggers PossibleUnmountedRoot.
+    let empty_srv = TestS3Server::start(MockS3Config::default()).await;
+    let empty_s3: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&empty_srv, "s3-empty", &job.job_id).await;
+    let mut i8_job = job.clone();
+    i8_job.config.safety.block_if_root_empty = true;
+    store
+        .lock()
+        .unwrap()
+        .update_job(
+            &i8_job.job_id,
+            &i8_job.name,
+            &i8_job.config,
+            &i8_job.left_endpoint_json,
+            &i8_job.right_endpoint_json,
+            now_ms(),
+        )
+        .unwrap();
+    let i8_err = sync_job_with_endpoints(
+        Arc::clone(&store),
+        &i8_job,
+        Arc::clone(&left),
+        empty_s3,
+        sync_opts(1),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            i8_err,
+            sumsync_runner::RunnerError::SafetyBlocked { ref violations, .. }
+                if violations.iter().any(|v| matches!(v, SafetyViolation::PossibleUnmountedRoot { .. }))
+        ),
+        "I8 violation: expected PossibleUnmountedRoot on empty S3 bucket, got {i8_err:?}"
+    );
+    assert!(local.join("alpha2.txt").exists());
+
+    // I10a (parent delete vs child create) & I10b (forbidden prefix barrier).
+    let i10_local = TempDir::new("s3_i10_local");
+    let i10_state = TempDir::new("s3_i10_state");
+    let i10_srv = TestS3Server::start(MockS3Config::default()).await;
+    fs::create_dir_all(i10_local.join("parent")).unwrap();
+    fs::write(i10_local.join("parent/orig.txt"), b"orig").unwrap();
+    let (i10_store, i10_job) = open_job(
+        &i10_state,
+        i10_local.path(),
+        "s3-i10",
+        job_config(VersioningPolicy::default()),
+    );
+    let i10_left = build_local_ep(i10_local.path(), &i10_job);
+    let i10_right: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&i10_srv, "s3-i10", &i10_job.job_id).await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    fs::remove_dir_all(i10_local.join("parent")).unwrap();
+    i10_srv
+        .seed_object("parent/child.txt", b"s3-child-keep")
+        .await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i10_srv.read_object("parent/child.txt").await.as_deref(),
+        Some(&b"s3-child-keep"[..]),
+        "I10a violation: child created on S3 must survive parent delete on Left"
+    );
+    // I10b: forbidden S3 prefix rejects key-level mutations with 403 AccessDenied while leaving
+    // existing objects and local baseline files untouched. (S3 uses flat bucket-level ListObjectsV2.)
+    i10_srv.seed_object("secret/keep.txt", b"s3-secret").await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    i10_srv.forbid_prefix("secret/").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    fs::write(i10_local.join("secret/keep.txt"), b"updated-denied").unwrap();
+    let i10b_out = sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    assert!(
+        i10b_out.actions_failed >= 1,
+        "I10b violation: expected AccessDenied failure writing to forbidden S3 prefix"
+    );
+    assert!(i10_local.join("secret/keep.txt").exists());
+    assert_eq!(
+        i10_srv.read_object("secret/keep.txt").await.as_deref(),
+        Some(&b"s3-secret"[..]),
+        "I10b violation: forbidden S3 object must remain untouched"
+    );
+
+    // I11: File -> Dir + NFC collision on S3.
+    let i11_srv = TestS3Server::start(MockS3Config::default()).await;
+    let i11_local = TempDir::new("s3_i11_mat_local");
+    let i11_state = TempDir::new("s3_i11_mat_state");
+    fs::write(i11_local.join("node"), b"file-v1").unwrap();
+    let (i11_store, i11_job) = open_job(
+        &i11_state,
+        i11_local.path(),
+        "s3-i11-mat",
+        job_config(VersioningPolicy::default()),
+    );
+    let i11_left = build_local_ep(i11_local.path(), &i11_job);
+    let i11_right: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&i11_srv, "s3-i11-mat", &i11_job.job_id).await;
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    fs::remove_file(i11_local.join("node")).unwrap();
+    fs::create_dir_all(i11_local.join("node")).unwrap();
+    fs::write(i11_local.join("node/leaf.txt"), b"dir-v2").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i11_srv.read_object("node/leaf.txt").await.as_deref(),
+        Some(&b"dir-v2"[..])
+    );
+    i11_srv.seed_object("Caf\u{00E9}.txt", b"nfc").await;
+    i11_srv.seed_object("Cafe\u{0301}.txt", b"nfd").await;
+    let nfc_out = sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(1),
+    )
+    .await
+    .unwrap();
+    assert!(
+        nfc_out
+            .plan
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, PlanIssueKind::NormalizationCollision { .. })),
+        "I11 violation: expected NormalizationCollision on S3, got {:?}",
+        nfc_out.plan.issues
+    );
+
+    // I12b: Split-brain lease usurpation DURING sync_job_with_endpoints aborts with
+    // RunnerError::LeaseLost and leaves zero remote mutations on S3.
+    let i12b_srv = TestS3Server::start(MockS3Config::default()).await;
+    let i12b_local = TempDir::new("s3_i12b_local");
+    let i12b_state = TempDir::new("s3_i12b_state");
+    fs::write(i12b_local.join("must_not_sync.txt"), b"stale-owner").unwrap();
+    let (i12b_store, i12b_job) = open_job(
+        &i12b_state,
+        i12b_local.path(),
+        "s3-i12b",
+        job_config(VersioningPolicy::default()),
+    );
+    let i12b_left = build_local_ep(i12b_local.path(), &i12b_job);
+    let i12b_inner: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&i12b_srv, "s3-i12b", &i12b_job.job_id).await;
+    i12b_inner.probe_root().await.unwrap();
+    let i12b_wrapped: Arc<dyn StorageEndpoint> = Arc::new(UsurpLeaseS3 {
+        inner: i12b_inner,
+        store: Arc::clone(&i12b_store),
+        job_id: i12b_job.job_id.clone(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let lease_err = sync_job_with_endpoints(
+        Arc::clone(&i12b_store),
+        &i12b_job,
+        i12b_left,
+        i12b_wrapped,
+        sync_opts(2),
+    )
+    .await
+    .expect_err("usurped lease during S3 sync MUST fail with LeaseLost");
+    assert!(
+        matches!(lease_err, sumsync_runner::RunnerError::LeaseLost { .. }),
+        "I12b violation: expected RunnerError::LeaseLost on S3, got {lease_err:?}"
+    );
+    assert!(
+        i12b_srv.read_object("must_not_sync.txt").await.is_none(),
+        "I12b violation: stale owner mutated S3 despite LeaseLost"
+    );
+}
+
+struct UsurpLeaseS3 {
+    inner: Arc<dyn StorageEndpoint>,
+    store: Arc<Mutex<StateStore>>,
+    job_id: String,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl StorageEndpoint for UsurpLeaseS3 {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> sumsync_model::EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<sumsync_model::RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<sumsync_storage::ScanResult, StorageError> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 2));
+            let _ = self.store.lock().unwrap().acquire_lease(
+                &self.job_id,
+                "usurper",
+                60_000,
+                now + 600_000,
+            );
+        }
+        self.inner.scan(cursor).await
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<sumsync_model::FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn read_stream(
+        &self,
+        path: &RelPath,
+        offset: u64,
+    ) -> Result<sumsync_storage::BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: sumsync_storage::BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<sumsync_storage::ResumeContext>,
+        on_checkpoint: sumsync_storage::CheckpointCallback,
+        before_commit: sumsync_storage::PreCommitHook,
+    ) -> Result<sumsync_storage::WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner.create_symlink(path, target, expected).await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        exp_from: &ExpectedEntryState,
+        exp_to: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, exp_from, exp_to)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: sumsync_model::HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        target_path: &RelPath,
+        alg: sumsync_model::HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, target_path, alg).await
+    }
+}

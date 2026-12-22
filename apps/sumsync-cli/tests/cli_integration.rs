@@ -3146,3 +3146,83 @@ fn cli_stale_sqlite_lease_with_missing_root_unwedged_by_update_and_delete_force(
             .is_none()
     );
 }
+
+#[test]
+fn cli_max_delete_percent_and_empty_root_safety_gates() {
+    let env = CliTestEnv::new("max-del-empty-root");
+    // Spec: `max_delete_percent` activates once `baseline_count >= 20`.
+    for i in 0..20 {
+        write_file(&env.left, &format!("f{i}.txt"), b"data");
+    }
+
+    let create = env.run(&[
+        "job",
+        "create",
+        "SafetyGate-Job",
+        "--left",
+        &env.left.to_string_lossy(),
+        "--right",
+        &env.right.to_string_lossy(),
+        "--mode",
+        "two-way",
+        "--allow-unattended-deletes",
+        "--max-delete-percent",
+        "25",
+    ]);
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    assert!(
+        env.run(&["sync", "SafetyGate-Job"]).status.success(),
+        "initial sync failed"
+    );
+
+    // 1. Delete 6 of 20 files (30% > 25% limit) -> sync MUST block with delete_threshold_exceeded!
+    for i in 0..6 {
+        fs::remove_file(env.left.join(format!("f{i}.txt"))).unwrap();
+    }
+    let plan_pct = env.run(&["plan", "SafetyGate-Job", "--json"]);
+    assert!(plan_pct.status.success());
+    let plan_pct_json: Value = serde_json::from_slice(&plan_pct.stdout).unwrap();
+    let violations = plan_pct_json["plan"]["safety_violations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.get("delete_threshold_exceeded").is_some()),
+        "expected delete_threshold_exceeded violation: {plan_pct_json}"
+    );
+    let blocked_pct = env.run(&["sync", "SafetyGate-Job"]);
+    assert!(!blocked_pct.status.success());
+    assert!(env.right.join("f0.txt").exists());
+    assert!(env.right.join("f5.txt").exists());
+
+    // 2. Delete ALL remaining files on Left -> reachable-but-empty root triggers
+    //    possible_unmounted_root and rejects --confirm-empty-root on non-TTY stdin.
+    for i in 6..20 {
+        fs::remove_file(env.left.join(format!("f{i}.txt"))).unwrap();
+    }
+    let plan_empty = env.run(&["plan", "SafetyGate-Job", "--json"]);
+    assert!(plan_empty.status.success());
+    let plan_empty_json: Value = serde_json::from_slice(&plan_empty.stdout).unwrap();
+    let empty_violations = plan_empty_json["plan"]["safety_violations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        empty_violations
+            .iter()
+            .any(|v| v.get("possible_unmounted_root").is_some()),
+        "expected possible_unmounted_root violation: {plan_empty_json}"
+    );
+    let blocked_empty = env.run(&["sync", "SafetyGate-Job", "--confirm-empty-root"]);
+    assert!(!blocked_empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked_empty.stderr).contains("--confirm-empty-root"),
+        "expected non-TTY rejection of --confirm-empty-root"
+    );
+    assert!(env.right.join("f6.txt").exists());
+    assert!(env.right.join("f19.txt").exists());
+}

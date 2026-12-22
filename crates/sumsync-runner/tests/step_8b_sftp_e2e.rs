@@ -2087,3 +2087,803 @@ async fn real_openssh_local_sftp_sync_i1_i2_i4() {
         "I4: the real overwrite must converge byte-for-byte"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn sftp_i3_fresh_endpoint_crash01_i5_i7_i8_empty_i10a_i12() {
+    use sumsync_model::SafetyViolation;
+
+    let env = SftpTestEnv::new(true).await;
+    let local_dir = env.local_path().to_path_buf();
+    let db_path = env.db_path();
+    write_local_with_mtime(&local_dir, "alpha.txt", b"alpha-v1", 1_700_000_100);
+    write_local_with_mtime(&local_dir, "folder/a.txt", b"folder-a", 1_700_000_100);
+
+    let mut store = StateStore::open(&db_path).unwrap();
+    let job = make_sftp_job(
+        &mut store,
+        &local_dir,
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    let shared_store = Arc::new(Mutex::new(store));
+    let left_arc = build_local_ep(&local_dir, &job);
+
+    // Run 1 with unprobed endpoint #1.
+    let sftp_run1 = env.endpoint(&job);
+    let out1 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        sftp_run1,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out1.run.status, RunStatus::Completed);
+
+    // Fresh unprobed endpoint #2 cleans up orphan temp (I3/I4 real restart).
+    let job8 = job_prefix(&job.job_id);
+    let orphan = format!(".sumsync.tmp.{job8}.restart");
+    env.seed_served(&orphan, b"partial-bytes");
+    let sftp_run2 = env.endpoint(&job);
+    let out2 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run2),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.run.status, RunStatus::Completed);
+    assert!(env.read_served(&orphan).is_none());
+
+    // CRASH-01 Case A & Case B(2): remote commit succeeds, response dropped -> Case A reconciles
+    // when remote is untouched; Case B(2) preserves a newer remote edit made before restart.
+    // Use fresh creates (`crash01_a.txt` / `crash01_b2.txt`) so the very first rename is the
+    // temp->target commit (rather than moving a pre-existing victim into `.sumsync-versions`).
+    write_local_with_mtime(
+        &local_dir,
+        "crash01_a.txt",
+        b"alpha-v2-crash01",
+        1_700_000_300,
+    );
+    env.server.faults().arm_drop_after_rename_commit();
+    let out_c1 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run2),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(out_c1.actions_failed >= 1 || out_c1.run.status != RunStatus::Completed);
+    // Remote commit actually landed on disk before TCP drop!
+    assert_eq!(
+        env.read_served("crash01_a.txt").as_deref(),
+        Some(&b"alpha-v2-crash01"[..])
+    );
+    // Restart with a brand-new unprobed endpoint -> Case A converges cleanly with 0 conflicts!
+    let sftp_run3 = env.endpoint(&job);
+    let out_c1_rec = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run3),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_c1_rec.run.status, RunStatus::Completed);
+    assert_eq!(out_c1_rec.run.counters.conflicts_count, 0);
+
+    // Case B(2): CRASH-01 commit dropped, then remote receives a newer edit before restart ->
+    // restart MUST preserve the newer remote edit (never silently clobber it with Local!).
+    write_local_with_mtime(
+        &local_dir,
+        "crash01_b2.txt",
+        b"alpha-v3-crash01",
+        1_700_000_500,
+    );
+    env.server.faults().arm_drop_after_rename_commit();
+    let _ = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run3),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    env.seed_served_with_mtime("crash01_b2.txt", b"alpha-v4-newer-remote", 1_700_000_900);
+    let sftp_run4 = env.endpoint(&job);
+    let out_case_b2 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run4),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_case_b2.run.status, RunStatus::Completed);
+    assert!(
+        env.read_served("crash01_b2.txt").as_deref() == Some(&b"alpha-v4-newer-remote"[..])
+            || tree_contains_bytes(env.served.path(), b"alpha-v4-newer-remote"),
+        "CRASH-01 Case B(2): newer remote edit must be preserved on restart"
+    );
+
+    // I5: clean file & folder rename + modified-descendant veto.
+    write_local_with_mtime(&local_dir, "ren.txt", b"ren-payload", 1_700_001_000);
+    sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run4),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    fs::rename(local_dir.join("ren.txt"), local_dir.join("ren2.txt")).unwrap();
+    fs::rename(local_dir.join("folder"), local_dir.join("folder2")).unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run4),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(env.read_served("ren.txt").is_none());
+    assert_eq!(
+        env.read_served("ren2.txt").as_deref(),
+        Some(&b"ren-payload"[..])
+    );
+    assert_eq!(
+        env.read_served("folder2/a.txt").as_deref(),
+        Some(&b"folder-a"[..])
+    );
+    // Modified-descendant veto: rename folder on Left while modifying descendant on SFTP.
+    fs::rename(local_dir.join("folder2"), local_dir.join("folder3")).unwrap();
+    env.seed_served_with_mtime("folder2/a.txt", b"sftp-modified-desc", 1_700_001_500);
+    sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left_arc),
+        Arc::clone(&sftp_run4),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        env.read_served("folder2/a.txt").as_deref(),
+        Some(&b"sftp-modified-desc"[..]),
+        "I5 veto: modified descendant on SFTP must survive"
+    );
+
+    // I7: ContentHashAlways -> PlanIssueKind::HashUnavailable + .500s mtime quantization stability.
+    let mut i7_store = StateStore::open(env.state.join("i7.db")).unwrap();
+    let mut i7_job = make_sftp_job(
+        &mut i7_store,
+        &local_dir,
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    i7_job.config.compare_method = CompareMethod::ContentHashAlways;
+    let i7_shared = Arc::new(Mutex::new(i7_store));
+    let i7_plan = plan_job_with_endpoints(
+        &StateStore::open(env.state.join("i7.db")).unwrap(),
+        &i7_job,
+        build_local_ep(&local_dir, &i7_job).as_ref(),
+        env.endpoint(&i7_job).as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        i7_plan
+            .diff_plan
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, PlanIssueKind::HashUnavailable { .. })),
+        "I7 violation: expected PlanIssueKind::HashUnavailable under ContentHashAlways on SFTP, got {:?}",
+        i7_plan.diff_plan.issues
+    );
+    drop(i7_shared);
+
+    // Sub-second (.500s) local mtime stability under HashIfAvailable (1s SFTP quantization).
+    let sub_local = TempDir::new("sftp_i7_sub_local");
+    let sub_file = sub_local.join("subsec.txt");
+    fs::write(&sub_file, b"subsec-sftp").unwrap();
+    let sub_t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_222_500);
+    fs::File::options()
+        .write(true)
+        .open(&sub_file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(sub_t))
+        .unwrap();
+    let sub_db = env.state.join("i7_sub.db");
+    let mut sub_store = StateStore::open(&sub_db).unwrap();
+    let sub_job = make_sftp_job(
+        &mut sub_store,
+        sub_local.path(),
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    let sub_shared = Arc::new(Mutex::new(sub_store));
+    let sub_left = build_local_ep(sub_local.path(), &sub_job);
+    let sub_right = env.endpoint(&sub_job);
+    sync_job_with_endpoints(
+        Arc::clone(&sub_shared),
+        &sub_job,
+        Arc::clone(&sub_left),
+        Arc::clone(&sub_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    let sub_replan = plan_job_with_endpoints(
+        &StateStore::open(&sub_db).unwrap(),
+        &sub_job,
+        sub_left.as_ref(),
+        sub_right.as_ref(),
+        PlanOptions::default(),
+        &CancellationToken::new(),
+        &EventEmitter::noop(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        sub_replan.diff_plan.actions.is_empty(),
+        "I7 violation: expected 0 re-plan actions with .500s local mtime on SFTP, got {:?}",
+        sub_replan.diff_plan.actions
+    );
+
+    // I8: reachable-but-empty remote root triggers PossibleUnmountedRoot.
+    let empty_dir = TempDir::new("empty_served");
+    let empty_srv = TestSftpServer::start(empty_dir.path().to_path_buf(), true)
+        .await
+        .unwrap();
+    let empty_kh = env.state.join("empty_known_hosts");
+    fs::write(
+        &empty_kh,
+        format!(
+            "[127.0.0.1]:{} {}\n",
+            empty_srv.port(),
+            empty_srv.host_key_public_openssh().trim()
+        ),
+    )
+    .unwrap();
+    let empty_ep: Arc<dyn StorageEndpoint> = Arc::new(
+        SftpEndpoint::new(
+            "right",
+            SftpEndpointConfig {
+                profile_name: PROFILE.to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: empty_srv.port(),
+                username: "testuser".to_owned(),
+                base_path: Some("/".to_owned()),
+                root_path: None,
+                auth_method: SftpAuthMethod::Password,
+                private_key_path: None,
+                known_hosts_policy: KnownHostsPolicy::Strict,
+                known_hosts_path: empty_kh,
+                secret_store: env.store.clone(),
+            },
+        )
+        .unwrap()
+        .with_job_id(&job.job_id),
+    );
+    let mut i8_job = job.clone();
+    i8_job.config.safety.block_if_root_empty = true;
+    shared_store
+        .lock()
+        .unwrap()
+        .update_job(
+            &i8_job.job_id,
+            &i8_job.name,
+            &i8_job.config,
+            &i8_job.left_endpoint_json,
+            &i8_job.right_endpoint_json,
+            1_700_002_000_000,
+        )
+        .unwrap();
+    let i8_err = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &i8_job,
+        Arc::clone(&left_arc),
+        empty_ep,
+        SyncOptions {
+            non_interactive: true,
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            i8_err,
+            sumsync_runner::RunnerError::SafetyBlocked { ref violations, .. }
+                if violations.iter().any(|v| matches!(v, SafetyViolation::PossibleUnmountedRoot { .. }))
+        ),
+        "I8 violation: expected PossibleUnmountedRoot on empty SFTP root, got {i8_err:?}"
+    );
+    empty_srv.shutdown();
+
+    // I10a: parent delete on Left vs child create on SFTP preserves child.
+    let i10_env = SftpTestEnv::new(true).await;
+    let i10_local = i10_env.local_path().to_path_buf();
+    write_local_with_mtime(&i10_local, "parent/orig.txt", b"orig", 1_700_000_100);
+    let mut i10_store = StateStore::open(i10_env.db_path()).unwrap();
+    let i10_job = make_sftp_job(
+        &mut i10_store,
+        &i10_local,
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    let i10_shared = Arc::new(Mutex::new(i10_store));
+    let i10_left = build_local_ep(&i10_local, &i10_job);
+    let i10_right = i10_env.endpoint(&i10_job);
+    sync_job_with_endpoints(
+        Arc::clone(&i10_shared),
+        &i10_job,
+        Arc::clone(&i10_left),
+        Arc::clone(&i10_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    fs::remove_dir_all(i10_local.join("parent")).unwrap();
+    i10_env.seed_served_with_mtime("parent/new-child.txt", b"sftp-child-keep", 1_700_000_900);
+    sync_job_with_endpoints(
+        Arc::clone(&i10_shared),
+        &i10_job,
+        i10_left,
+        i10_right,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i10_env.read_served("parent/new-child.txt").as_deref(),
+        Some(&b"sftp-child-keep"[..]),
+        "I10a violation: child created on SFTP must survive parent delete on Left"
+    );
+    i10_env.server.shutdown();
+
+    // I12b: Split-brain lease usurpation DURING sync_job_with_endpoints aborts with
+    // RunnerError::LeaseLost and leaves zero remote mutations on SFTP.
+    let i12b_env = SftpTestEnv::new(true).await;
+    let i12b_local = i12b_env.local_path().to_path_buf();
+    write_local_with_mtime(
+        &i12b_local,
+        "must_not_sync.txt",
+        b"stale-owner",
+        1_700_000_100,
+    );
+    let mut i12b_store = StateStore::open(i12b_env.db_path()).unwrap();
+    let i12b_job = make_sftp_job(
+        &mut i12b_store,
+        &i12b_local,
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    let i12b_shared = Arc::new(Mutex::new(i12b_store));
+    let i12b_inner = i12b_env.endpoint(&i12b_job);
+    i12b_inner.probe_root().await.unwrap();
+    let i12b_wrapped: Arc<dyn StorageEndpoint> = Arc::new(UsurpLeaseDynEndpoint {
+        inner: i12b_inner,
+        store: Arc::clone(&i12b_shared),
+        job_id: i12b_job.job_id.clone(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let lease_err = sync_job_with_endpoints(
+        Arc::clone(&i12b_shared),
+        &i12b_job,
+        build_local_ep(&i12b_local, &i12b_job),
+        i12b_wrapped,
+        SyncOptions::default(),
+    )
+    .await
+    .expect_err("usurped lease during SFTP sync MUST fail with LeaseLost");
+    assert!(
+        matches!(lease_err, sumsync_runner::RunnerError::LeaseLost { .. }),
+        "I12b violation: expected RunnerError::LeaseLost on SFTP, got {lease_err:?}"
+    );
+    assert!(
+        i12b_env.read_served("must_not_sync.txt").is_none(),
+        "I12b violation: stale owner mutated SFTP despite LeaseLost"
+    );
+    i12b_env.server.shutdown();
+
+    env.server.shutdown();
+}
+
+struct UsurpLeaseDynEndpoint {
+    inner: Arc<dyn StorageEndpoint>,
+    store: Arc<Mutex<StateStore>>,
+    job_id: String,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl StorageEndpoint for UsurpLeaseDynEndpoint {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> sumsync_model::EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<sumsync_model::RootInfo, sumsync_storage::StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<sumsync_storage::ScanResult, sumsync_storage::StorageError> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 2));
+            let _ = self.store.lock().unwrap().acquire_lease(
+                &self.job_id,
+                "usurper",
+                60_000,
+                now + 600_000,
+            );
+        }
+        self.inner.scan(cursor).await
+    }
+    async fn stat(
+        &self,
+        path: &RelPath,
+    ) -> Result<Option<sumsync_model::FileEntry>, sumsync_storage::StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn read_stream(
+        &self,
+        path: &RelPath,
+        offset: u64,
+    ) -> Result<sumsync_storage::BoxAsyncRead, sumsync_storage::StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: sumsync_storage::BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<sumsync_storage::ResumeContext>,
+        on_checkpoint: sumsync_storage::CheckpointCallback,
+        before_commit: sumsync_storage::PreCommitHook,
+    ) -> Result<sumsync_storage::WriteReceipt, sumsync_storage::StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), sumsync_storage::StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, sumsync_storage::StorageError> {
+        self.inner.create_symlink(path, target, expected).await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        exp_from: &ExpectedEntryState,
+        exp_to: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, sumsync_storage::StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, exp_from, exp_to)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), sumsync_storage::StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn cleanup_temp_files(
+        &self,
+        op_id_filter: Option<&str>,
+    ) -> Result<usize, sumsync_storage::StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: sumsync_model::HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, sumsync_storage::StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        target_path: &RelPath,
+        alg: sumsync_model::HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, sumsync_storage::StorageError> {
+        self.inner.compute_temp_hash(op_id, target_path, alg).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_e2e_mitm_host_key_mismatch_fails_closed_without_mutations() {
+    let env = SftpTestEnv::new(true).await;
+    let local_dir = env.local_path().to_path_buf();
+    write_local_with_mtime(&local_dir, "secret.txt", b"must-not-leak", 1_700_000_100);
+
+    // Pin a WRONG ed25519 host key to simulate MITM.
+    let mitm_kh = env.state.join("mitm_known_hosts");
+    fs::write(
+        &mitm_kh,
+        format!(
+            "[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE+6uzKBUV4Y/Z+Z5n2LBEq6rzu1A96J0ZE21IjxMaRw wrong@example\n",
+            env.server.port()
+        ),
+    )
+    .unwrap();
+    let mut store = StateStore::open(env.db_path()).unwrap();
+    let job = make_sftp_job(
+        &mut store,
+        &local_dir,
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    let mitm_ep: Arc<dyn StorageEndpoint> = Arc::new(
+        SftpEndpoint::new(
+            "right",
+            SftpEndpointConfig {
+                profile_name: PROFILE.to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: env.server.port(),
+                username: "testuser".to_owned(),
+                base_path: Some("/".to_owned()),
+                root_path: None,
+                auth_method: SftpAuthMethod::Password,
+                private_key_path: None,
+                known_hosts_policy: KnownHostsPolicy::Strict,
+                known_hosts_path: mitm_kh,
+                secret_store: env.store.clone(),
+            },
+        )
+        .unwrap()
+        .with_job_id(&job.job_id),
+    );
+    let err = sync_job_with_endpoints(
+        Arc::new(Mutex::new(store)),
+        &job,
+        build_local_ep(&local_dir, &job),
+        mitm_ep,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            sumsync_runner::RunnerError::Storage(sumsync_storage::StorageError::PermissionDenied(
+                _
+            ))
+        ),
+        "MITM mismatch must fail closed with PermissionDenied, got {err:?}"
+    );
+    assert!(env.read_served("secret.txt").is_none());
+    env.server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn sftp_concurrent_target_edit_between_scan_and_commit_is_preserved() {
+    use async_trait::async_trait;
+    use sumsync_model::{EndpointCapabilities, FileEntry, RootInfo};
+    use sumsync_storage::{
+        BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, StorageError,
+        WriteReceipt,
+    };
+
+    struct EditTargetBeforeWrite {
+        inner: Arc<dyn StorageEndpoint>,
+        served_path: PathBuf,
+        target: RelPath,
+        payload: Vec<u8>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageEndpoint for EditTargetBeforeWrite {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn capabilities(&self) -> EndpointCapabilities {
+            self.inner.capabilities()
+        }
+        async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+            self.inner.probe_root().await
+        }
+        async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+            self.inner.scan(cursor).await
+        }
+        async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+            self.inner.stat(path).await
+        }
+        async fn read_stream(
+            &self,
+            path: &RelPath,
+            offset: u64,
+        ) -> Result<BoxAsyncRead, StorageError> {
+            self.inner.read_stream(path, offset).await
+        }
+        async fn write_stream(
+            &self,
+            op_id: &str,
+            path: &RelPath,
+            total_size: u64,
+            mtime_ms: i64,
+            stream: BoxAsyncRead,
+            expected_target: Option<&ExpectedEntryState>,
+            verify: VerifyPolicy,
+            resume_ctx: Option<ResumeContext>,
+            on_checkpoint: CheckpointCallback,
+            before_commit: PreCommitHook,
+        ) -> Result<WriteReceipt, StorageError> {
+            if path == &self.target && self.armed.swap(false, Ordering::SeqCst) {
+                fs::write(&self.served_path, &self.payload).unwrap();
+            }
+            self.inner
+                .write_stream(
+                    op_id,
+                    path,
+                    total_size,
+                    mtime_ms,
+                    stream,
+                    expected_target,
+                    verify,
+                    resume_ctx,
+                    on_checkpoint,
+                    before_commit,
+                )
+                .await
+        }
+        async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+            self.inner.create_dir_all(path).await
+        }
+        async fn create_symlink(
+            &self,
+            path: &RelPath,
+            target: &str,
+            expected: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner.create_symlink(path, target, expected).await
+        }
+        async fn move_entry_if_unchanged(
+            &self,
+            from: &RelPath,
+            to: &RelPath,
+            exp_from: &ExpectedEntryState,
+            exp_to: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner
+                .move_entry_if_unchanged(from, to, exp_from, exp_to)
+                .await
+        }
+        async fn delete_entry_if_unchanged(
+            &self,
+            path: &RelPath,
+            expected: &ExpectedEntryState,
+        ) -> Result<(), StorageError> {
+            self.inner.delete_entry_if_unchanged(path, expected).await
+        }
+        async fn cleanup_temp_files(
+            &self,
+            op_id_filter: Option<&str>,
+        ) -> Result<usize, StorageError> {
+            self.inner.cleanup_temp_files(op_id_filter).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &RelPath,
+            alg: sumsync_model::HashAlgorithm,
+        ) -> Result<sumsync_model::ContentHash, StorageError> {
+            self.inner.compute_hash(path, alg).await
+        }
+        async fn compute_temp_hash(
+            &self,
+            op_id: &str,
+            target_path: &RelPath,
+            alg: sumsync_model::HashAlgorithm,
+        ) -> Result<sumsync_model::ContentHash, StorageError> {
+            self.inner.compute_temp_hash(op_id, target_path, alg).await
+        }
+    }
+
+    let env = SftpTestEnv::new(true).await;
+    let local_dir = env.local_path().to_path_buf();
+    write_local_with_mtime(&local_dir, "race.txt", b"v1-base", 1_700_000_100);
+    let mut store = StateStore::open(env.db_path()).unwrap();
+    let job = make_sftp_job(
+        &mut store,
+        &local_dir,
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+        permissive_safety(),
+    );
+    let shared_store = Arc::new(Mutex::new(store));
+    let left = build_local_ep(&local_dir, &job);
+    let inner_right = env.endpoint(&job);
+    sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&left),
+        Arc::clone(&inner_right),
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    write_local_with_mtime(&local_dir, "race.txt", b"v2-local-loser", 1_700_000_500);
+    let wrapped: Arc<dyn StorageEndpoint> = Arc::new(EditTargetBeforeWrite {
+        inner: inner_right,
+        served_path: env.served_path("race.txt"),
+        target: rel("race.txt"),
+        payload: b"v2-remote-concurrent-winner!".to_vec(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let out = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        left,
+        wrapped,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.actions_skipped_concurrent >= 1 || out.actions_failed >= 1,
+        "concurrent Phase1->Phase6 target edit must skip/abort rather than overwrite"
+    );
+    assert_eq!(
+        env.read_served("race.txt").as_deref(),
+        Some(&b"v2-remote-concurrent-winner!"[..]),
+        "concurrent remote edit between Phase 1 and Phase 6 must NEVER be overwritten"
+    );
+    env.server.shutdown();
+}

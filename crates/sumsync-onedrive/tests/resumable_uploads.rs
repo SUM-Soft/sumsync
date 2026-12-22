@@ -1685,3 +1685,386 @@ async fn upload_session_cleanup_on_cancel_and_preserves_checkpointed_resumable_s
     assert_eq!(reqs_204[2].method, "DELETE");
     assert!(reqs_204[2].header("authorization").is_none());
 }
+
+// ============================================================================
+// 10. Adversarial Resumable Upload Recovery & Malformed Header/Body Handling
+// ============================================================================
+
+#[tokio::test]
+async fn dropped_response_retry_416_get_upload_url_advances_cleanly() {
+    let server = MockGraphServer::start().await;
+    let (endpoint, _sleeper) = build_endpoint(&server, UPLOAD_CHUNK_ALIGNMENT);
+
+    let payload = deterministic_payload(2 * UPLOAD_CHUNK_ALIGNMENT + 4096, 51);
+    let total_size = payload.len() as u64;
+    let expected_qx = QuickXorHash::digest(&payload);
+    let mtime_str = "2026-06-19T00:00:00Z";
+    let mtime_ms = parse_rfc3339_to_unix_ms(mtime_str).unwrap();
+    let path = rel("Sync/drop_then_416.bin");
+    let session_url = upload_session_url(&server, "drop-416");
+
+    // 1. createUploadSession
+    server.enqueue(MockResponse::ok_json(&json!({
+        "uploadUrl": session_url,
+        "expirationDateTime": "2026-06-19T01:00:00Z",
+        "nextExpectedRanges": ["0-"]
+    })));
+    // 2. Chunk 1 PUT -> transient 503 (simulating response lost AFTER server accepted chunk 1)
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "serviceNotAvailable",
+        "response dropped",
+    ));
+    // 3. Retry of Chunk 1 PUT -> 416 Range Not Satisfiable (server already has [0..320 KiB))
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "invalidRange",
+        "already received",
+    ));
+    // 4. GET uploadUrl -> advances nextExpectedRanges to [320 KiB..]
+    server.enqueue(MockResponse::ok_json(&json!({
+        "expirationDateTime": "2026-06-19T01:10:00Z",
+        "nextExpectedRanges": [format!("{UPLOAD_CHUNK_ALIGNMENT}-")]
+    })));
+    // 5. Chunk 2 PUT -> 202 Accepted
+    server.enqueue(MockResponse::json(
+        StatusCode::ACCEPTED,
+        &json!({
+            "expirationDateTime": "2026-06-19T01:20:00Z",
+            "nextExpectedRanges": [format!("{}-", 2 * UPLOAD_CHUNK_ALIGNMENT)]
+        }),
+    ));
+    // 6. Final Chunk 3 PUT -> 201 Created
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &drive_item_json(
+            "item-drop-416",
+            "drop_then_416.bin",
+            total_size,
+            "\"etag-drop-416\"",
+            mtime_str,
+            Some(&expected_qx.value),
+        ),
+    ));
+
+    let receipt = endpoint
+        .write_stream(
+            "op-drop-416",
+            &path,
+            total_size,
+            mtime_ms,
+            Box::pin(Cursor::new(payload.clone())),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("dropped response -> retry -> 416 -> GET uploadUrl must advance and succeed");
+    assert_eq!(receipt.bytes_written, total_size);
+    assert_eq!(receipt.verified_hash, Some(expected_qx));
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[3].method, "GET");
+    assert_eq!(
+        reqs[4].body,
+        payload[UPLOAD_CHUNK_ALIGNMENT..2 * UPLOAD_CHUNK_ALIGNMENT]
+    );
+    assert_eq!(reqs[5].body, payload[2 * UPLOAD_CHUNK_ALIGNMENT..]);
+}
+
+#[tokio::test]
+async fn behind_offset_416_and_202_fail_closed_without_corrupting_stream() {
+    let server = MockGraphServer::start().await;
+    let (endpoint, _sleeper) = build_endpoint(&server, UPLOAD_CHUNK_ALIGNMENT);
+
+    let payload = deterministic_payload(2 * UPLOAD_CHUNK_ALIGNMENT + 1024, 62);
+    let total_size = payload.len() as u64;
+    let mtime_ms = parse_rfc3339_to_unix_ms("2026-06-19T00:00:00Z").unwrap();
+    let path = rel("Sync/behind_offset.bin");
+
+    // 1. 202 returning a behind-offset nextExpectedRanges (server claims 0- after accepting chunk 1).
+    let url_202 = upload_session_url(&server, "behind-202");
+    server.enqueue(MockResponse::ok_json(&json!({
+        "uploadUrl": url_202,
+        "expirationDateTime": "2026-06-19T01:00:00Z",
+        "nextExpectedRanges": ["0-"]
+    })));
+    server.enqueue(MockResponse::json(
+        StatusCode::ACCEPTED,
+        &json!({
+            "expirationDateTime": "2026-06-19T01:05:00Z",
+            "nextExpectedRanges": ["0-"]
+        }),
+    ));
+    server.enqueue(MockResponse::empty(StatusCode::NO_CONTENT)); // cleanup DELETE (if sent)
+
+    let res_202 = endpoint
+        .write_stream(
+            "op-behind-202",
+            &path,
+            total_size,
+            mtime_ms,
+            Box::pin(Cursor::new(payload.clone())),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await;
+    assert!(
+        res_202.is_err(),
+        "behind-offset 202 must fail closed instead of advancing blindly or looping"
+    );
+
+    // 2. 416 followed by GET uploadUrl returning a behind-offset (< chunk_start).
+    server.reset_recorded();
+    let url_416 = upload_session_url(&server, "behind-416");
+    let resume_ctx = ResumeContext {
+        upload_session_url: SecretString::from(url_416),
+        bytes_transferred: UPLOAD_CHUNK_ALIGNMENT as u64,
+        session_expires_ms: mtime_ms + 3_600_000,
+    };
+    server.enqueue(MockResponse::ok_json(&json!({
+        "expirationDateTime": "2026-06-19T01:00:00Z",
+        "nextExpectedRanges": [format!("{UPLOAD_CHUNK_ALIGNMENT}-")]
+    })));
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "invalidRange",
+        "range mismatch",
+    ));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "expirationDateTime": "2026-06-19T01:05:00Z",
+        "nextExpectedRanges": ["0-"]
+    })));
+    server.enqueue(MockResponse::empty(StatusCode::NO_CONTENT)); // optional cleanup DELETE
+
+    let res_416 = endpoint
+        .write_stream(
+            "op-behind-416",
+            &path,
+            total_size,
+            mtime_ms,
+            Box::pin(Cursor::new(payload)),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            Some(resume_ctx),
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await;
+    assert!(
+        res_416.is_err(),
+        "behind-offset 416 recovery must fail closed without corrupting upload"
+    );
+}
+
+#[tokio::test]
+async fn in_run_duplicate_final_fragment_retry_succeeds() {
+    let server = MockGraphServer::start().await;
+    let (endpoint, _sleeper) = build_endpoint(&server, UPLOAD_CHUNK_ALIGNMENT);
+
+    let payload = deterministic_payload(UPLOAD_CHUNK_ALIGNMENT + 2048, 73);
+    let total_size = payload.len() as u64;
+    let expected_qx = QuickXorHash::digest(&payload);
+    let mtime_str = "2026-06-19T00:00:00Z";
+    let mtime_ms = parse_rfc3339_to_unix_ms(mtime_str).unwrap();
+    let path = rel("Sync/dup_final.bin");
+    let session_url = upload_session_url(&server, "dup-final");
+
+    server.enqueue(MockResponse::ok_json(&json!({
+        "uploadUrl": session_url,
+        "expirationDateTime": "2026-06-19T01:00:00Z",
+        "nextExpectedRanges": ["0-"]
+    })));
+    server.enqueue(MockResponse::json(
+        StatusCode::ACCEPTED,
+        &json!({
+            "expirationDateTime": "2026-06-19T01:05:00Z",
+            "nextExpectedRanges": [format!("{UPLOAD_CHUNK_ALIGNMENT}-")]
+        }),
+    ));
+    // Final chunk attempt 1 -> transient 502 Bad Gateway
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::BAD_GATEWAY,
+        "badGateway",
+        "transient final chunk failure",
+    ));
+    // Final chunk attempt 2 -> 201 Created (server accepts duplicate final fragment idempotently)
+    server.enqueue(MockResponse::json(
+        StatusCode::CREATED,
+        &drive_item_json(
+            "item-dup-final",
+            "dup_final.bin",
+            total_size,
+            "\"etag-dup-final\"",
+            mtime_str,
+            Some(&expected_qx.value),
+        ),
+    ));
+
+    let receipt = endpoint
+        .write_stream(
+            "op-dup-final",
+            &path,
+            total_size,
+            mtime_ms,
+            Box::pin(Cursor::new(payload.clone())),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("in-run duplicate final fragment retry must succeed");
+    assert_eq!(receipt.bytes_written, total_size);
+    assert_eq!(receipt.verified_hash, Some(expected_qx));
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[2].body, payload[UPLOAD_CHUNK_ALIGNMENT..]);
+    assert_eq!(reqs[3].body, payload[UPLOAD_CHUNK_ALIGNMENT..]);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn malformed_next_expected_ranges_and_expiration_date_time_fail_closed() {
+    let server = MockGraphServer::start().await;
+    let (endpoint, _sleeper) = build_endpoint(&server, UPLOAD_CHUNK_ALIGNMENT);
+    // Multi-chunk payload so chunk 1 returns HTTP 202 with malformed `nextExpectedRanges`.
+    let payload = vec![0x5Au8; UPLOAD_CHUNK_ALIGNMENT + 128];
+    let total_size = payload.len() as u64;
+    let mtime_ms = parse_rfc3339_to_unix_ms("2026-06-19T00:00:00Z").unwrap();
+    let path = rel("Sync/bad_meta.bin");
+
+    // 1. Malformed nextExpectedRanges (including negative "-100-") on chunk 202 Accepted.
+    for bad_range in ["-100-", "abc-", ""] {
+        server.reset_recorded();
+        let url = upload_session_url(&server, "bad-range-202");
+        server.enqueue(MockResponse::ok_json(&json!({
+            "uploadUrl": url,
+            "expirationDateTime": "2026-06-19T01:00:00Z",
+            "nextExpectedRanges": ["0-"]
+        })));
+        server.enqueue(MockResponse::json(
+            StatusCode::ACCEPTED,
+            &json!({
+                "expirationDateTime": "2026-06-19T01:00:00Z",
+                "nextExpectedRanges": [bad_range]
+            }),
+        ));
+        let err = endpoint
+            .write_stream(
+                "op-bad-range-202",
+                &path,
+                total_size,
+                mtime_ms,
+                Box::pin(Cursor::new(payload.clone())),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nextExpectedRanges"),
+            "expected nextExpectedRanges error for '{bad_range}', got: {msg}"
+        );
+        assert_eq!(
+            server.recorded_requests().len(),
+            2,
+            "createUploadSession + single chunk PUT only"
+        );
+    }
+
+    // 2. Malformed nextExpectedRanges (including negative "-100-") on GET uploadUrl during resume.
+    for bad_range in ["-100-", "abc-", ""] {
+        server.reset_recorded();
+        let url = upload_session_url(&server, "bad-range-get");
+        server.enqueue(MockResponse::json(
+            StatusCode::OK,
+            &json!({
+                "expirationDateTime": "2026-06-19T01:00:00Z",
+                "nextExpectedRanges": [bad_range]
+            }),
+        ));
+        let err = endpoint
+            .write_stream(
+                "op-bad-range-get",
+                &path,
+                total_size,
+                mtime_ms,
+                Box::pin(Cursor::new(payload.clone())),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                Some(ResumeContext {
+                    upload_session_url: SecretString::from(url),
+                    bytes_transferred: 0,
+                    session_expires_ms: i64::MAX / 2,
+                }),
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nextExpectedRanges"),
+            "expected nextExpectedRanges error on GET uploadUrl for '{bad_range}', got: {msg}"
+        );
+        assert_eq!(server.recorded_requests().len(), 1);
+    }
+
+    // 3. Malformed and missing expirationDateTime on createUploadSession (fails BEFORE any chunk PUT).
+    for (body, expected_substr) in [
+        (
+            json!({
+                "uploadUrl": upload_session_url(&server, "bad-exp"),
+                "expirationDateTime": "not-a-timestamp",
+                "nextExpectedRanges": ["0-"]
+            }),
+            "RFC 3339 timestamp",
+        ),
+        (
+            json!({
+                "uploadUrl": upload_session_url(&server, "missing-exp"),
+                "nextExpectedRanges": ["0-"]
+            }),
+            "RFC 3339 timestamp",
+        ),
+    ] {
+        server.reset_recorded();
+        server.enqueue(MockResponse::ok_json(&body));
+        let err = endpoint
+            .write_stream(
+                "op-bad-exp",
+                &path,
+                total_size,
+                mtime_ms,
+                Box::pin(Cursor::new(payload.clone())),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_substr),
+            "expected {expected_substr} error for {body}, got: {msg}"
+        );
+        assert_eq!(
+            server.recorded_requests().len(),
+            1,
+            "malformed/missing expirationDateTime must fail before sending any chunk PUT"
+        );
+    }
+}

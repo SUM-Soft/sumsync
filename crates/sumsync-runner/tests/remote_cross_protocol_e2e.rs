@@ -207,6 +207,93 @@ async fn replan_zero_actions(
     );
 }
 
+/// Checks **I1** idempotency while allowing Apache `mod_dav_fs`'s weak-to-strong `ETag`
+/// promotion (`W/"<tag>"` -> `"<tag>"` across a 1-second boundary with identical `size` and
+/// `mtime_ms`) to perform at most one `RecordBaselineOnly` refresh before asserting strictly 0
+/// actions on the subsequent immediate re-plan.
+async fn replan_zero_actions_allowing_weak_etag_upgrade(
+    state_dir: &TempDir,
+    store: Arc<Mutex<StateStore>>,
+    job: &JobRecord,
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+) {
+    let plan_store = StateStore::open(state_dir.join("state.db")).expect("reopen StateStore");
+    let cancel = CancellationToken::new();
+    let events = EventEmitter::noop();
+    let replan = plan_job_with_endpoints(
+        &plan_store,
+        job,
+        left.as_ref(),
+        right.as_ref(),
+        PlanOptions::default(),
+        &cancel,
+        &events,
+    )
+    .await
+    .expect("replan succeeds");
+    if replan.diff_plan.actions.is_empty() {
+        return;
+    }
+
+    let mut all_weak_upgrades = true;
+    for action in &replan.diff_plan.actions {
+        let sumsync_model::Action::RecordBaselineOnly { path } = action else {
+            all_weak_upgrades = false;
+            break;
+        };
+        let Some(base) = plan_store
+            .get_baseline_entry(&job.job_id, path)
+            .ok()
+            .flatten()
+        else {
+            all_weak_upgrades = false;
+            break;
+        };
+        let l = left.stat(path).await.ok().flatten();
+        let r = right.stat(path).await.ok().flatten();
+        let side_promoted = |b_etag: Option<&str>, entry: Option<&sumsync_model::FileEntry>| {
+            let Some(b) = b_etag else { return false };
+            let Some(cur) = entry.and_then(|e| e.etag.as_deref()) else {
+                return false;
+            };
+            b.strip_prefix("W/") == Some(cur)
+        };
+        let same_size_mtime = l.as_ref().is_some_and(|e| e.size == base.size)
+            && r.as_ref().is_some_and(|e| e.size == base.size)
+            && l.as_ref().is_some_and(|e| e.mtime_ms == base.left_mtime_ms)
+            && r.as_ref()
+                .is_some_and(|e| e.mtime_ms == base.right_mtime_ms);
+        if !same_size_mtime
+            || (!side_promoted(base.left_etag.as_deref(), l.as_ref())
+                && !side_promoted(base.right_etag.as_deref(), r.as_ref()))
+        {
+            all_weak_upgrades = false;
+            break;
+        }
+    }
+    assert!(
+        all_weak_upgrades,
+        "I1 violation: expected 0 actions (or weak->strong ETag RecordBaselineOnly), got {:?}",
+        replan.diff_plan.actions
+    );
+    drop(plan_store);
+
+    // Wait past Apache `mod_dav_fs`'s 1-second weak-ETag window so every file in this batch has
+    // graduated to a strong ETag before the single baseline refresh sync.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    sync_job_with_endpoints(
+        store,
+        job,
+        Arc::clone(&left),
+        Arc::clone(&right),
+        sync_opts(),
+    )
+    .await
+    .expect("baseline refresh sync succeeds");
+    replan_zero_actions(state_dir, job, left.as_ref(), right.as_ref()).await;
+}
+
 async fn verify_conflict_preserves_both_bytes(
     ep: &dyn StorageEndpoint,
     expected_a: &[u8],
@@ -617,7 +704,14 @@ async fn run_remote_to_remote_matrix(
             .as_deref(),
         Some(&b"right-origin"[..])
     );
-    replan_zero_actions(&state_tw, &job_tw, left.as_ref(), right.as_ref()).await;
+    replan_zero_actions_allowing_weak_etag_upgrade(
+        &state_tw,
+        Arc::clone(&store_tw),
+        &job_tw,
+        Arc::clone(&left),
+        Arc::clone(&right),
+    )
+    .await;
 
     // Concurrent modification conflict -> I2 preserves both versions.
     write_ep(left.as_ref(), &rel("shared/from-left.txt"), b"left-edit-v2").await;
@@ -639,7 +733,14 @@ async fn run_remote_to_remote_matrix(
     assert_eq!(out_conflict.run.status, RunStatus::Completed);
     verify_conflict_preserves_both_bytes(left.as_ref(), b"left-edit-v2", b"right-edit-v2").await;
     verify_conflict_preserves_both_bytes(right.as_ref(), b"left-edit-v2", b"right-edit-v2").await;
-    replan_zero_actions(&state_tw, &job_tw, left.as_ref(), right.as_ref()).await;
+    replan_zero_actions_allowing_weak_etag_upgrade(
+        &state_tw,
+        Arc::clone(&store_tw),
+        &job_tw,
+        Arc::clone(&left),
+        Arc::clone(&right),
+    )
+    .await;
 
     // I11: File -> Dir transition on left propagates safely to right (even when !supports_dir_move).
     write_ep(left.as_ref(), &rel("morph"), b"originally-file").await;
@@ -677,7 +778,14 @@ async fn run_remote_to_remote_matrix(
             .as_deref(),
         Some(&b"now-dir"[..])
     );
-    replan_zero_actions(&state_tw, &job_tw, left.as_ref(), right.as_ref()).await;
+    replan_zero_actions_allowing_weak_etag_upgrade(
+        &state_tw,
+        Arc::clone(&store_tw),
+        &job_tw,
+        Arc::clone(&left),
+        Arc::clone(&right),
+    )
+    .await;
 
     // 2. Mirror: left -> right copy AND deletes right-only file + I1 idempotency.
     let state_m = TempDir::new(&format!("{tag}-mirror"));
@@ -716,7 +824,14 @@ async fn run_remote_to_remote_matrix(
             .is_none(),
         "{tag} Mirror must delete right-only file"
     );
-    replan_zero_actions(&state_m, &job_m, left.as_ref(), right.as_ref()).await;
+    replan_zero_actions_allowing_weak_etag_upgrade(
+        &state_m,
+        Arc::clone(&store_m),
+        &job_m,
+        Arc::clone(&left),
+        Arc::clone(&right),
+    )
+    .await;
 
     // 3. Update: copies new/updated from left -> right without deleting right-only files.
     let state_u = TempDir::new(&format!("{tag}-update"));
@@ -750,7 +865,14 @@ async fn run_remote_to_remote_matrix(
             .as_deref(),
         Some(&b"keep-in-update"[..])
     );
-    replan_zero_actions(&state_u, &job_u, left.as_ref(), right.as_ref()).await;
+    replan_zero_actions_allowing_weak_etag_upgrade(
+        &state_u,
+        Arc::clone(&store_u),
+        &job_u,
+        Arc::clone(&left),
+        Arc::clone(&right),
+    )
+    .await;
 }
 
 // ============================================================================
@@ -1293,8 +1415,20 @@ async fn real_local_sftp_all_modes_and_invariants() {
     )
     .await;
 
-    // I10: Unreadable remote directory barrier (real root-owned 0700 dir in /data/barrier).
+    // I10: Unreadable remote directory barrier (real root-owned 0700 dir in /data/barrier)
+    // verified through BOTH scan() AND full planner+sync (I10b).
     if let Ok(barrier_root) = std::env::var("SUMSYNC_OPENSSH_BARRIER_ROOT") {
+        let barrier_local = TempDir::new("real-sftp-barrier-local");
+        let barrier_state = TempDir::new("real-sftp-barrier-state");
+        fs::create_dir_all(barrier_local.join("unreadable")).unwrap();
+        fs::write(barrier_local.join("unreadable/keep.txt"), b"sftp-keep").unwrap();
+        let (b_store, b_job) = open_job(
+            &barrier_state,
+            &EndpointConfig::local(barrier_local.path()),
+            &right_cfg,
+            base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+        );
+        let b_left = build_local_ep("left", barrier_local.path(), &b_job);
         let barrier_ep = make_sftp_ep(
             "right",
             "live-sftp-barrier",
@@ -1305,7 +1439,7 @@ async fn real_local_sftp_all_modes_and_invariants() {
             Some(barrier_root),
             kh_path.clone(),
             KnownHostsPolicy::Strict,
-            "sftp-barrier",
+            &b_job.job_id,
             false,
         )
         .await;
@@ -1323,7 +1457,152 @@ async fn real_local_sftp_all_modes_and_invariants() {
             "I10 violation: expected PermissionDenied barrier on 'unreadable', got {:?}",
             snapshot.issues
         );
+        // Seed a baseline entry matching the live local file so Left is classified as Unchanged
+        // and the planner WOULD delete `unreadable/keep.txt` on Left if the barrier failed (I10b).
+        let local_entry = b_left
+            .stat(&rel("unreadable/keep.txt"))
+            .await
+            .expect("stat local SFTP barrier file")
+            .expect("local SFTP barrier file exists");
+        {
+            let mut s = b_store.lock().unwrap();
+            let b_lease = s
+                .acquire_lease(&b_job.job_id, "seed-i10b", 60_000, now_ms())
+                .unwrap();
+            s.upsert_baseline_entry(
+                &b_lease,
+                &sumsync_model::BaselineEntry {
+                    path: rel("unreadable/keep.txt"),
+                    kind: sumsync_model::EntryKind::File,
+                    size: local_entry.size,
+                    left_file_id: local_entry.file_id,
+                    right_file_id: None,
+                    left_mtime_ms: local_entry.mtime_ms,
+                    right_mtime_ms: local_entry.mtime_ms,
+                    left_etag: None,
+                    right_etag: None,
+                    left_ctag: None,
+                    right_ctag: None,
+                    hash: None,
+                    symlink_target: None,
+                    synced_at_ms: local_entry.mtime_ms,
+                },
+            )
+            .expect("seed SFTP barrier baseline");
+            s.release_lease(&b_lease).unwrap();
+        }
+        let b_out = sync_job_with_endpoints(
+            Arc::clone(&b_store),
+            &b_job,
+            b_left,
+            barrier_ep,
+            sync_opts(),
+        )
+        .await
+        .expect("I10b SFTP barrier sync");
+        assert!(
+            b_out.plan.issues.iter().any(|i| matches!(
+                i.kind,
+                PlanIssueKind::SubtreeScanIncomplete { .. }
+                    | PlanIssueKind::ScanPermissionDenied { .. }
+            )),
+            "I10b violation: expected planner barrier issue on live SFTP, got {:?}",
+            b_out.plan.issues
+        );
+        assert!(
+            b_out.plan.actions.is_empty(),
+            "I10b violation: barrier must emit 0 actions on live SFTP, got {:?}",
+            b_out.plan.actions
+        );
+        assert!(
+            b_out.plan.conflicts.is_empty(),
+            "I10b violation: barrier must emit 0 conflicts on live SFTP, got {:?}",
+            b_out.plan.conflicts
+        );
+        assert!(barrier_local.join("unreadable/keep.txt").exists());
+        assert!(
+            b_store
+                .lock()
+                .unwrap()
+                .get_baseline_entry(&b_job.job_id, &rel("unreadable/keep.txt"))
+                .unwrap()
+                .is_some(),
+            "I10b violation: barrier must preserve baseline row for unreadable/keep.txt"
+        );
     }
+
+    // I11: File -> Dir -> File (ReplaceSubtree) on live OpenSSH SFTP.
+    let i11_sftp_dir = format!("i11-{}", Uuid::new_v4().simple());
+    root_ep
+        .create_dir_all(&rel(&i11_sftp_dir))
+        .await
+        .expect("mkdir sftp i11");
+    let i11_local = TempDir::new("real-sftp-i11-local");
+    let i11_state = TempDir::new("real-sftp-i11-state");
+    let (i11_store, i11_job) = open_job(
+        &i11_state,
+        &EndpointConfig::local(i11_local.path()),
+        &right_cfg,
+        base_config(SyncMode::TwoWay, ConflictPolicy::KeepBothRename),
+    );
+    let i11_left = build_local_ep("left", i11_local.path(), &i11_job);
+    let i11_right: Arc<dyn StorageEndpoint> = make_sftp_ep(
+        "right",
+        "live-sftp-i11",
+        host.clone(),
+        port,
+        user.clone(),
+        password.clone(),
+        Some(format!("{}/{i11_sftp_dir}", root.trim_end_matches('/'))),
+        kh_path.clone(),
+        KnownHostsPolicy::Strict,
+        &i11_job.job_id,
+        false,
+    )
+    .await;
+    fs::write(i11_local.join("morph"), b"sftp-file-v1").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    fs::remove_file(i11_local.join("morph")).unwrap();
+    fs::create_dir_all(i11_local.join("morph")).unwrap();
+    fs::write(i11_local.join("morph/leaf.txt"), b"sftp-dir-v2").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ep(i11_right.as_ref(), &rel("morph/leaf.txt"))
+            .await
+            .as_deref(),
+        Some(&b"sftp-dir-v2"[..])
+    );
+    fs::remove_dir_all(i11_local.join("morph")).unwrap();
+    fs::write(i11_local.join("morph"), b"sftp-file-v3").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ep(i11_right.as_ref(), &rel("morph")).await.as_deref(),
+        Some(&b"sftp-file-v3"[..])
+    );
 
     // Mirror (copies + deletes right-only) & Update (copies + preserves right-only) on clean subdirs.
     let sftp_mirror_dir = format!("mirror-{}", Uuid::new_v4().simple());
@@ -1537,13 +1816,24 @@ async fn real_local_webdav_all_modes_and_invariants() {
     )
     .await;
 
-    // I10: HTTP 403 directory barrier.
+    // I10: HTTP 403 directory barrier verified through scan() AND full planner+sync (I10b).
     if let Ok(barrier_url) = std::env::var("SUMSYNC_WEBDAV_BARRIER_URL") {
+        let b_local = TempDir::new("real-dav-barrier-local");
+        let b_state = TempDir::new("real-dav-barrier-state");
+        fs::create_dir_all(b_local.join("forbidden")).unwrap();
+        fs::write(b_local.join("forbidden/keep.txt"), b"dav-keep").unwrap();
+        let (b_store, b_job) = open_job(
+            &b_state,
+            &EndpointConfig::local(b_local.path()),
+            &right_cfg,
+            base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+        );
+        let b_left = build_local_ep("left", b_local.path(), &b_job);
         let barrier = make_webdav_ep(
             "right",
             "live-dav-barrier",
             barrier_url,
-            "dav-barrier",
+            &b_job.job_id,
             true,
         );
         let ScanResult::Full { snapshot, .. } = barrier.scan(None).await.expect("barrier scan")
@@ -1555,6 +1845,73 @@ async fn real_local_webdav_all_modes_and_invariants() {
             ScanIssue::PermissionDenied { path, is_directory: true, .. }
                 if path == &rel("forbidden")
         )));
+        // Seed a baseline entry matching the live local file so Left is classified as Unchanged
+        // and the planner WOULD delete `forbidden/keep.txt` on Left if the barrier failed (I10b).
+        let local_entry = b_left
+            .stat(&rel("forbidden/keep.txt"))
+            .await
+            .expect("stat local WebDAV barrier file")
+            .expect("local WebDAV barrier file exists");
+        {
+            let mut s = b_store.lock().unwrap();
+            let b_lease = s
+                .acquire_lease(&b_job.job_id, "seed-i10b", 60_000, now_ms())
+                .unwrap();
+            s.upsert_baseline_entry(
+                &b_lease,
+                &sumsync_model::BaselineEntry {
+                    path: rel("forbidden/keep.txt"),
+                    kind: sumsync_model::EntryKind::File,
+                    size: local_entry.size,
+                    left_file_id: local_entry.file_id,
+                    right_file_id: None,
+                    left_mtime_ms: local_entry.mtime_ms,
+                    right_mtime_ms: local_entry.mtime_ms,
+                    left_etag: None,
+                    right_etag: None,
+                    left_ctag: None,
+                    right_ctag: None,
+                    hash: None,
+                    symlink_target: None,
+                    synced_at_ms: local_entry.mtime_ms,
+                },
+            )
+            .expect("seed WebDAV barrier baseline");
+            s.release_lease(&b_lease).unwrap();
+        }
+        let b_out =
+            sync_job_with_endpoints(Arc::clone(&b_store), &b_job, b_left, barrier, sync_opts())
+                .await
+                .expect("I10b WebDAV barrier sync");
+        assert!(
+            b_out.plan.issues.iter().any(|i| matches!(
+                i.kind,
+                PlanIssueKind::SubtreeScanIncomplete { .. }
+                    | PlanIssueKind::ScanPermissionDenied { .. }
+            )),
+            "I10b violation: expected planner barrier issue on live WebDAV, got {:?}",
+            b_out.plan.issues
+        );
+        assert!(
+            b_out.plan.actions.is_empty(),
+            "I10b violation: barrier must emit 0 actions on live WebDAV, got {:?}",
+            b_out.plan.actions
+        );
+        assert!(
+            b_out.plan.conflicts.is_empty(),
+            "I10b violation: barrier must emit 0 conflicts on live WebDAV, got {:?}",
+            b_out.plan.conflicts
+        );
+        assert!(b_local.join("forbidden/keep.txt").exists());
+        assert!(
+            b_store
+                .lock()
+                .unwrap()
+                .get_baseline_entry(&b_job.job_id, &rel("forbidden/keep.txt"))
+                .unwrap()
+                .is_some(),
+            "I10b violation: barrier must preserve baseline row for forbidden/keep.txt"
+        );
     }
 }
 
@@ -1701,6 +2058,27 @@ async fn real_local_s3_all_modes_and_invariants() {
     );
     replan_zero_actions(&state_i11, &job_i11, left_i11.as_ref(), right_i11.as_ref()).await;
 
+    // I11: Dir -> File ReplaceSubtree on live S3 as well.
+    fs::remove_dir_all(local_i11.join("swapnode")).unwrap();
+    fs::write(local_i11.join("swapnode"), b"file-again").unwrap();
+    let out_i11_back = sync_job_with_endpoints(
+        Arc::clone(&store_i11),
+        &job_i11,
+        Arc::clone(&left_i11),
+        Arc::clone(&right_i11),
+        sync_opts(),
+    )
+    .await
+    .expect("S3 I11 Dir->File sync");
+    assert_eq!(out_i11_back.run.status, RunStatus::Completed);
+    assert_eq!(
+        read_ep(right_i11.as_ref(), &rel("swapnode"))
+            .await
+            .as_deref(),
+        Some(&b"file-again"[..])
+    );
+    replan_zero_actions(&state_i11, &job_i11, left_i11.as_ref(), right_i11.as_ref()).await;
+
     // Mirror (copies + deletes right-only) & Update (copies + preserves right-only) on clean prefixes.
     let right_m = make_s3_ep(
         "right",
@@ -1752,7 +2130,7 @@ async fn real_local_s3_all_modes_and_invariants() {
         &job_i11,
         Arc::clone(&left_i11),
         missing_s3,
-        &local_i11.join("swapnode/inner.txt"),
+        &local_i11.join("swapnode"),
     )
     .await;
 }
@@ -1980,18 +2358,29 @@ async fn real_local_smb_all_modes_and_invariants() {
     )
     .await;
 
-    // I10: Unreadable subdir barrier on real Samba share.
+    // I10: Unreadable subdir barrier on real Samba share verified via scan() AND planner+sync.
     if let Ok(barrier_root) = std::env::var("SUMSYNC_SAMBA_BARRIER_ROOT") {
+        let b_local = TempDir::new("real-smb-barrier-local");
+        let b_state = TempDir::new("real-smb-barrier-state");
+        fs::create_dir_all(b_local.join("unreadable")).unwrap();
+        fs::write(b_local.join("unreadable/keep.txt"), b"smb-keep").unwrap();
+        let (b_store, b_job) = open_job(
+            &b_state,
+            &EndpointConfig::local(b_local.path()),
+            &right_cfg,
+            base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+        );
+        let b_left = build_local_ep("left", b_local.path(), &b_job);
         let barrier_ep = make_smb_ep(
             "right",
             "live-smb-barrier",
-            host,
+            host.clone(),
             port,
-            share,
-            user,
-            password,
+            share.clone(),
+            user.clone(),
+            password.clone(),
             Some(barrier_root),
-            "smb-barrier",
+            &b_job.job_id,
         )
         .await;
         barrier_ep.probe_root().await.expect("SMB barrier probe");
@@ -2009,7 +2398,302 @@ async fn real_local_smb_all_modes_and_invariants() {
             "I10 violation: expected PermissionDenied on Samba 'unreadable', got {:?}",
             snapshot.issues
         );
+        // Seed a baseline entry matching the live local file so Left is classified as Unchanged
+        // and the planner WOULD delete `unreadable/keep.txt` on Left if the barrier failed (I10b).
+        let local_entry = b_left
+            .stat(&rel("unreadable/keep.txt"))
+            .await
+            .expect("stat local SMB barrier file")
+            .expect("local SMB barrier file exists");
+        {
+            let mut s = b_store.lock().unwrap();
+            let b_lease = s
+                .acquire_lease(&b_job.job_id, "seed-i10b", 60_000, now_ms())
+                .unwrap();
+            s.upsert_baseline_entry(
+                &b_lease,
+                &sumsync_model::BaselineEntry {
+                    path: rel("unreadable/keep.txt"),
+                    kind: sumsync_model::EntryKind::File,
+                    size: local_entry.size,
+                    left_file_id: local_entry.file_id,
+                    right_file_id: None,
+                    left_mtime_ms: local_entry.mtime_ms,
+                    right_mtime_ms: local_entry.mtime_ms,
+                    left_etag: None,
+                    right_etag: None,
+                    left_ctag: None,
+                    right_ctag: None,
+                    hash: None,
+                    symlink_target: None,
+                    synced_at_ms: local_entry.mtime_ms,
+                },
+            )
+            .expect("seed SMB barrier baseline");
+            s.release_lease(&b_lease).unwrap();
+        }
+        let b_out = sync_job_with_endpoints(
+            Arc::clone(&b_store),
+            &b_job,
+            b_left,
+            barrier_ep,
+            sync_opts(),
+        )
+        .await
+        .expect("I10b SMB barrier sync");
+        assert!(
+            b_out.plan.issues.iter().any(|i| matches!(
+                i.kind,
+                PlanIssueKind::SubtreeScanIncomplete { .. }
+                    | PlanIssueKind::ScanPermissionDenied { .. }
+            )),
+            "I10b violation: expected planner barrier issue on live Samba, got {:?}",
+            b_out.plan.issues
+        );
+        assert!(
+            b_out.plan.actions.is_empty(),
+            "I10b violation: barrier must emit 0 actions on live Samba, got {:?}",
+            b_out.plan.actions
+        );
+        assert!(
+            b_out.plan.conflicts.is_empty(),
+            "I10b violation: barrier must emit 0 conflicts on live Samba, got {:?}",
+            b_out.plan.conflicts
+        );
+        assert!(b_local.join("unreadable/keep.txt").exists());
+        assert!(
+            b_store
+                .lock()
+                .unwrap()
+                .get_baseline_entry(&b_job.job_id, &rel("unreadable/keep.txt"))
+                .unwrap()
+                .is_some(),
+            "I10b violation: barrier must preserve baseline row for unreadable/keep.txt"
+        );
     }
+
+    // I11: File -> Dir -> File (ReplaceSubtree) on live Samba.
+    let i11_smb_prefix = format!("xproto-smb-i11-{}", Uuid::new_v4().simple());
+    parent
+        .create_dir_all(&rel(&i11_smb_prefix))
+        .await
+        .expect("mkdir SMB i11");
+    let i11_local = TempDir::new("real-smb-i11-local");
+    let i11_state = TempDir::new("real-smb-i11-state");
+    let (i11_store, i11_job) = open_job(
+        &i11_state,
+        &EndpointConfig::local(i11_local.path()),
+        &right_cfg,
+        base_config(SyncMode::TwoWay, ConflictPolicy::KeepBothRename),
+    );
+    let i11_left = build_local_ep("left", i11_local.path(), &i11_job);
+    let i11_right: Arc<dyn StorageEndpoint> = make_smb_ep(
+        "right",
+        "live-smb-i11",
+        host.clone(),
+        port,
+        share.clone(),
+        user.clone(),
+        password.clone(),
+        Some(i11_smb_prefix),
+        &i11_job.job_id,
+    )
+    .await;
+    fs::write(i11_local.join("morph"), b"smb-file-v1").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    fs::remove_file(i11_local.join("morph")).unwrap();
+    fs::create_dir_all(i11_local.join("morph")).unwrap();
+    fs::write(i11_local.join("morph/leaf.txt"), b"smb-dir-v2").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ep(i11_right.as_ref(), &rel("morph/leaf.txt"))
+            .await
+            .as_deref(),
+        Some(&b"smb-dir-v2"[..])
+    );
+    fs::remove_dir_all(i11_local.join("morph")).unwrap();
+    fs::write(i11_local.join("morph"), b"smb-file-v3").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&i11_store),
+        &i11_job,
+        Arc::clone(&i11_left),
+        Arc::clone(&i11_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_ep(i11_right.as_ref(), &rel("morph")).await.as_deref(),
+        Some(&b"smb-file-v3"[..])
+    );
+
+    // I3 / I4: Live Samba forced non-atomic Case C recovery (`with_forced_non_atomic`).
+    let cc_prefix = format!("xproto-smb-casec-{}", Uuid::new_v4().simple());
+    parent
+        .create_dir_all(&rel(&cc_prefix))
+        .await
+        .expect("mkdir SMB case-c");
+    let cc_local = TempDir::new("real-smb-casec-local");
+    let cc_state = TempDir::new("real-smb-casec-state");
+    let mut cc_cfg = base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview);
+    cc_cfg.safety.allow_non_atomic_overwrite = true;
+    let (cc_store, cc_job) = open_job(
+        &cc_state,
+        &EndpointConfig::local(cc_local.path()),
+        &right_cfg,
+        cc_cfg,
+    );
+    let cc_left = build_local_ep("left", cc_local.path(), &cc_job);
+    let cc_store_sec = Arc::new(MemorySecretStore::new());
+    let cc_key = remote_secret_key(
+        RemoteProtocol::Smb,
+        RemoteSecretField::Password,
+        "live-smb-cc",
+    )
+    .unwrap();
+    cc_store_sec
+        .set_secret(&cc_key, SecretString::from(password))
+        .await
+        .unwrap();
+    let cc_right: Arc<dyn StorageEndpoint> = Arc::new(
+        SmbEndpoint::new(
+            "right",
+            SmbEndpointConfig {
+                profile_name: "live-smb-cc".to_owned(),
+                host,
+                port,
+                share,
+                domain: None,
+                username: user,
+                base_path: Some(cc_prefix),
+                root_path: None,
+                require_encryption: false,
+                require_signing: true,
+                secret_store: cc_store_sec,
+            },
+        )
+        .unwrap()
+        .with_job_id(&cc_job.job_id)
+        .with_forced_non_atomic(),
+    );
+    cc_right.probe_root().await.expect("SMB case-c probe");
+    assert!(!cc_right.capabilities().supports_atomic_rename);
+    fs::write(cc_local.join("casec.txt"), b"smb-casec-v1").unwrap();
+    sync_job_with_endpoints(
+        Arc::clone(&cc_store),
+        &cc_job,
+        Arc::clone(&cc_left),
+        Arc::clone(&cc_right),
+        sync_opts(),
+    )
+    .await
+    .expect("SMB case-c baseline");
+    let v1_entry = cc_right
+        .stat(&rel("casec.txt"))
+        .await
+        .unwrap()
+        .expect("v1 on SMB");
+    let v1_pre = ExpectedEntryState::from_entry(&v1_entry);
+    let cc_run_id = "smbcasec";
+    let cc_op_id = "op-smb-casec";
+    let cc_started_ms: i64 = 1_767_225_600_000;
+    let cc_backup_rel =
+        rel(".sumsync-versions/2026-01-01_00-00-00_smbcasec/op-smb-casec/casec.txt");
+    if let Some(p) = cc_backup_rel.parent() {
+        cc_right.create_dir_all(&p).await.unwrap();
+    }
+    cc_right
+        .move_entry_if_unchanged(
+            &rel("casec.txt"),
+            &cc_backup_rel,
+            &v1_pre,
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap();
+    write_ep(cc_right.as_ref(), &rel("casec.txt"), b"PARTIAL-SMB").await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let v2_bytes = b"smb-casec-v2-converged";
+    fs::write(cc_local.join("casec.txt"), v2_bytes).unwrap();
+    {
+        let mut s = cc_store.lock().unwrap();
+        let lease = s
+            .acquire_lease(&cc_job.job_id, "smb-casec-seed", 60_000, cc_started_ms)
+            .unwrap();
+        s.start_sync_run(&lease, cc_run_id, RunStatus::Running, cc_started_ms)
+            .unwrap();
+        s.insert_journal_entries(
+            &lease,
+            &[NewJournalEntry {
+                run_id: cc_run_id.to_owned(),
+                op_index: 0,
+                op_id: cc_op_id.to_owned(),
+                action_group_id: None,
+                resumed_from_op_id: None,
+                rel_path: rel("casec.txt"),
+                action: Action::Copy {
+                    from: Side::Left,
+                    to: Side::Right,
+                    path: rel("casec.txt"),
+                    expected_target: v1_pre.clone(),
+                    action_group_id: None,
+                },
+                status: JournalStatus::InProgress,
+                source_pre_state: None,
+                target_pre_state: Some(v1_pre),
+                expected_size: Some(v2_bytes.len() as u64),
+                expected_hash: Some(compute_bytes_hash(v2_bytes, HashAlgorithm::Blake3)),
+                upload_session_url_enc: None,
+                session_expires_ms: None,
+                bytes_transferred: 0,
+                total_bytes: v2_bytes.len() as u64,
+                last_error: Some("simulated crash mid non-atomic SMB write".to_owned()),
+                updated_at_ms: cc_started_ms,
+            }],
+        )
+        .unwrap();
+    }
+    let cc_out = sync_job_with_endpoints(
+        Arc::clone(&cc_store),
+        &cc_job,
+        Arc::clone(&cc_left),
+        Arc::clone(&cc_right),
+        sync_opts(),
+    )
+    .await
+    .expect("SMB case-c recovery sync");
+    assert_eq!(cc_out.run.status, RunStatus::Completed);
+    assert_eq!(
+        StateStore::open(cc_state.join("state.db"))
+            .unwrap()
+            .get_journal_entry(cc_op_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        JournalStatus::Aborted
+    );
+    assert_eq!(
+        read_ep(cc_right.as_ref(), &rel("casec.txt"))
+            .await
+            .as_deref(),
+        Some(&v2_bytes[..])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2182,4 +2866,1312 @@ async fn real_remote_to_remote_smb_s3_and_sftp_s3() {
         )
         .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn mock_remote_to_remote_sftp_smb_sftp_webdav_and_webdav_s3() {
+    // 1. SFTP <-> SMB
+    let sftp_root_1 = TempDir::new("r2r-sftp-smb-root");
+    let sftp_srv_1 = TestSftpServer::start(sftp_root_1.path().to_path_buf(), true)
+        .await
+        .unwrap();
+    let kh_1 = TempDir::new("r2r-sftp-smb-kh");
+    let sftp_1 = make_sftp_ep(
+        "left",
+        "r2r-sftp1",
+        "127.0.0.1".to_owned(),
+        sftp_srv_1.port(),
+        "testuser".to_owned(),
+        "pw".to_owned(),
+        Some("/".to_owned()),
+        kh_1.join("known_hosts"),
+        KnownHostsPolicy::AcceptNew,
+        "r2r-sftp-smb",
+        false,
+    )
+    .await;
+    sftp_1.probe_root().await.unwrap();
+    let smb_backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    let smb_sec = Arc::new(MemorySecretStore::new());
+    smb_sec
+        .set_secret(
+            &remote_secret_key(RemoteProtocol::Smb, RemoteSecretField::Password, "r2r-smb1")
+                .unwrap(),
+            SecretString::from("pw"),
+        )
+        .await
+        .unwrap();
+    let smb_1 = Arc::new(
+        smb_backend
+            .build_endpoint(
+                "right",
+                SmbEndpointConfig {
+                    profile_name: "r2r-smb1".to_owned(),
+                    host: "mock.local".to_owned(),
+                    port: DEFAULT_SMB_PORT,
+                    share: "cs".to_owned(),
+                    domain: None,
+                    username: "u".to_owned(),
+                    base_path: None,
+                    root_path: None,
+                    require_encryption: false,
+                    require_signing: true,
+                    secret_store: smb_sec,
+                },
+            )
+            .unwrap()
+            .with_job_id("r2r-sftp-smb"),
+    );
+    smb_1.probe_root().await.unwrap();
+    run_remote_to_remote_matrix(
+        sftp_1,
+        smb_1,
+        EndpointConfig::Sftp {
+            profile: "r2r-sftp1".to_owned(),
+            root_path: None,
+        },
+        EndpointConfig::Smb {
+            profile: "r2r-smb1".to_owned(),
+            root_path: None,
+        },
+        "mock-sftp-smb",
+    )
+    .await;
+    sftp_srv_1.shutdown();
+
+    // 2. SFTP <-> WebDAV
+    let sftp_root_2 = TempDir::new("r2r-sftp-dav-root");
+    let sftp_srv_2 = TestSftpServer::start(sftp_root_2.path().to_path_buf(), true)
+        .await
+        .unwrap();
+    let kh_2 = TempDir::new("r2r-sftp-dav-kh");
+    let sftp_2 = make_sftp_ep(
+        "left",
+        "r2r-sftp2",
+        "127.0.0.1".to_owned(),
+        sftp_srv_2.port(),
+        "testuser".to_owned(),
+        "pw".to_owned(),
+        Some("/".to_owned()),
+        kh_2.join("known_hosts"),
+        KnownHostsPolicy::AcceptNew,
+        "r2r-sftp-dav",
+        false,
+    )
+    .await;
+    sftp_2.probe_root().await.unwrap();
+    let dav_srv_2 = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let dav_2 = make_webdav_ep(
+        "right",
+        "r2r-dav2",
+        dav_srv_2.endpoint_url(),
+        "r2r-sftp-dav",
+        true,
+    );
+    dav_2.probe_root().await.unwrap();
+    run_remote_to_remote_matrix(
+        sftp_2,
+        dav_2,
+        EndpointConfig::Sftp {
+            profile: "r2r-sftp2".to_owned(),
+            root_path: None,
+        },
+        EndpointConfig::WebDav {
+            profile: "r2r-dav2".to_owned(),
+            root_path: None,
+        },
+        "mock-sftp-dav",
+    )
+    .await;
+    sftp_srv_2.shutdown();
+
+    // 3. WebDAV <-> S3 (+ I3 orphan cleanup, I8 empty root, I10a, I12b)
+    let dav_srv_3 = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let s3_srv_3 = TestS3Server::start(MockS3Config::default()).await;
+    let dav_3 = make_webdav_ep(
+        "left",
+        "r2r-dav3",
+        dav_srv_3.endpoint_url(),
+        "r2r-dav-s3",
+        true,
+    );
+    dav_3.probe_root().await.unwrap();
+    let s3_3 = make_s3_ep(
+        "right",
+        "r2r-s3-3",
+        s3_srv_3.endpoint_url(),
+        s3_srv_3.bucket().to_owned(),
+        "us-east-1".to_owned(),
+        "AKIATEST".to_owned(),
+        "secret",
+        None,
+        "r2r-dav-s3",
+        true,
+    )
+    .await;
+    s3_3.probe_root().await.unwrap();
+    run_remote_to_remote_matrix(
+        Arc::clone(&dav_3) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&s3_3) as Arc<dyn StorageEndpoint>,
+        EndpointConfig::WebDav {
+            profile: "r2r-dav3".to_owned(),
+            root_path: None,
+        },
+        EndpointConfig::S3 {
+            profile: "r2r-s3-3".to_owned(),
+            root_path: None,
+        },
+        "mock-dav-s3",
+    )
+    .await;
+
+    // Fresh-endpoint restart + I3 orphan temp + I8 empty root + I12 PreCommitHook abort on R2R.
+    let fault_state = TempDir::new("r2r-fault-state");
+    let (f_store, f_job) = open_job(
+        &fault_state,
+        &EndpointConfig::WebDav {
+            profile: "r2r-dav3".to_owned(),
+            root_path: None,
+        },
+        &EndpointConfig::S3 {
+            profile: "r2r-s3-3".to_owned(),
+            root_path: None,
+        },
+        base_config(SyncMode::TwoWay, ConflictPolicy::KeepBothRename),
+    );
+    write_ep(dav_3.as_ref(), &rel("r2r-keep.txt"), b"r2r-data").await;
+    sync_job_with_endpoints(
+        Arc::clone(&f_store),
+        &f_job,
+        Arc::clone(&dav_3) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&s3_3) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    let job8 = sumsync_storage::job_prefix(&f_job.job_id);
+    let orphan = format!(".sumsync.tmp.{job8}.r2r");
+    s3_srv_3.seed_object(&orphan, b"partial").await;
+    let fresh_s3 = make_s3_ep(
+        "right",
+        "r2r-s3-3",
+        s3_srv_3.endpoint_url(),
+        s3_srv_3.bucket().to_owned(),
+        "us-east-1".to_owned(),
+        "AKIATEST".to_owned(),
+        "secret",
+        None,
+        &f_job.job_id,
+        true,
+    )
+    .await;
+    let fresh_dav = make_webdav_ep(
+        "left",
+        "r2r-dav3",
+        dav_srv_3.endpoint_url(),
+        &f_job.job_id,
+        true,
+    );
+    sync_job_with_endpoints(
+        Arc::clone(&f_store),
+        &f_job,
+        Arc::clone(&fresh_dav) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&fresh_s3) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert!(s3_srv_3.read_object(&orphan).await.is_none());
+    assert_pre_commit_abort_preserves_target(fresh_s3.as_ref(), &rel("r2r-keep.txt")).await;
+    let empty_s3_srv = TestS3Server::start(MockS3Config::default()).await;
+    let empty_s3 = make_s3_ep(
+        "right",
+        "r2r-empty",
+        empty_s3_srv.endpoint_url(),
+        empty_s3_srv.bucket().to_owned(),
+        "us-east-1".to_owned(),
+        "AKIATEST".to_owned(),
+        "secret",
+        None,
+        &f_job.job_id,
+        true,
+    )
+    .await;
+    let mut i8_job = f_job.clone();
+    i8_job.config.safety.block_if_root_empty = true;
+    f_store
+        .lock()
+        .unwrap()
+        .update_job(
+            &i8_job.job_id,
+            &i8_job.name,
+            &i8_job.config,
+            &i8_job.left_endpoint_json,
+            &i8_job.right_endpoint_json,
+            now_ms(),
+        )
+        .unwrap();
+    let i8_err = sync_job_with_endpoints(
+        Arc::clone(&f_store),
+        &i8_job,
+        Arc::clone(&fresh_dav) as Arc<dyn StorageEndpoint>,
+        empty_s3,
+        sync_opts(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        i8_err,
+        RunnerError::SafetyBlocked { ref violations, .. }
+            if violations.iter().any(|v| matches!(v, sumsync_model::SafetyViolation::PossibleUnmountedRoot { .. }))
+    ));
+
+    // R2R I4: mid-stream TCP drop during WebDAV PUT leaves target intact and retries cleanly.
+    let i4_s3 = TestS3Server::start(MockS3Config::default()).await;
+    let i4_dav = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    let i4_state = TempDir::new("r2r-i4-state");
+    let (i4_store, i4_job) = open_job(
+        &i4_state,
+        &EndpointConfig::S3 {
+            profile: "r2r-i4-s3".to_owned(),
+            root_path: None,
+        },
+        &EndpointConfig::WebDav {
+            profile: "r2r-i4-dav".to_owned(),
+            root_path: None,
+        },
+        base_config(SyncMode::TwoWay, ConflictPolicy::KeepBothRename),
+    );
+    let i4_left = make_s3_ep(
+        "left",
+        "r2r-i4-s3",
+        i4_s3.endpoint_url(),
+        i4_s3.bucket().to_owned(),
+        "us-east-1".to_owned(),
+        "AKIATEST".to_owned(),
+        "secret",
+        None,
+        &i4_job.job_id,
+        true,
+    )
+    .await;
+    i4_left.probe_root().await.unwrap();
+    let i4_right = make_webdav_ep(
+        "right",
+        "r2r-i4-dav",
+        i4_dav.endpoint_url(),
+        &i4_job.job_id,
+        true,
+    );
+    i4_right.probe_root().await.unwrap();
+    write_ep(i4_left.as_ref(), &rel("drop.bin"), b"initial-s3-data").await;
+    sync_job_with_endpoints(
+        Arc::clone(&i4_store),
+        &i4_job,
+        Arc::clone(&i4_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&i4_right) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    write_ep(i4_left.as_ref(), &rel("drop.bin"), b"updated-s3-payload-v2").await;
+    i4_dav
+        .drop_put_matching(Some(".sumsync.tmp.".to_owned()))
+        .await;
+    let i4_out = sync_job_with_endpoints(
+        Arc::clone(&i4_store),
+        &i4_job,
+        Arc::clone(&i4_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&i4_right) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .expect("R2R I4 drop sync returns outcome");
+    assert_eq!(
+        i4_dav.read_file("drop.bin").await.as_deref(),
+        if i4_out.actions_failed > 0 || i4_out.run.status != RunStatus::Completed {
+            Some(&b"initial-s3-data"[..])
+        } else {
+            Some(&b"updated-s3-payload-v2"[..])
+        },
+        "R2R I4 violation: mid-stream drop must never leave corrupted partial target"
+    );
+    let i4_retry = sync_job_with_endpoints(
+        Arc::clone(&i4_store),
+        &i4_job,
+        Arc::clone(&i4_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&i4_right) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(i4_retry.run.status, RunStatus::Completed);
+    assert_eq!(
+        i4_dav.read_file("drop.bin").await.as_deref(),
+        Some(&b"updated-s3-payload-v2"[..])
+    );
+
+    // R2R I10a: parent delete on Left (WebDAV) vs child create on Right (S3) preserves child.
+    let i10_dav = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let i10_s3 = TestS3Server::start(MockS3Config::default()).await;
+    let i10_state = TempDir::new("r2r-i10-state");
+    let (i10_store, i10_job) = open_job(
+        &i10_state,
+        &EndpointConfig::WebDav {
+            profile: "r2r-i10-dav".to_owned(),
+            root_path: None,
+        },
+        &EndpointConfig::S3 {
+            profile: "r2r-i10-s3".to_owned(),
+            root_path: None,
+        },
+        base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+    );
+    let i10_left = make_webdav_ep(
+        "left",
+        "r2r-i10-dav",
+        i10_dav.endpoint_url(),
+        &i10_job.job_id,
+        true,
+    );
+    i10_left.probe_root().await.unwrap();
+    let i10_right = make_s3_ep(
+        "right",
+        "r2r-i10-s3",
+        i10_s3.endpoint_url(),
+        i10_s3.bucket().to_owned(),
+        "us-east-1".to_owned(),
+        "AKIATEST".to_owned(),
+        "secret",
+        None,
+        &i10_job.job_id,
+        true,
+    )
+    .await;
+    i10_right.probe_root().await.unwrap();
+    write_ep(i10_left.as_ref(), &rel("parent/base.txt"), b"seed").await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&i10_right) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    let base_st = i10_left
+        .stat(&rel("parent/base.txt"))
+        .await
+        .unwrap()
+        .unwrap();
+    i10_left
+        .delete_entry_if_unchanged(
+            &rel("parent/base.txt"),
+            &ExpectedEntryState::from_entry(&base_st),
+        )
+        .await
+        .unwrap();
+    let dir_st = i10_left.stat(&rel("parent")).await.unwrap().unwrap();
+    i10_left
+        .delete_entry_if_unchanged(&rel("parent"), &ExpectedEntryState::from_entry(&dir_st))
+        .await
+        .unwrap();
+    write_ep(
+        i10_right.as_ref(),
+        &rel("parent/new-child.txt"),
+        b"keep-child",
+    )
+    .await;
+    sync_job_with_endpoints(
+        Arc::clone(&i10_store),
+        &i10_job,
+        Arc::clone(&i10_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&i10_right) as Arc<dyn StorageEndpoint>,
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        i10_s3.read_object("parent/new-child.txt").await.as_deref(),
+        Some(&b"keep-child"[..]),
+        "R2R I10a violation: child created on S3 must survive parent delete on WebDAV"
+    );
+
+    // R2R I12b: lease usurpation during sync_job_with_endpoints aborts with RunnerError::LeaseLost.
+    let i12_state = TempDir::new("r2r-i12b-state");
+    let (i12_store, i12_job) = open_job(
+        &i12_state,
+        &EndpointConfig::WebDav {
+            profile: "r2r-i12-dav".to_owned(),
+            root_path: None,
+        },
+        &EndpointConfig::S3 {
+            profile: "r2r-i12-s3".to_owned(),
+            root_path: None,
+        },
+        base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+    );
+    let i12_dav = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let i12_s3 = TestS3Server::start(MockS3Config::default()).await;
+    let i12_left = make_webdav_ep(
+        "left",
+        "r2r-i12-dav",
+        i12_dav.endpoint_url(),
+        &i12_job.job_id,
+        true,
+    );
+    i12_left.probe_root().await.unwrap();
+    write_ep(i12_left.as_ref(), &rel("no-sync.txt"), b"stale").await;
+    let i12_right_inner = make_s3_ep(
+        "right",
+        "r2r-i12-s3",
+        i12_s3.endpoint_url(),
+        i12_s3.bucket().to_owned(),
+        "us-east-1".to_owned(),
+        "AKIATEST".to_owned(),
+        "secret",
+        None,
+        &i12_job.job_id,
+        true,
+    )
+    .await;
+    i12_right_inner.probe_root().await.unwrap();
+    let i12_right: Arc<dyn StorageEndpoint> = Arc::new(UsurpR2r {
+        inner: i12_right_inner,
+        store: Arc::clone(&i12_store),
+        job_id: i12_job.job_id.clone(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let lease_err = sync_job_with_endpoints(
+        Arc::clone(&i12_store),
+        &i12_job,
+        i12_left,
+        i12_right,
+        sync_opts(),
+    )
+    .await
+    .expect_err("R2R I12b: usurped lease must fail with LeaseLost");
+    assert!(matches!(lease_err, RunnerError::LeaseLost { .. }));
+    assert!(i12_s3.read_object("no-sync.txt").await.is_none());
+}
+
+struct UsurpR2r {
+    inner: Arc<dyn StorageEndpoint>,
+    store: Arc<Mutex<StateStore>>,
+    job_id: String,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl StorageEndpoint for UsurpR2r {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> sumsync_model::EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<sumsync_model::RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.store.lock().unwrap().acquire_lease(
+                &self.job_id,
+                "r2r-usurper",
+                60_000,
+                now_ms() + 600_000,
+            );
+        }
+        self.inner.scan(cursor).await
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<sumsync_model::FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn read_stream(
+        &self,
+        path: &RelPath,
+        offset: u64,
+    ) -> Result<sumsync_storage::BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: sumsync_storage::BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<sumsync_storage::ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<sumsync_storage::WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner.create_symlink(path, target, expected).await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        exp_from: &ExpectedEntryState,
+        exp_to: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, exp_from, exp_to)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        target_path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, target_path, alg).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live Samba, OpenSSH SFTP, WebDAV, and S3 containers via SUMSYNC_* env vars"]
+#[allow(clippy::too_many_lines)]
+async fn real_remote_to_remote_sftp_smb_sftp_webdav_and_webdav_s3() {
+    // 1. SFTP <-> SMB
+    if let (
+        Ok(sftp_host),
+        Ok(sftp_user),
+        Ok(sftp_pw),
+        Ok(smb_host),
+        Ok(smb_share),
+        Ok(smb_user),
+        Ok(smb_pw),
+    ) = (
+        std::env::var("SUMSYNC_OPENSSH_HOST"),
+        std::env::var("SUMSYNC_OPENSSH_USER"),
+        std::env::var("SUMSYNC_OPENSSH_PASSWORD"),
+        std::env::var("SUMSYNC_SAMBA_HOST"),
+        std::env::var("SUMSYNC_SAMBA_SHARE"),
+        std::env::var("SUMSYNC_SAMBA_USER"),
+        std::env::var("SUMSYNC_SAMBA_PASSWORD"),
+    ) {
+        let sftp_port = std::env::var("SUMSYNC_OPENSSH_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(22);
+        let sftp_root =
+            std::env::var("SUMSYNC_OPENSSH_ROOT").unwrap_or_else(|_| "/data/root".to_owned());
+        let smb_port = std::env::var("SUMSYNC_SAMBA_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(DEFAULT_SMB_PORT);
+        let tag = format!("r2r-sftp-smb-{}", Uuid::new_v4().simple());
+        let kh = TempDir::new("real-r2r-sftp-smb-kh");
+        let kh_path = kh.join("known_hosts");
+
+        let sp = make_sftp_ep(
+            "left",
+            "r2r-ss-sp",
+            sftp_host.clone(),
+            sftp_port,
+            sftp_user.clone(),
+            sftp_pw.clone(),
+            Some(sftp_root.clone()),
+            kh_path.clone(),
+            KnownHostsPolicy::AcceptNew,
+            &tag,
+            false,
+        )
+        .await;
+        sp.probe_root().await.unwrap();
+        sp.create_dir_all(&rel(&tag)).await.unwrap();
+        let left = make_sftp_ep(
+            "left",
+            "r2r-ss-s",
+            sftp_host,
+            sftp_port,
+            sftp_user,
+            sftp_pw,
+            Some(format!("{}/{tag}", sftp_root.trim_end_matches('/'))),
+            kh_path,
+            KnownHostsPolicy::Strict,
+            &tag,
+            false,
+        )
+        .await;
+        left.probe_root().await.unwrap();
+
+        let mbp = make_smb_ep(
+            "right",
+            "r2r-ss-mp",
+            smb_host.clone(),
+            smb_port,
+            smb_share.clone(),
+            smb_user.clone(),
+            smb_pw.clone(),
+            None,
+            &tag,
+        )
+        .await;
+        mbp.probe_root().await.unwrap();
+        mbp.create_dir_all(&rel(&tag)).await.unwrap();
+        let right = make_smb_ep(
+            "right",
+            "r2r-ss-m",
+            smb_host,
+            smb_port,
+            smb_share,
+            smb_user,
+            smb_pw,
+            Some(tag.clone()),
+            &tag,
+        )
+        .await;
+        right.probe_root().await.unwrap();
+
+        run_remote_to_remote_matrix(
+            left,
+            right,
+            EndpointConfig::Sftp {
+                profile: "r2r-ss-s".to_owned(),
+                root_path: None,
+            },
+            EndpointConfig::Smb {
+                profile: "r2r-ss-m".to_owned(),
+                root_path: None,
+            },
+            "real-sftp-smb",
+        )
+        .await;
+    }
+
+    // 2. SFTP <-> WebDAV
+    if let (Ok(sftp_host), Ok(sftp_user), Ok(sftp_pw), Ok(dav_url)) = (
+        std::env::var("SUMSYNC_OPENSSH_HOST"),
+        std::env::var("SUMSYNC_OPENSSH_USER"),
+        std::env::var("SUMSYNC_OPENSSH_PASSWORD"),
+        std::env::var("SUMSYNC_WEBDAV_URL"),
+    ) {
+        let sftp_port = std::env::var("SUMSYNC_OPENSSH_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(22);
+        let sftp_root =
+            std::env::var("SUMSYNC_OPENSSH_ROOT").unwrap_or_else(|_| "/data/root".to_owned());
+        let tag = format!("r2r-sftp-dav-{}", Uuid::new_v4().simple());
+        let kh = TempDir::new("real-r2r-sftp-dav-kh");
+        let kh_path = kh.join("known_hosts");
+
+        let sp = make_sftp_ep(
+            "left",
+            "r2r-sd-sp",
+            sftp_host.clone(),
+            sftp_port,
+            sftp_user.clone(),
+            sftp_pw.clone(),
+            Some(sftp_root.clone()),
+            kh_path.clone(),
+            KnownHostsPolicy::AcceptNew,
+            &tag,
+            false,
+        )
+        .await;
+        sp.probe_root().await.unwrap();
+        sp.create_dir_all(&rel(&tag)).await.unwrap();
+        let left = make_sftp_ep(
+            "left",
+            "r2r-sd-s",
+            sftp_host,
+            sftp_port,
+            sftp_user,
+            sftp_pw,
+            Some(format!("{}/{tag}", sftp_root.trim_end_matches('/'))),
+            kh_path,
+            KnownHostsPolicy::Strict,
+            &tag,
+            false,
+        )
+        .await;
+        left.probe_root().await.unwrap();
+
+        let dp = make_webdav_ep("right", "r2r-sd-dp", dav_url.clone(), &tag, true);
+        dp.probe_root().await.unwrap();
+        dp.create_dir_all(&rel(&tag)).await.unwrap();
+        let right = make_webdav_ep(
+            "right",
+            "r2r-sd-d",
+            format!("{}/{tag}", dav_url.trim_end_matches('/')),
+            &tag,
+            true,
+        );
+        right.probe_root().await.unwrap();
+
+        run_remote_to_remote_matrix(
+            left,
+            right,
+            EndpointConfig::Sftp {
+                profile: "r2r-sd-s".to_owned(),
+                root_path: None,
+            },
+            EndpointConfig::WebDav {
+                profile: "r2r-sd-d".to_owned(),
+                root_path: None,
+            },
+            "real-sftp-dav",
+        )
+        .await;
+    }
+
+    // 3. WebDAV <-> S3
+    if let (Ok(dav_url), Ok(s3_ep), Ok(bucket), Ok(ak), Ok(sk)) = (
+        std::env::var("SUMSYNC_WEBDAV_URL"),
+        std::env::var("SUMSYNC_TEST_S3_ENDPOINT"),
+        std::env::var("SUMSYNC_TEST_S3_BUCKET"),
+        std::env::var("SUMSYNC_TEST_S3_ACCESS_KEY_ID"),
+        std::env::var("SUMSYNC_TEST_S3_SECRET_ACCESS_KEY"),
+    ) {
+        let region =
+            std::env::var("SUMSYNC_TEST_S3_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let tag = format!("r2r-dav-s3-{}", Uuid::new_v4().simple());
+        let dp = make_webdav_ep("left", "r2r-ds-dp", dav_url.clone(), &tag, true);
+        dp.probe_root().await.unwrap();
+        dp.create_dir_all(&rel(&tag)).await.unwrap();
+        let left = make_webdav_ep(
+            "left",
+            "r2r-ds-d",
+            format!("{}/{tag}", dav_url.trim_end_matches('/')),
+            &tag,
+            true,
+        );
+        left.probe_root().await.unwrap();
+        let right = make_s3_ep(
+            "right",
+            "r2r-ds-s3",
+            s3_ep,
+            bucket,
+            region,
+            ak,
+            &sk,
+            Some(tag.clone()),
+            &tag,
+            true,
+        )
+        .await;
+        right.probe_root().await.unwrap();
+
+        run_remote_to_remote_matrix(
+            left,
+            right,
+            EndpointConfig::WebDav {
+                profile: "r2r-ds-d".to_owned(),
+                root_path: None,
+            },
+            EndpointConfig::S3 {
+                profile: "r2r-ds-s3".to_owned(),
+                root_path: None,
+            },
+            "real-dav-s3",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn mock_all_remotes_i12a_mid_read_source_mutation_and_i11_case_only_rename() {
+    use async_trait::async_trait;
+    use sumsync_model::{EndpointCapabilities, FileEntry, RootInfo};
+    use sumsync_storage::{
+        BoxAsyncRead, CheckpointCallback, MemoryEndpoint, PreCommitHook, ResumeContext,
+        WriteReceipt,
+    };
+
+    struct MutateSourceOnRead {
+        inner: Arc<dyn StorageEndpoint>,
+        local_file: PathBuf,
+        target: RelPath,
+        mutated_bytes: Vec<u8>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageEndpoint for MutateSourceOnRead {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn capabilities(&self) -> EndpointCapabilities {
+            self.inner.capabilities()
+        }
+        async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+            self.inner.probe_root().await
+        }
+        async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+            self.inner.scan(cursor).await
+        }
+        async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+            self.inner.stat(path).await
+        }
+        async fn read_stream(
+            &self,
+            path: &RelPath,
+            offset: u64,
+        ) -> Result<BoxAsyncRead, StorageError> {
+            let rd = self.inner.read_stream(path, offset).await?;
+            if path == &self.target && self.armed.swap(false, Ordering::SeqCst) {
+                fs::write(&self.local_file, &self.mutated_bytes).unwrap();
+            }
+            Ok(rd)
+        }
+        async fn write_stream(
+            &self,
+            op_id: &str,
+            path: &RelPath,
+            total_size: u64,
+            mtime_ms: i64,
+            stream: BoxAsyncRead,
+            expected_target: Option<&ExpectedEntryState>,
+            verify: VerifyPolicy,
+            resume_ctx: Option<ResumeContext>,
+            on_checkpoint: CheckpointCallback,
+            before_commit: PreCommitHook,
+        ) -> Result<WriteReceipt, StorageError> {
+            self.inner
+                .write_stream(
+                    op_id,
+                    path,
+                    total_size,
+                    mtime_ms,
+                    stream,
+                    expected_target,
+                    verify,
+                    resume_ctx,
+                    on_checkpoint,
+                    before_commit,
+                )
+                .await
+        }
+        async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+            self.inner.create_dir_all(path).await
+        }
+        async fn create_symlink(
+            &self,
+            path: &RelPath,
+            target: &str,
+            expected: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner.create_symlink(path, target, expected).await
+        }
+        async fn move_entry_if_unchanged(
+            &self,
+            from: &RelPath,
+            to: &RelPath,
+            exp_from: &ExpectedEntryState,
+            exp_to: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner
+                .move_entry_if_unchanged(from, to, exp_from, exp_to)
+                .await
+        }
+        async fn delete_entry_if_unchanged(
+            &self,
+            path: &RelPath,
+            expected: &ExpectedEntryState,
+        ) -> Result<(), StorageError> {
+            self.inner.delete_entry_if_unchanged(path, expected).await
+        }
+        async fn cleanup_temp_files(
+            &self,
+            op_id_filter: Option<&str>,
+        ) -> Result<usize, StorageError> {
+            self.inner.cleanup_temp_files(op_id_filter).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &RelPath,
+            alg: HashAlgorithm,
+        ) -> Result<sumsync_model::ContentHash, StorageError> {
+            self.inner.compute_hash(path, alg).await
+        }
+        async fn compute_temp_hash(
+            &self,
+            op_id: &str,
+            target_path: &RelPath,
+            alg: HashAlgorithm,
+        ) -> Result<sumsync_model::ContentHash, StorageError> {
+            self.inner.compute_temp_hash(op_id, target_path, alg).await
+        }
+    }
+
+    // Build all 4 mock remotes and verify both I12a (full-runner mid-read source mutation)
+    // and I11 (case-only rename using a case-sensitive MemoryEndpoint source).
+    let sftp_root = TempDir::new("i12a-sftp-root");
+    let sftp_srv = TestSftpServer::start(sftp_root.path().to_path_buf(), true)
+        .await
+        .unwrap();
+    let sftp_kh = TempDir::new("i12a-sftp-kh");
+    let dav_srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let s3_srv = TestS3Server::start(MockS3Config::default()).await;
+    let smb_backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+
+    let backends: Vec<(&str, Arc<dyn StorageEndpoint>, EndpointConfig)> = vec![
+        (
+            "sftp",
+            make_sftp_ep(
+                "right",
+                "i12a-sftp",
+                "127.0.0.1".to_owned(),
+                sftp_srv.port(),
+                "testuser".to_owned(),
+                "pw".to_owned(),
+                Some("/".to_owned()),
+                sftp_kh.join("known_hosts"),
+                KnownHostsPolicy::AcceptNew,
+                "i12a-sftp",
+                false,
+            )
+            .await,
+            EndpointConfig::Sftp {
+                profile: "i12a-sftp".to_owned(),
+                root_path: None,
+            },
+        ),
+        (
+            "webdav",
+            make_webdav_ep(
+                "right",
+                "i12a-dav",
+                dav_srv.endpoint_url(),
+                "i12a-dav",
+                true,
+            ),
+            EndpointConfig::WebDav {
+                profile: "i12a-dav".to_owned(),
+                root_path: None,
+            },
+        ),
+        (
+            "s3",
+            make_s3_ep(
+                "right",
+                "i12a-s3",
+                s3_srv.endpoint_url(),
+                s3_srv.bucket().to_owned(),
+                "us-east-1".to_owned(),
+                "AKIA".to_owned(),
+                "secret",
+                None,
+                "i12a-s3",
+                true,
+            )
+            .await,
+            EndpointConfig::S3 {
+                profile: "i12a-s3".to_owned(),
+                root_path: None,
+            },
+        ),
+        (
+            "smb",
+            {
+                let sec = Arc::new(MemorySecretStore::new());
+                sec.set_secret(
+                    &remote_secret_key(
+                        RemoteProtocol::Smb,
+                        RemoteSecretField::Password,
+                        "i12a-smb",
+                    )
+                    .unwrap(),
+                    SecretString::from("pw"),
+                )
+                .await
+                .unwrap();
+                Arc::new(
+                    smb_backend
+                        .build_endpoint(
+                            "right",
+                            SmbEndpointConfig {
+                                profile_name: "i12a-smb".to_owned(),
+                                host: "mock.local".to_owned(),
+                                port: DEFAULT_SMB_PORT,
+                                share: "cs".to_owned(),
+                                domain: None,
+                                username: "u".to_owned(),
+                                base_path: None,
+                                root_path: None,
+                                require_encryption: false,
+                                require_signing: true,
+                                secret_store: sec,
+                            },
+                        )
+                        .unwrap()
+                        .with_job_id("i12a-smb"),
+                )
+            },
+            EndpointConfig::Smb {
+                profile: "i12a-smb".to_owned(),
+                root_path: None,
+            },
+        ),
+    ];
+
+    for (name, right, right_cfg) in backends {
+        right.probe_root().await.unwrap();
+
+        // 1. I12a: mid-read source mutation during full runner sync MUST leave target intact.
+        let local = TempDir::new(&format!("i12a-{name}-local"));
+        let state = TempDir::new(&format!("i12a-{name}-state"));
+        fs::write(local.join("doc.txt"), b"v1-safe-target").unwrap();
+        let (store, job) = open_job(
+            &state,
+            &EndpointConfig::local(local.path()),
+            &right_cfg,
+            base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+        );
+        let left = build_local_ep("left", local.path(), &job);
+        sync_job_with_endpoints(
+            Arc::clone(&store),
+            &job,
+            Arc::clone(&left),
+            Arc::clone(&right),
+            sync_opts(),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        fs::write(local.join("doc.txt"), b"v2-scanned-bytes").unwrap();
+        let wrapped_left: Arc<dyn StorageEndpoint> = Arc::new(MutateSourceOnRead {
+            inner: left,
+            local_file: local.join("doc.txt"),
+            target: rel("doc.txt"),
+            mutated_bytes: b"v3-MUTATED-MID-READ-DIFFERENT-SIZE!".to_vec(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        });
+        let out = sync_job_with_endpoints(
+            Arc::clone(&store),
+            &job,
+            wrapped_left,
+            Arc::clone(&right),
+            sync_opts(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.actions_skipped_concurrent >= 1 || out.actions_failed >= 1,
+            "I12a ({name}): mid-read source mutation must abort commit"
+        );
+        assert_eq!(
+            read_ep(right.as_ref(), &rel("doc.txt")).await.as_deref(),
+            Some(&b"v1-safe-target"[..]),
+            "I12a ({name}): target must remain intact after mid-read source mutation"
+        );
+
+        // 2. I11: case-only rename on case-sensitive remote using MemoryEndpoint(linux_ext4) source.
+        let mem_state = TempDir::new(&format!("i11-case-{name}-state"));
+        let (mem_store, mem_job) = open_job(
+            &mem_state,
+            &EndpointConfig::local(local.path()),
+            &right_cfg,
+            base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+        );
+        let mem_left = Arc::new(MemoryEndpoint::new(
+            "left",
+            EndpointCapabilities::linux_ext4(),
+        ));
+        mem_left
+            .seed_file(
+                &rel("report.txt"),
+                b"case-rename-bytes".as_slice(),
+                1_700_000_000_000,
+            )
+            .unwrap();
+        sync_job_with_endpoints(
+            Arc::clone(&mem_store),
+            &mem_job,
+            Arc::clone(&mem_left) as Arc<dyn StorageEndpoint>,
+            Arc::clone(&right),
+            sync_opts(),
+        )
+        .await
+        .unwrap();
+        let old_st = mem_left.stat(&rel("report.txt")).await.unwrap().unwrap();
+        mem_left
+            .move_entry_if_unchanged(
+                &rel("report.txt"),
+                &rel("Report.txt"),
+                &ExpectedEntryState::from_entry(&old_st),
+                &ExpectedEntryState::absent(),
+            )
+            .await
+            .unwrap();
+        let out_case = sync_job_with_endpoints(
+            Arc::clone(&mem_store),
+            &mem_job,
+            Arc::clone(&mem_left) as Arc<dyn StorageEndpoint>,
+            Arc::clone(&right),
+            sync_opts(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_case.run.status, RunStatus::Completed);
+        let ScanResult::Full { snapshot, .. } = right.scan(None).await.unwrap() else {
+            panic!("expected Full scan");
+        };
+        assert!(
+            snapshot.entries.contains_key(&rel("Report.txt")),
+            "I11 ({name}): renamed 'Report.txt' must exist in snapshot (got {:?})",
+            snapshot.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !snapshot.entries.contains_key(&rel("report.txt")),
+            "I11 ({name}): old lowercase 'report.txt' must NOT remain in snapshot"
+        );
+        assert_eq!(
+            read_ep(right.as_ref(), &rel("Report.txt")).await.as_deref(),
+            Some(&b"case-rename-bytes"[..]),
+            "I11 ({name}): new uppercase name must hold exact bytes"
+        );
+    }
+
+    // Also explicitly test a case-insensitive remote (`case_sensitive: false`) verifying the
+    // two-hop `.sumsync.case.*` rename leaves `Report.txt` present and `report.txt` absent.
+    let ci_srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: false,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    let ci_local = TempDir::new("i11-case-ci-local");
+    let ci_state = TempDir::new("i11-case-ci-state");
+    let (ci_store, ci_job) = open_job(
+        &ci_state,
+        &EndpointConfig::local(ci_local.path()),
+        &EndpointConfig::WebDav {
+            profile: "ci-dav".to_owned(),
+            root_path: None,
+        },
+        base_config(SyncMode::TwoWay, ConflictPolicy::MarkForReview),
+    );
+    let ci_left = Arc::new(MemoryEndpoint::new(
+        "left",
+        EndpointCapabilities::linux_ext4(),
+    ));
+    ci_left
+        .seed_file(
+            &rel("report.txt"),
+            b"ci-case-rename-bytes".as_slice(),
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let ci_right: Arc<dyn StorageEndpoint> = make_webdav_ep(
+        "right",
+        "ci-dav",
+        ci_srv.endpoint_url(),
+        &ci_job.job_id,
+        true,
+    );
+    ci_right.probe_root().await.unwrap();
+    assert!(!ci_right.capabilities().is_case_sensitive());
+    sync_job_with_endpoints(
+        Arc::clone(&ci_store),
+        &ci_job,
+        Arc::clone(&ci_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&ci_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    let ci_old_st = ci_left.stat(&rel("report.txt")).await.unwrap().unwrap();
+    ci_left
+        .move_entry_if_unchanged(
+            &rel("report.txt"),
+            &rel("Report.txt"),
+            &ExpectedEntryState::from_entry(&ci_old_st),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap();
+    let ci_out = sync_job_with_endpoints(
+        Arc::clone(&ci_store),
+        &ci_job,
+        Arc::clone(&ci_left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&ci_right),
+        sync_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ci_out.run.status, RunStatus::Completed);
+    let ScanResult::Full { snapshot, .. } = ci_right.scan(None).await.unwrap() else {
+        panic!("expected Full scan on CI WebDAV");
+    };
+    assert!(
+        snapshot.entries.contains_key(&rel("Report.txt")),
+        "I11 (ci-webdav): 'Report.txt' must exist after two-hop rename, got {:?}",
+        snapshot.entries.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !snapshot.entries.contains_key(&rel("report.txt")),
+        "I11 (ci-webdav): old lowercase 'report.txt' must be absent after two-hop rename"
+    );
+    assert_eq!(
+        read_ep(ci_right.as_ref(), &rel("Report.txt"))
+            .await
+            .as_deref(),
+        Some(&b"ci-case-rename-bytes"[..])
+    );
+
+    sftp_srv.shutdown();
 }

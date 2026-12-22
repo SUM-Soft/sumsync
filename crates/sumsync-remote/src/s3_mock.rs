@@ -110,6 +110,12 @@ struct ServerState {
     override_next_head_etag: Option<String>,
     /// When `true`, forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
     force_next_range_416: bool,
+    /// Forces the next `CompleteMultipartUpload` to commit the object and then drop the TCP
+    /// connection before returning HTTP `200 OK` (simulating lost-response CRASH-01).
+    drop_after_complete: bool,
+    /// When `true`, `ListObjectsV2` repeats the `continuation-token` key at the start of page 2+
+    /// to test duplicate-key deduplication / error handling across multi-page listings.
+    duplicate_list_boundary_key: bool,
     /// Forces the next `CopyObject` request to return HTTP `200 OK` with an in-body `<Error>` XML.
     copy_returns_200_error: bool,
     /// Optional forced HTTP status for the next `CopyObject` request (e.g. `307`).
@@ -144,6 +150,8 @@ impl ServerState {
             repeat_continuation_token: false,
             override_next_head_etag: None,
             force_next_range_416: false,
+            drop_after_complete: false,
+            duplicate_list_boundary_key: false,
             copy_returns_200_error: false,
             fail_next_copy_status: None,
             clock_offset_secs: 0,
@@ -369,6 +377,16 @@ impl TestS3Server {
     /// Forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
     pub async fn force_next_range_416(&self) {
         self.state.lock().await.force_next_range_416 = true;
+    }
+
+    /// Arms a one-shot lost-response fault after `CompleteMultipartUpload` commits the object.
+    pub async fn arm_drop_after_complete(&self) {
+        self.state.lock().await.drop_after_complete = true;
+    }
+
+    /// Toggles repeating the boundary key across multi-page `ListObjectsV2` responses.
+    pub async fn set_duplicate_list_boundary_key(&self, enabled: bool) {
+        self.state.lock().await.duplicate_list_boundary_key = enabled;
     }
 
     /// Forces the next `CopyObject` request to return `200 OK` with an S3 in-body `<Error>`.
@@ -610,6 +628,12 @@ async fn write_http_response(
     keep_alive: bool,
     is_head: bool,
 ) -> std::io::Result<()> {
+    if resp.status == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "simulated dropped response after server commit",
+        ));
+    }
     let has_content_length = resp
         .headers
         .iter()
@@ -1060,6 +1084,10 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                     mtime_secs,
                 },
             );
+            if st.drop_after_complete {
+                st.drop_after_complete = false;
+                return HttpResp::empty(0, "DROP");
+            }
             HttpResp::xml(
                 200,
                 "OK",
@@ -1222,7 +1250,11 @@ fn handle_list_objects_v2(
         if !k.starts_with(prefix) {
             continue;
         }
-        if !continuation.is_empty() && k.as_str() <= continuation && !st.repeat_continuation_token {
+        if !continuation.is_empty()
+            && !st.repeat_continuation_token
+            && (k.as_str() < continuation
+                || (k.as_str() == continuation && !st.duplicate_list_boundary_key))
+        {
             continue;
         }
         if !delimiter.is_empty() {

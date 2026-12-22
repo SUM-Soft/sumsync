@@ -7069,3 +7069,575 @@ async fn regression_c5_dir_swap_sibling_post_crash_moved_side_edit_and_deletion(
     .unwrap();
     assert_eq!(plan3.diff_plan.actions.len(), 0);
 }
+
+#[tokio::test]
+async fn lock_01_barrier_synchronized_simultaneous_startup_allows_exactly_one_runner() {
+    struct CleanDir(std::path::PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    const THREADS: usize = 6;
+    use std::sync::Barrier;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sumsync_lock01_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _guard = CleanDir(tmp_dir.clone());
+
+    let db_path = tmp_dir.join("state.db");
+    let job_id = {
+        let s = StateStore::open(&db_path).unwrap();
+        let job = create_test_job(&Arc::new(Mutex::new(s)), "lock-01", JobConfig::default());
+        job.job_id
+    };
+
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::new();
+    for i in 0..THREADS {
+        let b = Arc::clone(&barrier);
+        let dir = tmp_dir.clone();
+        let jid = job_id.clone();
+        let db = db_path.clone();
+        handles.push(std::thread::spawn(move || {
+            let store = Arc::new(Mutex::new(StateStore::open(&db).unwrap()));
+            b.wait();
+            let res = sumsync_runner::OsJobLock::acquire(&dir, &jid);
+            let _ = (&store, i);
+            let won = res.is_ok();
+            // Hold briefly so contenders genuinely collide at the exact same instant.
+            if won {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            drop(res);
+            won
+        }));
+    }
+    let winners: usize = handles
+        .into_iter()
+        .map(|h| usize::from(h.join().unwrap()))
+        .sum();
+    assert_eq!(
+        winners, 1,
+        "LOCK-01 violation: expected exactly 1 winner under barrier-synchronized startup, got {winners}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn crash_05_repeated_reconciliation_across_cases_a_b_c_is_idempotent() {
+    // Inject a transient fault during the first reconciliation pass on `op-b` / `op-c` temp or
+    // target cleanup so reconciliation is genuinely interrupted MID-WAY while `op-a` has already
+    // transitioned to Reconciled and `op-b`/`op-c` remain InProgress/ReconcileRequired!
+    struct FailOnceReconcile {
+        inner: Arc<MemoryEndpoint>,
+        fail_b_left: AtomicBool,
+        fail_c_left: AtomicBool,
+    }
+    #[async_trait]
+    impl StorageEndpoint for FailOnceReconcile {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn capabilities(&self) -> EndpointCapabilities {
+            self.inner.capabilities()
+        }
+        async fn probe_root(&self) -> Result<sumsync_model::RootInfo, StorageError> {
+            self.inner.probe_root().await
+        }
+        async fn scan(
+            &self,
+            cursor: Option<&str>,
+        ) -> Result<sumsync_storage::ScanResult, StorageError> {
+            self.inner.scan(cursor).await
+        }
+        async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+            if path.as_str() == "case_b.txt" && self.fail_b_left.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Transient("mid-reconcile fault on b".into()));
+            }
+            if path.as_str() == "case_c.txt" && self.fail_c_left.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Transient("mid-reconcile fault on c".into()));
+            }
+            self.inner.stat(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &RelPath,
+            alg: HashAlgorithm,
+        ) -> Result<ContentHash, StorageError> {
+            if path.as_str() == "case_b.txt" && self.fail_b_left.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Transient(
+                    "mid-reconcile hash fault on b".into(),
+                ));
+            }
+            if path.as_str() == "case_c.txt" && self.fail_c_left.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Transient(
+                    "mid-reconcile hash fault on c".into(),
+                ));
+            }
+            self.inner.compute_hash(path, alg).await
+        }
+        async fn read_stream(
+            &self,
+            path: &RelPath,
+            offset: u64,
+        ) -> Result<BoxAsyncRead, StorageError> {
+            self.inner.read_stream(path, offset).await
+        }
+        async fn write_stream(
+            &self,
+            op_id: &str,
+            path: &RelPath,
+            total_size: u64,
+            mtime_ms: i64,
+            stream: BoxAsyncRead,
+            expected_target: Option<&ExpectedEntryState>,
+            verify_policy: VerifyPolicy,
+            resume: Option<ResumeContext>,
+            on_checkpoint: CheckpointCallback,
+            before_commit: PreCommitHook,
+        ) -> Result<WriteReceipt, StorageError> {
+            self.inner
+                .write_stream(
+                    op_id,
+                    path,
+                    total_size,
+                    mtime_ms,
+                    stream,
+                    expected_target,
+                    verify_policy,
+                    resume,
+                    on_checkpoint,
+                    before_commit,
+                )
+                .await
+        }
+        async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+            self.inner.create_dir_all(path).await
+        }
+        async fn create_symlink(
+            &self,
+            path: &RelPath,
+            target: &str,
+            expected_target: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner
+                .create_symlink(path, target, expected_target)
+                .await
+        }
+        async fn move_entry_if_unchanged(
+            &self,
+            from: &RelPath,
+            to: &RelPath,
+            expected_source: &ExpectedEntryState,
+            expected_target: &ExpectedEntryState,
+        ) -> Result<FileEntry, StorageError> {
+            self.inner
+                .move_entry_if_unchanged(from, to, expected_source, expected_target)
+                .await
+        }
+        async fn delete_entry_if_unchanged(
+            &self,
+            path: &RelPath,
+            expected: &ExpectedEntryState,
+        ) -> Result<(), StorageError> {
+            self.inner.delete_entry_if_unchanged(path, expected).await
+        }
+        async fn cleanup_temp_files(
+            &self,
+            op_id_filter: Option<&str>,
+        ) -> Result<usize, StorageError> {
+            self.inner.cleanup_temp_files(op_id_filter).await
+        }
+        async fn compute_temp_hash(
+            &self,
+            op_id: &str,
+            target_path: &RelPath,
+            alg: HashAlgorithm,
+        ) -> Result<ContentHash, StorageError> {
+            self.inner.compute_temp_hash(op_id, target_path, alg).await
+        }
+    }
+
+    let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+    let mut cfg = JobConfig {
+        versioning: VersioningPolicy::default(),
+        ..JobConfig::default()
+    };
+    cfg.safety.allow_non_atomic_overwrite = true;
+    let job = create_test_job(&store, "crash-05", cfg);
+    let left = Arc::new(mem_ep(
+        "left",
+        EndpointCapabilities::linux_ext4(),
+        &job.job_id,
+    ));
+    let right = Arc::new(mem_ep("right", non_atomic_caps(), &job.job_id));
+    let now_ms: i64 = 1_767_225_600_000;
+
+    // Seed Case A (committed), Case B (unstarted/pre-state intact), and Case C (corrupt target + backup).
+    let a_path = RelPath::new("case_a.txt").unwrap();
+    let b_path = RelPath::new("case_b.txt").unwrap();
+    let c_path = RelPath::new("case_c.txt").unwrap();
+    let a_bytes = b"committed-a";
+    let b_bytes = b"intact-b";
+    let c_orig = b"orig-c";
+    let c_new = b"new-c";
+
+    left.seed_file(&a_path, a_bytes.as_slice(), now_ms).unwrap();
+    left.seed_file(&b_path, b_bytes.as_slice(), now_ms).unwrap();
+    left.seed_file(&c_path, c_orig.as_slice(), now_ms).unwrap();
+    right
+        .seed_file(&a_path, a_bytes.as_slice(), now_ms)
+        .unwrap();
+    right
+        .seed_file(&b_path, b_bytes.as_slice(), now_ms)
+        .unwrap();
+    right
+        .seed_file(&c_path, b"CORRUPT".as_slice(), now_ms)
+        .unwrap();
+    let backup_c =
+        RelPath::new(".sumsync-versions/2026-01-01_00-00-00_c05/op-c/case_c.txt").unwrap();
+    right
+        .seed_file(&backup_c, c_orig.as_slice(), now_ms)
+        .unwrap();
+
+    let b_pre = ExpectedEntryState::from_entry(&right.stat(&b_path).await.unwrap().unwrap());
+    let c_pre = ExpectedEntryState {
+        exists: true,
+        kind: Some(EntryKind::File),
+        size: Some(c_orig.len() as u64),
+        mtime_ms: Some(now_ms),
+        file_id: None,
+        etag: None,
+        ctag: None,
+        expected_hash: None,
+    };
+
+    {
+        let mut s = store.lock().unwrap();
+        let lease = s.acquire_lease(&job.job_id, "c05", 60_000, now_ms).unwrap();
+        s.start_sync_run(&lease, "c05", RunStatus::Running, now_ms)
+            .unwrap();
+        s.insert_journal_entries(
+            &lease,
+            &[
+                NewJournalEntry {
+                    run_id: "c05".to_owned(),
+                    op_index: 0,
+                    op_id: "op-a".to_owned(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: a_path.clone(),
+                    action: Action::Copy {
+                        from: Side::Left,
+                        to: Side::Right,
+                        path: a_path.clone(),
+                        expected_target: ExpectedEntryState::absent(),
+                        action_group_id: None,
+                    },
+                    status: JournalStatus::InProgress,
+                    source_pre_state: None,
+                    target_pre_state: Some(ExpectedEntryState::absent()),
+                    expected_size: Some(a_bytes.len() as u64),
+                    expected_hash: Some(compute_bytes_hash(a_bytes, HashAlgorithm::Blake3)),
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: a_bytes.len() as u64,
+                    last_error: None,
+                    updated_at_ms: now_ms,
+                },
+                NewJournalEntry {
+                    run_id: "c05".to_owned(),
+                    op_index: 1,
+                    op_id: "op-b".to_owned(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: b_path.clone(),
+                    action: Action::Copy {
+                        from: Side::Left,
+                        to: Side::Right,
+                        path: b_path.clone(),
+                        expected_target: b_pre.clone(),
+                        action_group_id: None,
+                    },
+                    status: JournalStatus::InProgress,
+                    source_pre_state: None,
+                    target_pre_state: Some(b_pre),
+                    expected_size: Some(99),
+                    expected_hash: Some(compute_bytes_hash(
+                        b"never-written",
+                        HashAlgorithm::Blake3,
+                    )),
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: 99,
+                    last_error: None,
+                    updated_at_ms: now_ms,
+                },
+                NewJournalEntry {
+                    run_id: "c05".to_owned(),
+                    op_index: 2,
+                    op_id: "op-c".to_owned(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: c_path.clone(),
+                    action: Action::Copy {
+                        from: Side::Left,
+                        to: Side::Right,
+                        path: c_path.clone(),
+                        expected_target: c_pre.clone(),
+                        action_group_id: None,
+                    },
+                    status: JournalStatus::InProgress,
+                    source_pre_state: None,
+                    target_pre_state: Some(c_pre),
+                    expected_size: Some(c_new.len() as u64),
+                    expected_hash: Some(compute_bytes_hash(c_new, HashAlgorithm::Blake3)),
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: c_new.len() as u64,
+                    last_error: None,
+                    updated_at_ms: now_ms,
+                },
+            ],
+        )
+        .unwrap();
+        s.release_lease(&lease).unwrap();
+    }
+
+    let wrapped_right = Arc::new(FailOnceReconcile {
+        inner: Arc::clone(&right),
+        fail_b_left: AtomicBool::new(true),
+        fail_c_left: AtomicBool::new(true),
+    });
+
+    // Attempt 0: interrupted mid-reconciliation on `op-b` -> MUST leave `op-a` Reconciled (or
+    // safely re-reconcilable) and `op-b` / `op-c` NOT prematurely marked Reconciled!
+    let _ = sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&wrapped_right) as Arc<dyn StorageEndpoint>,
+        SyncOptions {
+            now_ms_override: Some(now_ms + 10_000),
+            ..SyncOptions::default()
+        },
+    )
+    .await;
+    let remaining_after_0 = {
+        let s = store.lock().unwrap();
+        let st_b = s.get_journal_entry("op-b").unwrap().unwrap().status;
+        let st_c = s.get_journal_entry("op-c").unwrap().unwrap().status;
+        (st_b, st_c)
+    };
+    assert!(
+        remaining_after_0.0 == JournalStatus::InProgress
+            || remaining_after_0.0 == JournalStatus::ReconcileRequired
+            || remaining_after_0.1 == JournalStatus::InProgress
+            || remaining_after_0.1 == JournalStatus::ReconcileRequired,
+        "CRASH-05 test must observe at least one non-terminal journal row after mid-reconcile fault, got {remaining_after_0:?}"
+    );
+
+    // Attempt 1: interrupted mid-reconciliation on `op-c`, then Attempt 2 converges cleanly,
+    // and Attempt 3 verifies repeated runs are strictly idempotent (zero baseline drift).
+    let mut converged_base = None;
+    for attempt in 1..4 {
+        let res = sync_endpoints(
+            Arc::clone(&store),
+            &job,
+            Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+            Arc::clone(&wrapped_right) as Arc<dyn StorageEndpoint>,
+            SyncOptions {
+                now_ms_override: Some(now_ms + 10_000 + attempt),
+                ..SyncOptions::default()
+            },
+        )
+        .await;
+        if attempt == 1 && res.is_err() {
+            continue;
+        }
+        let out = res.expect("reconciliation sync_endpoints succeeds");
+        assert_eq!(out.run.status, RunStatus::Completed);
+        if converged_base.is_none() {
+            let base = store.lock().unwrap().load_baseline(&job.job_id).unwrap();
+            converged_base = Some(base);
+            {
+                let s = store.lock().unwrap();
+                assert_eq!(
+                    s.get_journal_entry("op-a").unwrap().unwrap().status,
+                    JournalStatus::Reconciled
+                );
+                assert_eq!(
+                    s.get_journal_entry("op-b").unwrap().unwrap().status,
+                    JournalStatus::Aborted
+                );
+                assert_eq!(
+                    s.get_journal_entry("op-c").unwrap().unwrap().status,
+                    JournalStatus::Aborted
+                );
+            }
+            assert_eq!(read_all_bytes(right.as_ref(), &a_path).await, a_bytes);
+            assert_eq!(read_all_bytes(right.as_ref(), &b_path).await, b_bytes);
+            assert_eq!(read_all_bytes(right.as_ref(), &c_path).await, c_orig);
+        } else {
+            let base = store.lock().unwrap().load_baseline(&job.job_id).unwrap();
+            assert_eq!(
+                Some(&base),
+                converged_base.as_ref(),
+                "CRASH-05: repeated reconciliation must not drift baseline"
+            );
+        }
+    }
+    assert!(converged_base.is_some());
+}
+
+#[tokio::test]
+async fn corrupt_baseline_entries_fails_runner_closed_with_zero_mutations() {
+    struct CleanDir(std::path::PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sumsync_corrupt_base_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _guard = CleanDir(tmp_dir.clone());
+    let db_path = tmp_dir.join("state.db");
+
+    let store = Arc::new(Mutex::new(StateStore::open(&db_path).unwrap()));
+    let job = create_test_job(&store, "corrupt-base-e2e", JobConfig::default());
+    let left = Arc::new(mem_ep(
+        "left",
+        EndpointCapabilities::linux_ext4(),
+        &job.job_id,
+    ));
+    let right = Arc::new(mem_ep(
+        "right",
+        EndpointCapabilities::linux_ext4(),
+        &job.job_id,
+    ));
+    let p = RelPath::new("keep.txt").unwrap();
+    left.seed_file(&p, b"keep-left".as_slice(), 1_700_000_000_000)
+        .unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO baseline_entries (job_id, rel_path, kind, size_bytes, left_mtime_ms, right_mtime_ms, hash_alg, hash_value, synced_at_ms)
+             VALUES (?1, 'keep.txt', 'file', 9, 0, 0, 'invalid_alg', 'deadbeef', 1000)",
+            [&job.job_id],
+        )
+        .unwrap();
+    }
+
+    let err = sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&right) as Arc<dyn StorageEndpoint>,
+        SyncOptions::default(),
+    )
+    .await
+    .expect_err("corrupt baseline_entries must fail runner closed");
+    assert!(
+        matches!(
+            err,
+            sumsync_runner::RunnerError::State(sumsync_state::StateError::CorruptData(_))
+        ),
+        "expected RunnerError::State(CorruptData), got {err:?}"
+    );
+    assert_eq!(read_all_bytes(left.as_ref(), &p).await, b"keep-left");
+    assert!(
+        right.stat(&p).await.unwrap().is_none(),
+        "corrupt baseline_entries must produce zero endpoint mutations"
+    );
+}
+
+#[tokio::test]
+async fn non_interactive_run_blocks_destructive_actions_when_blocking_plan_issue_exists() {
+    let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+    let mut cfg = JobConfig::default();
+    cfg.safety.allow_unattended_deletes = true;
+    cfg.safety.block_if_root_empty = false;
+    let job = create_test_job(&store, "non-interactive-issue", cfg);
+    let left = Arc::new(mem_ep(
+        "left",
+        EndpointCapabilities::linux_ext4(),
+        &job.job_id,
+    ));
+    let right = Arc::new(mem_ep(
+        "right",
+        EndpointCapabilities::windows_ntfs(),
+        &job.job_id,
+    ));
+    let now_ms: i64 = 1_700_000_000_000;
+
+    // Establish a baseline file to be deleted (destructive action).
+    let gone = RelPath::new("gone.txt").unwrap();
+    let r_upper = RelPath::new("Readme.md").unwrap();
+    let r_lower = RelPath::new("readme.md").unwrap();
+    left.seed_file(&gone, b"v1".as_slice(), now_ms).unwrap();
+    sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&right) as Arc<dyn StorageEndpoint>,
+        SyncOptions {
+            now_ms_override: Some(now_ms),
+            non_interactive: true,
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Remove baseline file (plans Delete on Right) AND introduce a case-collision pair on Left
+    // targeting case-insensitive Right (blocking PlanIssueKind::CaseCollision).
+    let st = left.stat(&gone).await.unwrap().unwrap();
+    left.delete_entry_if_unchanged(&gone, &ExpectedEntryState::from_entry(&st))
+        .await
+        .unwrap();
+    left.seed_file(&r_upper, b"U".as_slice(), now_ms + 1_000)
+        .unwrap();
+    left.seed_file(&r_lower, b"l".as_slice(), now_ms + 1_000)
+        .unwrap();
+
+    let err = sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&right) as Arc<dyn StorageEndpoint>,
+        SyncOptions {
+            now_ms_override: Some(now_ms + 2_000),
+            non_interactive: true,
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, sumsync_runner::RunnerError::SafetyBlocked { .. }),
+        "non-interactive run with blocking PlanIssue + destructive action must fail closed, got {err:?}"
+    );
+    assert!(
+        right.stat(&gone).await.unwrap().is_some(),
+        "destructive delete must NOT execute when blocked by PlanIssue"
+    );
+}

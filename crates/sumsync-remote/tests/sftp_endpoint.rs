@@ -2260,3 +2260,174 @@ async fn cleanup_temp_files_propagates_subdir_opendir_and_readdir_errors() {
     );
     env2.server.shutdown();
 }
+
+#[tokio::test]
+async fn wrong_password_and_unauthorized_public_key_are_rejected_without_secret_leak() {
+    let env = TestEnv::new(true).await;
+    env.server
+        .set_expected_password(Some(("testuser", PASSWORD)));
+
+    // 1. Wrong password must fail closed with PermissionDenied and never echo the secret.
+    let bad_store = Arc::new(MemorySecretStore::new());
+    bad_store
+        .set_secret(
+            &format!("sumsync:remote:sftp:password:v1:{PROFILE}"),
+            SecretString::from("wrong-secret-password-xyz"),
+        )
+        .await
+        .unwrap();
+    let bad_pw_ep = env.endpoint_auth(SftpAuthMethod::Password, None, bad_store);
+    let err = bad_pw_ep.probe_root().await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::PermissionDenied(_)),
+        "expected PermissionDenied for wrong password, got {err:?}"
+    );
+    assert!(!err.to_string().contains("wrong-secret-password-xyz"));
+    assert!(!err.to_string().contains(PASSWORD));
+
+    // 2. Unauthorized public key must fail closed with PermissionDenied.
+    env.server.set_authorized_public_keys(Some(Vec::new()));
+    let key_dir = TempDir::new("unauth-key");
+    let key_path = key_dir.join("id_ed25519");
+    fs::write(&key_path, PLAIN_CLIENT_KEY_OPENSSH_PEM).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let empty_store = Arc::new(MemorySecretStore::new());
+    let key_ep = env.endpoint_auth(SftpAuthMethod::KeyFile, Some(key_path), empty_store);
+    let key_err = key_ep.probe_root().await.unwrap_err();
+    assert!(
+        matches!(key_err, StorageError::PermissionDenied(_)),
+        "expected PermissionDenied for unauthorized public key, got {key_err:?}"
+    );
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn mid_session_credential_revocation_fails_on_pool_reconnect() {
+    let env = TestEnv::new(true).await;
+    env.server
+        .set_expected_password(Some(("testuser", PASSWORD)));
+    env.seed_local("hello.txt", b"world");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("initial probe succeeds");
+    assert!(ep.stat(&rel("hello.txt")).await.unwrap().is_some());
+
+    // Revoke the password on the server AND drop active pooled sessions.
+    env.server
+        .set_expected_password(Some(("testuser", "rotated-new-password")));
+    env.server.drop_active_sessions();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Next operation must evict the dead session, reconnect, and fail closed with PermissionDenied.
+    let err = ep.stat(&rel("hello.txt")).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::PermissionDenied(_)),
+        "expected PermissionDenied after mid-session credential revocation, got {err:?}"
+    );
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn tcp_drop_triggers_pool_reconnect_and_recovers() {
+    let env = TestEnv::new(true).await;
+    env.seed_local("reconnect.txt", b"survives-drop");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("initial probe succeeds");
+
+    // Arm a one-shot transport drop on the next SFTP op (simulating TCP RST / SSH channel drop).
+    env.server.faults().arm_drop_next_transport_op();
+    let mut rd = match ep.read_stream(&rel("reconnect.txt"), 0).await {
+        Ok(r) => r,
+        Err(err) => {
+            assert!(
+                matches!(err, StorageError::Transient(_)),
+                "dropped channel must surface Transient, got {err:?}"
+            );
+            // Retry MUST transparently open a fresh pooled session and succeed.
+            ep.read_stream(&rel("reconnect.txt"), 0)
+                .await
+                .expect("retry after pool reconnect succeeds")
+        }
+    };
+    let mut buf = Vec::new();
+    if rd.read_to_end(&mut buf).await.is_err() {
+        let mut rd2 = ep
+            .read_stream(&rel("reconnect.txt"), 0)
+            .await
+            .expect("retry after read drop succeeds");
+        buf.clear();
+        rd2.read_to_end(&mut buf).await.expect("read retry payload");
+    }
+    assert_eq!(buf, b"survives-drop");
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn crash_01_rename_commits_on_server_before_response_drop() {
+    let env = TestEnv::new(true).await;
+    env.seed_local("src.txt", b"committed-payload");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe succeeds");
+    let src_entry = ep.stat(&rel("src.txt")).await.unwrap().expect("src exists");
+
+    // Arm CRASH-01: server executes posix-rename on disk, then tears down TCP before OK reply.
+    env.server.faults().arm_drop_after_rename_commit();
+    let err = ep
+        .move_entry_if_unchanged(
+            &rel("src.txt"),
+            &rel("dst.txt"),
+            &ExpectedEntryState::from_entry(&src_entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "response drop after rename commit must return Transient, got {err:?}"
+    );
+
+    // Reconnect and confirm the remote commit actually landed on disk.
+    assert!(ep.stat(&rel("src.txt")).await.unwrap().is_none());
+    assert!(ep.stat(&rel("dst.txt")).await.unwrap().is_some());
+    assert_eq!(
+        env.read_local("dst.txt").as_deref(),
+        Some(&b"committed-payload"[..])
+    );
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn multi_batch_readdir_drop_fails_closed() {
+    let env = TestEnv::new(true).await;
+    for i in 0..5 {
+        env.seed_local(&format!("file_{i}.txt"), format!("payload-{i}").as_bytes());
+    }
+    env.server.set_readdir_batch_size(2);
+    // Batch 1 returns 2 entries; batch 2 fails with StatusCode::Failure!
+    env.server.faults().arm_fail_readdir_on_nth_call(2);
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe succeeds");
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "multi-batch readdir failure must fail closed with Transient, got {err:?}"
+    );
+
+    // Once disarmed, scanning reads all 5 entries across multiple batches cleanly.
+    env.server.faults().disarm_fail_readdir_on_nth_call();
+    let sumsync_storage::ScanResult::Full { snapshot, .. } =
+        ep.scan(None).await.expect("scan succeeds")
+    else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(snapshot.entries.len(), 5);
+    env.server.shutdown();
+}

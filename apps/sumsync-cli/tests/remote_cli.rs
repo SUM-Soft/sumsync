@@ -1788,3 +1788,87 @@ n6txLDpIUhzQfkR9OKLuL2ZDeE4VmilXFOzl8=
 
     server.shutdown();
 }
+
+#[test]
+fn remotes_json_enforces_owner_only_permissions_after_create_and_update() {
+    let env = RemoteCliTestEnv::new("remotes-perms");
+    let add1 = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "webdav",
+            "--name",
+            "dav1",
+            "--url",
+            "https://dav.example.com/root",
+            "--user",
+            "alice",
+            "--password-stdin",
+        ],
+        "pw1\n",
+    );
+    assert!(add1.status.success(), "{}", stderr_of(&add1));
+    assert_owner_only_file(&env.remotes_json_path());
+
+    // Update remotes.json via adding a second profile (exercises atomic replace path).
+    let add2 = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "webdav",
+            "--name",
+            "dav2",
+            "--url",
+            "https://dav2.example.com/root",
+            "--user",
+            "bob",
+            "--password-stdin",
+        ],
+        "pw2\n",
+    );
+    assert!(add2.status.success(), "{}", stderr_of(&add2));
+    assert_owner_only_file(&env.remotes_json_path());
+
+    // Remove a profile (another atomic replace of remotes.json) and verify permissions remain tight.
+    let rm = env.run_secret(&["remote", "remove", "dav1"]);
+    assert!(rm.status.success(), "{}", stderr_of(&rm));
+    assert_owner_only_file(&env.remotes_json_path());
+}
+
+#[cfg(unix)]
+fn assert_owner_only_file(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode,
+        0o600,
+        "expected owner-only 0600 on {}, got {mode:o}",
+        path.display()
+    );
+}
+
+#[cfg(windows)]
+fn assert_owner_only_file(path: &std::path::Path) {
+    let out = Command::new("icacls")
+        .arg(path)
+        .output()
+        .expect("invoke icacls");
+    assert!(
+        out.status.success(),
+        "icacls failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lower = stdout.to_ascii_lowercase();
+    assert!(
+        !lower.contains("everyone:")
+            && !lower.contains("builtin\\users:")
+            && !lower.contains("authenticated users:"),
+        "expected owner-only protected DACL on {}, got:\n{stdout}",
+        path.display()
+    );
+}
+
+#[cfg(not(any(unix, windows)))]
+fn assert_owner_only_file(_path: &std::path::Path) {}

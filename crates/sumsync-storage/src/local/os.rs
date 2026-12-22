@@ -1756,8 +1756,8 @@ mod imp {
         FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
         FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
         FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
         FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstFileW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
         GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING,
@@ -2053,6 +2053,22 @@ mod imp {
         query_handle_file_identity(handle.0)
     }
 
+    pub(crate) fn resolve_attribute_tag_fallback(
+        original_err: io::Error,
+        basic_attrs: io::Result<u32>,
+    ) -> io::Result<(u32, Option<u32>)> {
+        if !is_handle_info_fallback_error(&original_err) {
+            return Err(original_err);
+        }
+        let attrs = basic_attrs?;
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            // Fail closed: the entry is a reparse point, so without `FileAttributeTagInfo` we
+            // cannot prove it is not a symlink or junction.
+            return Err(original_err);
+        }
+        Ok((attrs, None))
+    }
+
     fn query_handle_attribute_tag(handle: HANDLE) -> io::Result<(u32, Option<u32>)> {
         // SAFETY: `FILE_ATTRIBUTE_TAG_INFO` is a Win32 POD struct valid when zero-initialized.
         let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
@@ -2066,12 +2082,30 @@ mod imp {
                 size,
             )
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        if ok != 0 {
+            let tag = (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                .then_some(tag_info.ReparseTag);
+            return Ok((tag_info.FileAttributes, tag));
         }
-        let tag = (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-            .then_some(tag_info.ReparseTag);
-        Ok((tag_info.FileAttributes, tag))
+        let err = io::Error::last_os_error();
+        if !is_handle_info_fallback_error(&err) {
+            return Err(err);
+        }
+        // FAT32 (`fastfat.sys`), exFAT (`exfat.sys`), and some network filesystems do not
+        // implement `FileAttributeTagInfo` and return `ERROR_INVALID_PARAMETER` (87) /
+        // `ERROR_INVALID_FUNCTION` (1) / `ERROR_NOT_SUPPORTED` (50). Fall back to
+        // `GetFileInformationByHandle` to inspect `dwFileAttributes`, failing closed if
+        // `FILE_ATTRIBUTE_REPARSE_POINT` is set.
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a Win32 POD struct valid when zero-initialized.
+        let mut basic: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is open and `basic` is writable.
+        let basic_ok = unsafe { GetFileInformationByHandle(handle, &raw mut basic) };
+        let basic_attrs = if basic_ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(basic.dwFileAttributes)
+        };
+        resolve_attribute_tag_fallback(err, basic_attrs)
     }
 
     fn query_handle_reparse_tag(handle: HANDLE) -> io::Result<Option<u32>> {
@@ -3043,12 +3077,13 @@ mod imp {
         } else {
             FILE_FLAG_OPEN_REPARSE_POINT
         };
-        // SAFETY: `wide` is NUL-terminated UTF-16; opening with `DELETE` + `OPEN_REPARSE_POINT`
-        // binds both containment verification and deletion to the exact same kernel file object.
+        // SAFETY: `wide` is NUL-terminated UTF-16; opening with `DELETE | FILE_READ_ATTRIBUTES` +
+        // `OPEN_REPARSE_POINT` binds containment verification, attribute inspection, and deletion
+        // to the exact same kernel file object.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                DELETE,
+                DELETE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -3115,13 +3150,14 @@ mod imp {
             reverify,
             |_| None,
             || {
-                // SAFETY: `wide` is NUL-terminated UTF-16; opening with `DELETE` +
-                // `FILE_FLAG_OPEN_REPARSE_POINT` binds containment verification and deletion to
-                // the exact same kernel file object (eliminating path-based junction-swap TOCTOU).
+                // SAFETY: `wide` is NUL-terminated UTF-16; opening with
+                // `DELETE | FILE_READ_ATTRIBUTES` + `FILE_FLAG_OPEN_REPARSE_POINT` binds
+                // containment verification, attribute inspection, and deletion to the exact same
+                // kernel file object (eliminating path-based junction-swap TOCTOU).
                 let handle = unsafe {
                     CreateFileW(
                         wide.as_ptr(),
-                        DELETE,
+                        DELETE | FILE_READ_ATTRIBUTES,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         ptr::null(),
                         OPEN_EXISTING,
@@ -3841,5 +3877,43 @@ mod tests {
             !imp::is_handle_info_fallback_error(&denied),
             "ERROR_ACCESS_DENIED must not silently trigger fallback"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_attribute_tag_fallback_handles_non_ntfs_and_fails_closed_on_reparse() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+
+        for raw_code in [1_i32, 50_i32, 87_i32] {
+            let ok = imp::resolve_attribute_tag_fallback(
+                io::Error::from_raw_os_error(raw_code),
+                Ok(FILE_ATTRIBUTE_ARCHIVE),
+            )
+            .expect("regular file attrs must succeed on FAT32/exFAT fallback");
+            assert_eq!(ok, (FILE_ATTRIBUTE_ARCHIVE, None));
+
+            let reparse_err = imp::resolve_attribute_tag_fallback(
+                io::Error::from_raw_os_error(raw_code),
+                Ok(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT),
+            )
+            .expect_err("reparse point must fail closed when FileAttributeTagInfo is unavailable");
+            assert_eq!(reparse_err.raw_os_error(), Some(raw_code));
+        }
+
+        let denied_err = imp::resolve_attribute_tag_fallback(
+            io::Error::from_raw_os_error(5),
+            Ok(FILE_ATTRIBUTE_ARCHIVE),
+        )
+        .expect_err("ERROR_ACCESS_DENIED must not fall back");
+        assert_eq!(denied_err.raw_os_error(), Some(5));
+
+        let basic_err = imp::resolve_attribute_tag_fallback(
+            io::Error::from_raw_os_error(87),
+            Err(io::Error::from_raw_os_error(5)),
+        )
+        .expect_err("fallback GetFileInformationByHandle failure must propagate");
+        assert_eq!(basic_err.raw_os_error(), Some(5));
     }
 }

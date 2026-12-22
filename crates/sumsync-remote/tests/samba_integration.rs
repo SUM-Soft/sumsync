@@ -292,3 +292,196 @@ async fn real_samba_probe_atomic_replace_and_crud() {
         Err(StorageError::PermissionDenied(_))
     ));
 }
+
+#[tokio::test]
+#[ignore = "requires live Samba SMB3 encryption share via SUMSYNC_SAMBA_ENC_SHARE env var"]
+async fn real_samba_smb3_encryption_required_share() {
+    let Some(mut settings) = SambaSettings::from_env() else {
+        eprintln!("skipping real_samba_smb3_encryption_required_share: SUMSYNC_SAMBA_* unset");
+        return;
+    };
+    let Ok(enc_share) = std::env::var("SUMSYNC_SAMBA_ENC_SHARE") else {
+        eprintln!(
+            "skipping real_samba_smb3_encryption_required_share: SUMSYNC_SAMBA_ENC_SHARE unset"
+        );
+        return;
+    };
+    if enc_share.trim().is_empty() {
+        return;
+    }
+    settings.require_encryption = true;
+    settings.root = None;
+
+    let ep = build_live_endpoint(&settings, &enc_share, "samba-enc-it").await;
+    // `smb2 0.35.0` (last release supporting MSRV Rust 1.89; `0.36+` requires Rust >= 1.90) omits
+    // `Capabilities::ENCRYPTION` (0x40) in `NegotiateRequest`, so Samba 4.20 never negotiates an
+    // SMB3 encryption cipher. `require_encryption = true` MUST fail closed with `PermissionDenied`
+    // rather than falling back to plaintext or sending an unnegotiated TRANSFORM_HEADER reset.
+    match ep.probe_root().await {
+        Err(StorageError::PermissionDenied(msg)) => {
+            assert!(
+                msg.contains("encryption") || msg.contains("STATUS_ACCESS_DENIED"),
+                "unexpected PermissionDenied message: {msg}"
+            );
+        }
+        Ok(info) => {
+            // If a future `smb2` upgrade negotiates SMB3 encryption cleanly, exercise full CRUD.
+            assert!(info.fingerprint.contains(&enc_share));
+            let path = rel("smb3-enc-check.txt");
+            let data = b"encrypted-over-smb3-wire".to_vec();
+            let hash = compute_bytes_hash(&data, HashAlgorithm::Blake3);
+            let receipt = ep
+                .write_stream(
+                    "enc-op1",
+                    &path,
+                    data.len() as u64,
+                    1_700_000_000,
+                    reader_of(&data),
+                    Some(&ExpectedEntryState::absent()),
+                    VerifyPolicy::StreamHash,
+                    None,
+                    CheckpointCallback::noop(),
+                    PreCommitHook::with_hash(hash),
+                )
+                .await
+                .expect("encrypted write_stream");
+
+            let mut rd = ep.read_stream(&path, 0).await.expect("encrypted read");
+            let mut got = Vec::new();
+            rd.read_to_end(&mut got).await.expect("read_to_end");
+            assert_eq!(got, data);
+
+            ep.delete_entry_if_unchanged(&path, &ExpectedEntryState::from_entry(&receipt.entry))
+                .await
+                .expect("encrypted cleanup");
+        }
+        Err(other) => panic!(
+            "expected PermissionDenied fail-closed (or Ok once smb2 negotiates encryption), got {other:?}"
+        ),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live Samba SMB2/3 server via SUMSYNC_SAMBA_* env vars"]
+#[allow(clippy::too_many_lines)]
+async fn real_samba_sharing_violation_returns_target_locked() {
+    use smb2::msg::close::CloseRequest;
+    use smb2::msg::create::{CreateDisposition, CreateRequest, ImpersonationLevel, ShareAccess};
+    use smb2::pack::Unpack as _;
+    use smb2::types::OplockLevel;
+    use smb2::types::flags::FileAccessMask;
+    use smb2::{ClientConfig, SmbClient};
+    use sumsync_remote::common::RetryPolicy;
+    use sumsync_remote::smb::format_host_port;
+
+    let Some(settings) = SambaSettings::from_env() else {
+        eprintln!("skipping real_samba_sharing_violation_returns_target_locked: env unset");
+        return;
+    };
+    let path_str = format!("lock-test-{}.txt", std::process::id());
+    let path = rel(&path_str);
+    let ep = build_live_endpoint(&settings, &settings.share, "samba-lock-it")
+        .await
+        .with_retry_policy(RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::bounded_defaults()
+        });
+    ep.probe_root().await.expect("probe_root");
+
+    let v1 = b"held-open-exclusively".to_vec();
+    let h1 = compute_bytes_hash(&v1, HashAlgorithm::Blake3);
+    let r1 = ep
+        .write_stream(
+            "lock-seed",
+            &path,
+            v1.len() as u64,
+            1_700_000_000,
+            reader_of(&v1),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(h1),
+        )
+        .await
+        .expect("seed file");
+
+    // Open a second SMB2/3 connection holding an exclusive (ShareAccess::NONE) handle so Samba
+    // returns STATUS_SHARING_VIOLATION when SumSync tries to open/delete the file.
+    let mut holder = SmbClient::connect(ClientConfig {
+        addr: format_host_port(&settings.host, settings.port),
+        username: settings.user.clone(),
+        password: settings.password.clone(),
+        domain: settings.domain.clone().unwrap_or_default(),
+        auto_reconnect: false,
+        dfs_enabled: false,
+        ..ClientConfig::default()
+    })
+    .await
+    .expect("connect lock-holder SMB client");
+    let tree = holder
+        .connect_share(&settings.share)
+        .await
+        .expect("connect lock-holder share");
+    let wire_name = match &settings.root {
+        Some(r) if !r.trim_matches('/').is_empty() => {
+            format!("{}\\{}", r.trim_matches('/').replace('/', "\\"), path_str)
+        }
+        _ => path_str.clone(),
+    };
+    let create_req = CreateRequest {
+        requested_oplock_level: OplockLevel::None,
+        impersonation_level: ImpersonationLevel::Impersonation,
+        desired_access: FileAccessMask::new(
+            FileAccessMask::FILE_READ_DATA
+                | FileAccessMask::FILE_WRITE_DATA
+                | FileAccessMask::SYNCHRONIZE,
+        ),
+        file_attributes: 0,
+        share_access: ShareAccess(0), // Exclusive: block concurrent read/write/delete.
+        create_disposition: CreateDisposition::FileOpen,
+        create_options: 0x0000_0040, // FILE_NON_DIRECTORY_FILE
+        name: wire_name,
+        create_contexts: Vec::new(),
+    };
+    let conn = holder.connection().clone();
+    let frame = conn
+        .execute(
+            smb2::types::Command::Create,
+            &create_req,
+            Some(tree.tree_id),
+        )
+        .await
+        .expect("open exclusive handle");
+    assert_eq!(frame.header.status, smb2::types::status::NtStatus::SUCCESS);
+    let mut cursor = smb2::pack::ReadCursor::new(&frame.body);
+    let opened = smb2::msg::create::CreateResponse::unpack(&mut cursor)
+        .map_err(|e| format!("{e}"))
+        .expect("decode CreateResponse");
+
+    // Attempt to delete through `SmbEndpoint` while locked -> MUST surface TargetLocked!
+    let lock_err = ep
+        .delete_entry_if_unchanged(&path, &ExpectedEntryState::from_entry(&r1.entry))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(lock_err, StorageError::TargetLocked(ref lp) if lp == &path),
+        "expected TargetLocked for STATUS_SHARING_VIOLATION on live Samba, got {lock_err:?}"
+    );
+
+    // Release exclusive handle and clean up.
+    let close_req = CloseRequest {
+        flags: 0,
+        file_id: opened.file_id,
+    };
+    let _ = conn
+        .execute(smb2::types::Command::Close, &close_req, Some(tree.tree_id))
+        .await;
+    drop(tree);
+    drop(conn);
+    drop(holder);
+
+    ep.delete_entry_if_unchanged(&path, &ExpectedEntryState::from_entry(&r1.entry))
+        .await
+        .expect("cleanup after unlock");
+}

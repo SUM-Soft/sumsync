@@ -86,6 +86,8 @@ struct ServerState {
     throttle_queue: VecDeque<(u16, Option<u64>)>,
     fail_next_move: bool,
     fail_next_put: Option<u16>,
+    /// Count of `PUT` requests received by the server.
+    put_count: u64,
     /// If set, drops the TCP connection during `PUT` when writing to a matching path suffix.
     drop_put_matching: Option<String>,
     /// Records every `If-Match` header seen by the server for assertions.
@@ -129,6 +131,7 @@ impl ServerState {
             throttle_queue: VecDeque::new(),
             fail_next_move: false,
             fail_next_put: None,
+            put_count: 0,
             drop_put_matching: None,
             seen_if_match: Vec::new(),
             seen_if_none_match: Vec::new(),
@@ -357,6 +360,11 @@ impl TestWebDavServer {
     #[must_use]
     pub fn request_count(&self) -> u64 {
         self.request_count.load(Ordering::SeqCst)
+    }
+
+    /// Total number of HTTP `PUT` requests received.
+    pub async fn put_count(&self) -> u64 {
+        self.state.lock().await.put_count
     }
 
     /// Marks a relative path (e.g. `"/secret.txt"` or `"secret.txt"`) as `423 Locked`.
@@ -906,6 +914,7 @@ async fn handle_connection(
             write_response(&mut stream, status, reason, &hdrs, body).await
         }
         "PUT" => {
+            st.put_count = st.put_count.saturating_add(1);
             if let Some(ref substr) = st.drop_put_matching
                 && rel.contains(substr.as_str())
             {

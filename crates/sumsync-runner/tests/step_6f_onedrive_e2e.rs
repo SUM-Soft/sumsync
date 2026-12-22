@@ -1339,3 +1339,281 @@ async fn crash_mid_delta_merge_preserves_index_atomicity_and_recovers_cleanly() 
         plan.diff_plan.actions
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn cross_run_resume_advances_when_server_offset_ahead_of_checkpoint_and_restarts_on_404_410()
+{
+    use sumsync_state::TransferJournalEntry;
+
+    let tmp = TempTestDir::new("od_cross_run_adv");
+    let local_dir = tmp.path().join("local");
+    fs::create_dir_all(&local_dir).unwrap();
+    let db_path = tmp.path().join("state.db");
+
+    let payload = deterministic_payload(3 * UPLOAD_CHUNK_ALIGNMENT + 4096, 91);
+    write_local_with_mtime(&local_dir, "resume_adv.bin", &payload, 1_700_000_100);
+
+    let server = StatefulMockGraphServer::start().await;
+    let sync_root = rel("Sync");
+    server.seed_dir(&sync_root, 1_700_000_000_000);
+    let (od_ep, _sleeper) =
+        server.build_endpoint("right", Some(sync_root.clone()), UPLOAD_CHUNK_ALIGNMENT);
+    let od_arc: Arc<dyn StorageEndpoint> = Arc::new(od_ep);
+    let cipher = Arc::new(UploadSessionCipher::generate().unwrap());
+
+    let mut store = StateStore::open(&db_path).unwrap();
+    let job = make_onedrive_job(
+        &mut store,
+        &local_dir,
+        Some(&sync_root),
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        VersioningPolicy::default(),
+    );
+    let local_arc = build_local_ep(&local_dir, &job);
+    let shared_store = Arc::new(Mutex::new(store));
+
+    // Cancel Run 1 right after chunk 2 is accepted on the server -> server offset is 2 * 320 KiB.
+    let cancel1 = CancellationToken::new();
+    let cancel_trigger = cancel1.clone();
+    server.set_upload_event_hook(move |ev| {
+        if let MockUploadEvent::ChunkAccepted {
+            chunks_accepted: 2, ..
+        } = ev
+        {
+            cancel_trigger.cancel();
+        }
+    });
+    let mut opts1 = sync_opts(&cipher);
+    opts1.cancel = cancel1;
+    let res1 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        opts1,
+    )
+    .await;
+    server.clear_upload_event_hook();
+    assert!(res1.is_err(), "run 1 must abort on mid-upload cancel");
+
+    // Confirm a resumable row exists and rewind its persisted checkpoint to 1 chunk (320 KiB)
+    // so Run 2 genuinely executes `0 < stream_start (320 KiB) < server_offset (640 KiB)`!
+    let resumables: Vec<TransferJournalEntry> = shared_store
+        .lock()
+        .unwrap()
+        .list_journal_entries_by_status(&job.job_id, JournalStatus::Resumable)
+        .unwrap();
+    assert_eq!(resumables.len(), 1);
+    let session_enc = resumables[0]
+        .upload_session_url_enc
+        .as_ref()
+        .expect("encrypted session URL persisted");
+    assert_ne!(session_enc.as_slice(), &[] as &[u8]);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let rewound = i64::try_from(UPLOAD_CHUNK_ALIGNMENT).expect("alignment fits i64");
+        conn.execute(
+            "UPDATE transfer_journal SET bytes_transferred = ?1 WHERE op_id = ?2",
+            rusqlite::params![rewound, &resumables[0].op_id],
+        )
+        .unwrap();
+    }
+
+    // Run 2 advances via GET uploadUrl to 640 KiB and completes the upload cleanly!
+    let out2 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        sync_opts(&cipher),
+    )
+    .await
+    .expect("run 2 resumes and completes");
+    assert_eq!(out2.run.status, RunStatus::Completed);
+    assert_eq!(out2.actions_failed, 0);
+    assert_eq!(
+        server.read_file(&rel("Sync/resume_adv.bin")).as_deref(),
+        Some(payload.as_slice())
+    );
+
+    // Mid-upload 404 session expiry at window_start > 0: seed a second multi-chunk upload,
+    // fail chunk 2 with 404 (one-shot) -> must NOT corrupt or advance baseline, and a subsequent
+    // run MUST restart cleanly and complete.
+    let payload2 = deterministic_payload(2 * UPLOAD_CHUNK_ALIGNMENT + 1024, 92);
+    write_local_with_mtime(&local_dir, "expire_404.bin", &payload2, 1_700_000_200);
+    server.inject_fault(FaultRule::new(
+        |req| {
+            req.method == "PUT"
+                && req.path.starts_with("/up/")
+                && req
+                    .header("content-range")
+                    .is_some_and(|r| !r.starts_with("bytes 0-"))
+        },
+        MockResponse::graph_error(StatusCode::NOT_FOUND, "itemNotFound", "session expired"),
+    ));
+    let out3 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        sync_opts(&cipher),
+    )
+    .await
+    .expect("404 mid-upload returns outcome");
+    assert_eq!(out3.actions_failed, 1);
+    assert!(
+        shared_store
+            .lock()
+            .unwrap()
+            .get_baseline_entry(&job.job_id, &rel("expire_404.bin"))
+            .unwrap()
+            .is_none(),
+        "mid-upload 404 must NOT advance baseline"
+    );
+    let out3_retry = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        sync_opts(&cipher),
+    )
+    .await
+    .expect("follow-up run after 404 completes");
+    assert_eq!(out3_retry.run.status, RunStatus::Completed);
+    assert_eq!(out3_retry.actions_failed, 0);
+    assert_eq!(
+        server.read_file(&rel("Sync/expire_404.bin")).as_deref(),
+        Some(payload2.as_slice())
+    );
+
+    // Mid-upload 410 Gone at window_start > 0 -> fails without advancing baseline, follow-up completes.
+    let payload3 = deterministic_payload(2 * UPLOAD_CHUNK_ALIGNMENT + 2048, 93);
+    write_local_with_mtime(&local_dir, "expire_410.bin", &payload3, 1_700_000_300);
+    server.inject_fault(FaultRule::new(
+        |req| {
+            req.method == "PUT"
+                && req.path.starts_with("/up/")
+                && req
+                    .header("content-range")
+                    .is_some_and(|r| !r.starts_with("bytes 0-"))
+        },
+        MockResponse::graph_error(StatusCode::GONE, "resourceGone", "session gone"),
+    ));
+    let out4 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        sync_opts(&cipher),
+    )
+    .await
+    .expect("410 mid-upload returns outcome");
+    assert_eq!(out4.actions_failed, 1);
+    assert!(
+        shared_store
+            .lock()
+            .unwrap()
+            .get_baseline_entry(&job.job_id, &rel("expire_410.bin"))
+            .unwrap()
+            .is_none(),
+        "mid-upload 410 must NOT advance baseline"
+    );
+    let out4_retry = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        sync_opts(&cipher),
+    )
+    .await
+    .expect("follow-up run after 410 completes");
+    assert_eq!(out4_retry.run.status, RunStatus::Completed);
+    assert_eq!(out4_retry.actions_failed, 0);
+    assert_eq!(
+        server.read_file(&rel("Sync/expire_410.bin")).as_deref(),
+        Some(payload3.as_slice())
+    );
+
+    // Expired persisted upload session (`now_ms_override >= session_expires_ms`): cancel after
+    // chunk 1 to persist a Resumable row with `session_expires_ms`, then advance clock past expiry
+    // and assert the next run discards the expired session, starts a fresh session, and completes.
+    let payload4 = deterministic_payload(2 * UPLOAD_CHUNK_ALIGNMENT + 512, 94);
+    write_local_with_mtime(&local_dir, "expired_session.bin", &payload4, 1_700_000_400);
+    let cancel_exp = CancellationToken::new();
+    let cancel_exp_hook = cancel_exp.clone();
+    server.set_upload_event_hook(move |ev| {
+        if let MockUploadEvent::ChunkAccepted {
+            chunks_accepted: 1, ..
+        } = ev
+        {
+            cancel_exp_hook.cancel();
+        }
+    });
+    let mut exp_opts1 = sync_opts(&cipher);
+    exp_opts1.cancel = cancel_exp;
+    exp_opts1.now_ms_override = Some(1_700_000_400_000);
+    let res_exp1 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        exp_opts1,
+    )
+    .await;
+    server.clear_upload_event_hook();
+    assert!(res_exp1.is_err(), "expected mid-upload cancel");
+    let exp_resumables: Vec<TransferJournalEntry> = shared_store
+        .lock()
+        .unwrap()
+        .list_journal_entries_by_status(&job.job_id, JournalStatus::Resumable)
+        .unwrap();
+    assert_eq!(exp_resumables.len(), 1);
+    let expires_ms = exp_resumables[0]
+        .session_expires_ms
+        .expect("session_expires_ms recorded");
+    let stale_op_id = exp_resumables[0].op_id.clone();
+
+    let mut exp_opts2 = sync_opts(&cipher);
+    exp_opts2.now_ms_override = Some(expires_ms + 60_000);
+    let out_exp2 = sync_job_with_endpoints(
+        Arc::clone(&shared_store),
+        &job,
+        Arc::clone(&local_arc),
+        Arc::clone(&od_arc),
+        exp_opts2,
+    )
+    .await
+    .expect("run after session expiry starts fresh session and completes");
+    assert_eq!(out_exp2.run.status, RunStatus::Completed);
+    assert_eq!(out_exp2.actions_failed, 0);
+    // Confirm the expired resumable session is no longer active (aborted/pruned after fresh upload completed).
+    let remaining_resumables = shared_store
+        .lock()
+        .unwrap()
+        .list_journal_entries_by_status(&job.job_id, JournalStatus::Resumable)
+        .unwrap();
+    assert!(
+        remaining_resumables.is_empty(),
+        "expired resumable session must not remain Resumable after completion, got {remaining_resumables:?}"
+    );
+    if let Some(stale_row) = shared_store
+        .lock()
+        .unwrap()
+        .get_journal_entry(&stale_op_id)
+        .unwrap()
+    {
+        assert_eq!(
+            stale_row.status,
+            JournalStatus::Aborted,
+            "expired resumable session row must be marked Aborted if retained"
+        );
+    }
+    assert_eq!(
+        server
+            .read_file(&rel("Sync/expired_session.bin"))
+            .as_deref(),
+        Some(payload4.as_slice())
+    );
+}
