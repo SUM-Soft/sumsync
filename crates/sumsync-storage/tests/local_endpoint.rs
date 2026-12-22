@@ -480,6 +480,11 @@ async fn windows_sharing_violation_retries_and_returns_target_locked_or_recovers
     let mut perms = fs::metadata(&target_disk).unwrap().permissions();
     perms.set_readonly(true);
     fs::set_permissions(&target_disk, perms).unwrap();
+    let ro_entry = ep_fast_fail
+        .stat(&target_rel)
+        .await
+        .unwrap()
+        .expect("read-only target exists");
 
     let ro_err = ep_fast_fail
         .write_stream(
@@ -488,7 +493,7 @@ async fn windows_sharing_violation_retries_and_returns_target_locked_or_recovers
             4,
             1_700_000_030_000,
             stream_of(b"fail"),
-            Some(&ExpectedEntryState::from_entry(&r2.entry)),
+            Some(&ExpectedEntryState::from_entry(&ro_entry)),
             VerifyPolicy::StreamHash,
             None,
             CheckpointCallback::noop(),

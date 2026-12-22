@@ -26,13 +26,17 @@ use std::sync::Arc;
 
 use proptest::prelude::*;
 use sumsync_model::{
-    Action, AuditOutcome, CompareMethod, ConflictPolicy, EndpointCapabilities, EntryKind,
-    ExpectedEntryState, HashAlgorithm, JobConfig, JournalStatus, PlanIssueKind, RelPath,
-    SafetyPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
+    Action, AuditOutcome, CompareMethod, ConflictPolicy, ContentHash, EndpointCapabilities,
+    EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm, JobConfig, JournalStatus,
+    PlanIssueKind, RelPath, RootInfo, SafetyPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy,
+    VersioningPolicy,
 };
 use sumsync_runner::UploadSessionCipher;
 use sumsync_state::RunStatus;
-use sumsync_storage::{MemoryEndpoint, StorageEndpoint, compute_bytes_hash};
+use sumsync_storage::{
+    BoxAsyncRead, CheckpointCallback, MemoryEndpoint, PreCommitHook, ResumeContext, ScanResult,
+    StorageEndpoint, StorageError, WriteReceipt, compute_bytes_hash,
+};
 
 use common::{
     ChaosHarness, DEFAULT_BASE_NOW_MS, ResumableMemoryEndpoint, VisibleEntry,
@@ -2757,5 +2761,350 @@ async fn regression_i3_case_fold_swap_leg1_dual_write_crash_completes_into_vacan
         assert_eq!(r2.plan.conflicts.len(), 0);
         subject.assert_oracle_parity(&oracle).await;
         subject.assert_idempotent_i1(sync_ts + 2_000).await;
+    }
+}
+
+/// Wrapper that strips volatile/endpoint-specific metadata (`file_id`, `etag`, `ctag`) from
+/// `scan`/`stat` so same-size/same-mtime external source edits look identical by metadata alone
+/// and MUST be caught via `source_pre_state.expected_hash` during resumable upload adoption.
+struct VolatileMetadataWrapper {
+    inner: Arc<MemoryEndpoint>,
+}
+
+#[async_trait::async_trait]
+impl StorageEndpoint for VolatileMetadataWrapper {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        match self.inner.scan(cursor).await? {
+            ScanResult::Full {
+                mut snapshot,
+                new_cursor,
+            } => {
+                for entry in snapshot.entries.values_mut() {
+                    entry.file_id = None;
+                    entry.etag = None;
+                    entry.ctag = None;
+                }
+                Ok(ScanResult::Full {
+                    snapshot,
+                    new_cursor,
+                })
+            }
+            other @ ScanResult::Delta(_) => Ok(other),
+        }
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        Ok(self.inner.stat(path).await?.map(|mut entry| {
+            entry.file_id = None;
+            entry.etag = None;
+            entry.ctag = None;
+            entry
+        }))
+    }
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .create_symlink(path, target, expected_target)
+            .await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, expected_source, expected_target)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, path, alg).await
+    }
+}
+
+/// Deterministic regression for same-size overwrite resumable upload adoption (I4d + I12):
+/// When two-pass planning hashes the source in Run 1, `source_pre_state.expected_hash` is `Some(h)`
+/// while `stat()` in Run 2 returns `hash: None`.
+/// 1. Unchanged source MUST still adopt Run 1 -> Run 2 -> Run 3 cleanly (preserving `expected_hash`).
+/// 2. Same-size/same-mtime externally modified source (identical metadata) MUST refuse adoption,
+///    abort the stale resumable session, and upload the new bytes cleanly.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn i4d_same_size_overwrite_resumable_adoption_verifies_expected_hash() {
+    let path = rp("same_size.bin");
+    let v1 = vec![b'A'; 128];
+    let v2 = vec![b'B'; 128];
+    let v2_tampered = vec![b'C'; 128];
+
+    // Part 1: Unchanged source adopts across ChainedDoubleAdoption (Run 1 -> Run 2 -> Run 3).
+    {
+        let config = build_config(
+            SyncMode::TwoWay,
+            ConflictPolicy::MarkForReview,
+            CompareMethod::HashIfAvailable,
+            SymlinkPolicy::Skip,
+            VerifyPolicy::StreamHash,
+            VersioningPolicy::PermanentDelete,
+        );
+        let cipher = Arc::new(UploadSessionCipher::generate().expect("generate AEAD cipher"));
+        let mut harness = ChaosHarness::new(
+            "i4d-same-size-adopt",
+            config,
+            EndpointCapabilities::linux_ext4(),
+            EndpointCapabilities::linux_ext4(),
+        )
+        .with_protector(cipher);
+
+        let session_expires_ms = harness.clock.now() + 300_000;
+        let resumable_right = Arc::new(ResumableMemoryEndpoint::new(
+            Arc::clone(&harness.right),
+            32,
+            session_expires_ms,
+        ));
+
+        harness
+            .left
+            .seed_file(&path, v1.clone(), harness.clock.now())
+            .unwrap();
+        let t0 = harness.clock.tick(2_000);
+        let r0 = harness
+            .sync_with_endpoints(
+                Arc::clone(&harness.left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.run.status, RunStatus::Completed);
+
+        // Overwrite with exact same size (128 bytes) -> triggers two-pass hashing so
+        // `op1.source_pre_state.expected_hash` is `Some(blake3(v2))`.
+        let t1 = harness.clock.tick(4_000);
+        harness.left.seed_file(&path, v2.clone(), t1).unwrap();
+        resumable_right.arm_fail_after_bytes(44);
+        let r1 = harness
+            .sync_with_endpoints(
+                Arc::clone(&harness.left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t1 + 1_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.run.status, RunStatus::Failed);
+        let op1 = &harness.journal_for_run(&r1.run.run_id)[0];
+        let op1_hash = op1
+            .source_pre_state
+            .as_ref()
+            .and_then(|s| s.expected_hash.clone())
+            .expect(
+                "same-size overwrite two-pass scan must populate source_pre_state.expected_hash",
+            );
+
+        // Run 2 adopts Run 1 and drops again mid-stream.
+        resumable_right.arm_fail_after_bytes(32);
+        let t2 = harness.clock.tick(5_000);
+        let r2 = harness
+            .sync_with_endpoints(
+                Arc::clone(&harness.left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.run.status, RunStatus::Failed);
+        assert_eq!(
+            resumable_right.resumed_call_count(),
+            1,
+            "Run 2 must adopt Run 1's resumable session after verifying live source hash"
+        );
+        let op2 = &harness.journal_for_run(&r2.run.run_id)[0];
+        assert_eq!(op2.resumed_from_op_id.as_deref(), Some(op1.op_id.as_str()));
+        assert_eq!(
+            op2.source_pre_state
+                .as_ref()
+                .and_then(|s| s.expected_hash.as_ref()),
+            Some(&op1_hash),
+            "Run 2 must preserve verified expected_hash on source_pre_state for Run 3 adoption"
+        );
+
+        // Run 3 adopts Run 2 and completes cleanly.
+        let t3 = harness.clock.tick(5_000);
+        let r3 = harness
+            .sync_with_endpoints(
+                Arc::clone(&harness.left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.run.status, RunStatus::Completed);
+        assert_eq!(resumable_right.resumed_call_count(), 2);
+        assert_eq!(read_all_bytes(harness.right.as_ref(), &path).await, v2);
+    }
+
+    // Part 2: Same-size, same-mtime external source modification with identical metadata MUST
+    // refuse adoption (via `expected_hash` verification) and upload the fresh bytes cleanly.
+    {
+        let config = build_config(
+            SyncMode::TwoWay,
+            ConflictPolicy::MarkForReview,
+            CompareMethod::ContentHashAlways,
+            SymlinkPolicy::Skip,
+            VerifyPolicy::StreamHash,
+            VersioningPolicy::PermanentDelete,
+        );
+        let cipher = Arc::new(UploadSessionCipher::generate().expect("generate AEAD cipher"));
+        let mut harness = ChaosHarness::new(
+            "i4d-same-size-tamper",
+            config,
+            EndpointCapabilities::fat32_usb(),
+            EndpointCapabilities::linux_ext4(),
+        )
+        .with_protector(cipher);
+
+        let volatile_left = Arc::new(VolatileMetadataWrapper {
+            inner: Arc::clone(&harness.left),
+        });
+        let session_expires_ms = harness.clock.now() + 300_000;
+        let resumable_right = Arc::new(ResumableMemoryEndpoint::new(
+            Arc::clone(&harness.right),
+            32,
+            session_expires_ms,
+        ));
+
+        harness
+            .left
+            .seed_file(&path, v1.clone(), harness.clock.now())
+            .unwrap();
+        let t0 = harness.clock.tick(2_000);
+        let r0 = harness
+            .sync_with_endpoints(
+                Arc::clone(&volatile_left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.run.status, RunStatus::Completed);
+
+        let t1 = harness.clock.tick(4_000);
+        harness.left.seed_file(&path, v2.clone(), t1).unwrap();
+        resumable_right.arm_fail_after_bytes(44);
+        let r1 = harness
+            .sync_with_endpoints(
+                Arc::clone(&volatile_left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t1 + 1_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.run.status, RunStatus::Failed);
+        let op1 = &harness.journal_for_run(&r1.run.run_id)[0];
+        assert!(
+            op1.source_pre_state
+                .as_ref()
+                .and_then(|s| s.expected_hash.as_ref())
+                .is_some()
+        );
+
+        // External same-size, same-mtime replacement (exact same `size` and `mtime_ms`, and
+        // `file_id`/`etag`/`ctag` are all `None` on `VolatileMetadataWrapper`!).
+        harness
+            .left
+            .seed_file(&path, v2_tampered.clone(), t1)
+            .unwrap();
+
+        let t2 = harness.clock.tick(5_000);
+        let r2 = harness
+            .sync_with_endpoints(
+                Arc::clone(&volatile_left) as Arc<dyn StorageEndpoint>,
+                Arc::clone(&resumable_right) as Arc<dyn StorageEndpoint>,
+                harness.options_at(t2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.run.status, RunStatus::Completed);
+        assert_eq!(
+            resumable_right.resumed_call_count(),
+            0,
+            "same-size/same-mtime external source modification MUST refuse resumable adoption"
+        );
+        let op1_after = &harness.journal_for_run(&r1.run.run_id)[0];
+        assert_eq!(op1_after.status, JournalStatus::Aborted);
+        let op2 = &harness.journal_for_run(&r2.run.run_id)[0];
+        assert!(op2.resumed_from_op_id.is_none());
+        assert_eq!(
+            read_all_bytes(harness.right.as_ref(), &path).await,
+            v2_tampered
+        );
     }
 }

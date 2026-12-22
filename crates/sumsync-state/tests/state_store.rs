@@ -113,6 +113,7 @@ fn copy_journal_entry(
             file_id: Some("left-1".to_owned()),
             etag: None,
             ctag: None,
+            expected_hash: None,
         }),
         target_pre_state: Some(ExpectedEntryState::absent()),
         expected_size: Some(4096),
@@ -2191,6 +2192,30 @@ fn resumable_source_pre_state_expiry_transition_and_double_crash_reconciliation(
         store.adopt_resumable_upload(&lease3, "op-valid-src", &adopt_mismatch, 7_100),
         Err(StateError::InvalidResumableAdoption { .. })
     ));
+
+    // 4. Adding expected_hash on adoption when prior source_pre_state had expected_hash = None
+    //    and metadata matches MUST succeed; mismatched expected_hash MUST be rejected.
+    let mut adopt_with_hash = copy_journal_entry(
+        "run-3",
+        3,
+        "op-adopt-hash-added",
+        "c.bin",
+        JournalStatus::InProgress,
+        None,
+    );
+    adopt_with_hash
+        .source_pre_state
+        .as_mut()
+        .unwrap()
+        .expected_hash = Some(ContentHash {
+        alg: HashAlgorithm::Blake3,
+        value: "11".repeat(32),
+    });
+    adopt_with_hash.upload_session_url_enc = Some(b"REENC_C_HASH".to_vec());
+    adopt_with_hash.session_expires_ms = Some(30_000);
+    store
+        .adopt_resumable_upload(&lease3, "op-valid-src", &adopt_with_hash, 7_100)
+        .expect("adopting with verified hash added on matching metadata must succeed");
 }
 
 #[test]

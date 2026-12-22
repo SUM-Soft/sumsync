@@ -164,6 +164,7 @@ async fn strong_vs_weak_etag_and_412_precondition() {
         file_id: None,
         etag: Some("\"stale-etag\"".to_owned()),
         ctag: None,
+        expected_hash: None,
     };
     let err = ep
         .delete_entry_if_unchanged(&rel("doc.txt"), &stale)
@@ -210,6 +211,7 @@ async fn strong_vs_weak_etag_and_412_precondition() {
         file_id: None,
         etag: Some(weak_etag),
         ctag: None,
+        expected_hash: None,
     };
     weak_ep
         .delete_entry_if_unchanged(&rel("weak.txt"), &weak_expected)
@@ -444,6 +446,7 @@ async fn directory_move_and_non_empty_dir_delete_rejection() {
                 file_id: None,
                 etag: Some("\"dir-etag-v1\"".to_owned()),
                 ctag: None,
+                expected_hash: None,
             },
             &ExpectedEntryState::absent(),
         )
@@ -472,6 +475,7 @@ async fn directory_move_and_non_empty_dir_delete_rejection() {
                 file_id: None,
                 etag: Some("\"dir-etag-v2\"".to_owned()),
                 ctag: None,
+                expected_hash: None,
             },
         )
         .await
@@ -497,6 +501,7 @@ async fn directory_move_and_non_empty_dir_delete_rejection() {
             file_id: None,
             etag: Some("\"stale-dir-etag\"".to_owned()),
             ctag: None,
+            expected_hash: None,
         },
     )
     .await

@@ -33,6 +33,7 @@ fn existing_dir() -> ExpectedEntryState {
         file_id: None,
         etag: None,
         ctag: None,
+        expected_hash: None,
     }
 }
 
@@ -284,6 +285,7 @@ async fn single_part_put_before_commit_ordering_and_conditional_headers() {
         file_id: None,
         etag: Some("\"stale-etag\"".to_owned()),
         ctag: None,
+        expected_hash: None,
     };
     let err = ep
         .write_stream(
@@ -505,6 +507,7 @@ async fn single_file_move_copy_delete_and_dir_move_unsupported() {
         file_id: None,
         etag: Some(etag.clone()),
         ctag: None,
+        expected_hash: None,
     };
 
     let moved = ep

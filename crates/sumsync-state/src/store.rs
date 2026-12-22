@@ -2270,6 +2270,28 @@ fn apply_baseline_mutations_tx(
     Ok(())
 }
 
+fn source_pre_states_compatible_for_adoption(
+    old_src: &ExpectedEntryState,
+    new_src: &ExpectedEntryState,
+) -> bool {
+    if !old_src.exists
+        || old_src.exists != new_src.exists
+        || old_src.kind != new_src.kind
+        || old_src.size != new_src.size
+        || old_src.mtime_ms != new_src.mtime_ms
+        || old_src.file_id != new_src.file_id
+        || old_src.etag != new_src.etag
+        || old_src.ctag != new_src.ctag
+    {
+        return false;
+    }
+    match (&old_src.expected_hash, &new_src.expected_hash) {
+        (Some(old_h), Some(new_h)) => old_h == new_h,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
 fn validate_resumable_adoption(
     old: &TransferJournalEntry,
     new_entry: &NewJournalEntry,
@@ -2313,7 +2335,8 @@ fn validate_resumable_adoption(
         ));
     }
     match (&old.source_pre_state, &new_entry.source_pre_state) {
-        (Some(old_src), Some(new_src)) if old_src.exists && old_src == new_src => {}
+        (Some(old_src), Some(new_src))
+            if source_pre_states_compatible_for_adoption(old_src, new_src) => {}
         _ => {
             return Err(err(
                 "adopted upload requires matching existing source_pre_state on both prior and new entries"

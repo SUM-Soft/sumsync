@@ -1416,6 +1416,7 @@ enum WorkerSuccess {
         path: RelPath,
         target: String,
         created: FileEntry,
+        verified_source: Option<Box<FileEntry>>,
     },
     Copied {
         from: Side,
@@ -1739,7 +1740,7 @@ impl WorkerEnv {
                 return Err(RunnerError::Storage(err));
             }
         };
-        let live_source_state = live_source.as_ref().map(ExpectedEntryState::from_entry);
+        let mut live_source_state = live_source.as_ref().map(ExpectedEntryState::from_entry);
 
         let mut adopted: Option<(String, ResumeContext)> = None;
         if let Some(ref old) = latest_resumable {
@@ -1752,14 +1753,70 @@ impl WorkerEnv {
                 } if old_from == *from && old_to == *to
             );
             let unexpired = old.session_expires_ms.filter(|&exp| exp > now_ms);
-            let source_matches = matches!(
-                (&old.source_pre_state, &live_source_state),
-                (Some(old_src), Some(cur_src)) if old_src.exists && old_src == cur_src
-            );
-
+            let mut source_matches = false;
             if old.run_id != self.run_id
                 && same_direction
-                && source_matches
+                && unexpired.is_some()
+                && let (Some(old_src), Some(cur_src)) =
+                    (&old.source_pre_state, &mut live_source_state)
+                && old_src.exists
+                && expected_state_metadata_matches(old_src, cur_src)
+            {
+                source_matches = match (&old_src.expected_hash, &cur_src.expected_hash) {
+                    (Some(exp_hash), Some(cur_hash)) => cur_hash == exp_hash,
+                    (Some(exp_hash), None) => {
+                        if self.caps(*from).supported_hashes.contains(&exp_hash.alg) {
+                            match self.endpoint(*from).compute_hash(path, exp_hash.alg).await {
+                                Ok(live_hash) if live_hash == *exp_hash => {
+                                    cur_src.expected_hash = Some(live_hash);
+                                    true
+                                }
+                                Ok(_) | Err(StorageError::PreconditionFailed { .. }) => false,
+                                Err(err) => {
+                                    // If the source entry vanished between `stat` and
+                                    // `compute_hash`, treat as mismatch so we abort the stale
+                                    // resumable row and let the fresh copy skip cleanly.
+                                    let vanished = matches!(err, StorageError::Permanent(_))
+                                        && matches!(
+                                            self.endpoint(*from).stat(path).await,
+                                            Ok(None)
+                                        );
+                                    if vanished {
+                                        false
+                                    } else {
+                                        self.verify_lease_held()?;
+                                        let mut entry = template;
+                                        entry.status = JournalStatus::InProgress;
+                                        {
+                                            let mut guard = self
+                                                .store
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            guard
+                                                .insert_journal_entries(&self.lease, &[entry])
+                                                .map_err(|e| {
+                                                    self.lease_monitor
+                                                        .map_state_err(e, &self.emitter)
+                                                })?;
+                                        }
+                                        if self.cancel.is_cancelled() {
+                                            return Err(RunnerError::Cancelled);
+                                        }
+                                        return Err(RunnerError::Storage(err));
+                                    }
+                                }
+                            }
+                        } else {
+                            // Fail closed if the source endpoint can no longer verify the pinned
+                            // content hash recorded on the prior resumable upload.
+                            false
+                        }
+                    }
+                    (None, Some(_) | None) => true,
+                };
+            }
+
+            if source_matches
                 && let (Some(expires_ms), Some(old_enc), Some(protector)) = (
                     unexpired,
                     old.upload_session_url_enc.as_deref(),
@@ -1882,6 +1939,7 @@ impl WorkerEnv {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_create_symlink_io(
         &self,
         op_id: &str,
@@ -1891,7 +1949,36 @@ impl WorkerEnv {
         refreshed_target: &ExpectedEntryState,
     ) -> Result<WorkerSuccess, RunnerError> {
         self.check_lease_and_cancel()?;
+        let source_side = side.other();
+        let source_ep = self.endpoint(source_side);
         let ep = self.endpoint(side);
+
+        // Re-stat the source symlink before versioning/mutating the target so a retargeted,
+        // deleted, or replaced source symlink never commits a stale symlink or baseline (I12).
+        let source_pre = match source_ep.stat(path).await? {
+            Some(entry)
+                if entry.kind == EntryKind::Symlink
+                    && entry.symlink_target.as_deref() == Some(target) =>
+            {
+                entry
+            }
+            Some(entry) => {
+                return Ok(WorkerSuccess::SkippedConcurrent {
+                    side: source_side,
+                    reason: format!(
+                        "source symlink '{path}' changed before CreateSymlink (kind={:?}, target={:?})",
+                        entry.kind, entry.symlink_target
+                    ),
+                });
+            }
+            None => {
+                return Ok(WorkerSuccess::SkippedConcurrent {
+                    side: source_side,
+                    reason: format!("source symlink '{path}' vanished before CreateSymlink"),
+                });
+            }
+        };
+
         let mut effective_expected = refreshed_target.clone();
         let mut versioned_victim: Option<RelPath> = None;
 
@@ -1960,11 +2047,25 @@ impl WorkerEnv {
             }
         };
 
+        // Re-stat the source symlink after target creation before committing baseline so a
+        // mid-flight retarget or deletion never marks the stale target synced (I12).
+        let verified_source = match source_ep.stat(path).await? {
+            Some(post)
+                if post.kind == EntryKind::Symlink
+                    && post.symlink_target.as_deref() == Some(target)
+                    && source_stable_across_read(&source_pre, &post) =>
+            {
+                Some(Box::new(post))
+            }
+            _ => None,
+        };
+
         Ok(WorkerSuccess::CreatedSymlink {
             side,
             path: path.clone(),
             target: target.to_owned(),
             created,
+            verified_source,
         })
     }
 
@@ -2994,6 +3095,7 @@ impl ExecutionContext<'_> {
                 path,
                 target,
                 created,
+                verified_source,
             } => {
                 self.snapshot_mut(side)
                     .entries
@@ -3001,11 +3103,15 @@ impl ExecutionContext<'_> {
                 self.counters.files_copied += 1;
                 let now_ms = self.now_ms();
                 let mut mutations = Vec::new();
-                if let Some(other_entry) = self.snapshot(side.other()).entries.get(&path)
+                if let Some(other_entry) = verified_source
                     && other_entry.kind == EntryKind::Symlink
                     && other_entry.symlink_target.as_deref() == Some(target.as_str())
                 {
-                    let (left_e, right_e) = order_pair(side, &created, other_entry);
+                    let other_entry = *other_entry;
+                    self.snapshot_mut(side.other())
+                        .entries
+                        .insert(path.clone(), other_entry.clone());
+                    let (left_e, right_e) = order_pair(side, &created, &other_entry);
                     mutations.push(BaselineMutation::Upsert(build_baseline_entry(
                         &path, left_e, right_e, None, now_ms,
                     )));
@@ -3917,6 +4023,35 @@ impl ExecutionContext<'_> {
             && refreshed.etag == *orig_etag
         {
             refreshed.etag.clone_from(latest_etag);
+        }
+        // Attach expected content hash for volatile-`file_id` (e.g. FAT32/exFAT) or
+        // `ContentHashAlways` endpoints so same-size/same-mtime edits cannot escape
+        // `verify_expected_state` (issue #133, Invariant I12).
+        if refreshed.exists
+            && refreshed.kind == Some(EntryKind::File)
+            && refreshed.expected_hash.is_none()
+        {
+            if let Some(snap_hash) = self
+                .snapshot(side)
+                .entries
+                .get(path)
+                .and_then(|e| e.hash.clone())
+            {
+                refreshed.expected_hash = Some(snap_hash);
+            } else if (refreshed.file_id.is_none()
+                || self.env.compare_method == CompareMethod::ContentHashAlways)
+                && let Some(base) = self.live_baseline.get(path)
+                && let Some(ref base_hash) = base.hash
+                && self.snapshot(side).entries.get(path).is_some_and(|e| {
+                    e.kind == EntryKind::File
+                        && e.size == base.size
+                        && e.mtime_ms == base.mtime_ms_on(side)
+                        && e.file_id.as_deref() == base.file_id_on(side)
+                        && e.etag.as_deref() == base.etag_on(side)
+                })
+            {
+                refreshed.expected_hash = Some(base_hash.clone());
+            }
         }
         refreshed
     }
@@ -5641,6 +5776,16 @@ fn build_pending_journal_entry(
         last_error: None,
         updated_at_ms: now_ms,
     }
+}
+
+fn expected_state_metadata_matches(left: &ExpectedEntryState, right: &ExpectedEntryState) -> bool {
+    left.exists == right.exists
+        && left.kind == right.kind
+        && left.size == right.size
+        && left.mtime_ms == right.mtime_ms
+        && left.file_id == right.file_id
+        && left.etag == right.etag
+        && left.ctag == right.ctag
 }
 
 fn select_transfer_hash_alg(

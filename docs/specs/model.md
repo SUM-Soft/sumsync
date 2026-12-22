@@ -107,6 +107,8 @@ pub struct ExpectedEntryState {
     pub file_id: Option<String>,
     pub etag: Option<String>,
     pub ctag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<ContentHash>, // Optional content-hash guard for volatile-`file_id` / `ContentHashAlways` endpoints
 }
 
 /// Non-fatal scan observations propagated into the pure planner so no entry is silently dropped.

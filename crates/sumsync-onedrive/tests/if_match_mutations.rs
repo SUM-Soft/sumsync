@@ -51,6 +51,7 @@ fn file_expected(id: &str, etag: &str, size: u64, mtime_ms: i64) -> ExpectedEntr
         file_id: Some(id.to_owned()),
         etag: Some(etag.to_owned()),
         ctag: None,
+        expected_hash: None,
     }
 }
 
@@ -568,6 +569,7 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
         file_id: Some("dir-1".to_owned()),
         etag: Some("\"dir-etag\"".to_owned()),
         ctag: None,
+        expected_hash: None,
     };
     assert!(matches!(
         endpoint
@@ -602,6 +604,7 @@ async fn move_entry_if_unchanged_conditional_replace_and_guards() {
         file_id: None,
         etag: None,
         ctag: None,
+        expected_hash: None,
     };
     assert!(matches!(
         endpoint
@@ -674,6 +677,7 @@ async fn delete_entry_if_unchanged_matrix_file_directory_empty_guard_412_404_and
         file_id: Some("dir-empty".to_owned()),
         etag: Some("\"dir-etag-1\"".to_owned()),
         ctag: None,
+        expected_hash: None,
     };
     server.enqueue(MockResponse::ok_json(&json!({
         "id": "dir-empty",
@@ -775,6 +779,7 @@ async fn delete_entry_if_unchanged_matrix_file_directory_empty_guard_412_404_and
         file_id: None,
         etag: None,
         ctag: None,
+        expected_hash: None,
     };
     assert!(matches!(
         endpoint
@@ -1280,6 +1285,7 @@ async fn ctag_missing_never_treated_as_unchanged_and_falls_back_to_stat() {
         file_id: Some("biz-1".to_owned()),
         etag: None, // forces stat verification path
         ctag: Some("\"expected-ctag\"".to_owned()),
+        expected_hash: None,
     };
     server.enqueue(MockResponse::ok_json(&json!({
         "id": "biz-1",
