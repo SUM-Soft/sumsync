@@ -1055,19 +1055,14 @@ pub(crate) struct ResolvedExistingAt {
 }
 
 #[cfg(target_os = "macos")]
-fn names_case_fold_equal(a: &OsStr, b: &OsStr, capabilities: &EndpointCapabilities) -> bool {
-    let (Some(a_str), Some(b_str)) = (a.to_str(), b.to_str()) else {
-        return false;
+fn names_case_fold_equal(left: &OsStr, right: &OsStr, capabilities: &EndpointCapabilities) -> bool {
+    let fold_os = |name: &OsStr| -> Option<String> {
+        let text = name.to_str()?;
+        let nfc: String = text.nfc().collect();
+        let rel = RelPath::from_segments([nfc.as_str()]).ok()?;
+        Some(capabilities.case_fold(&rel))
     };
-    let a_nfc: String = a_str.nfc().collect();
-    let b_nfc: String = b_str.nfc().collect();
-    let (Ok(a_rel), Ok(b_rel)) = (
-        RelPath::from_segments([a_nfc.as_str()]),
-        RelPath::from_segments([b_nfc.as_str()]),
-    ) else {
-        return false;
-    };
-    capabilities.case_fold(&a_rel) == capabilities.case_fold(&b_rel)
+    matches!((fold_os(left), fold_os(right)), (Some(l), Some(r)) if l == r)
 }
 
 #[cfg(unix)]

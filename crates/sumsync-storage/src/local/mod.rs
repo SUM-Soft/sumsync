@@ -1363,7 +1363,7 @@ fn scan_dir_iterative(
             #[cfg(unix)]
             {
                 use std::os::fd::AsRawFd;
-                let (entry_res, is_sym, is_dir_real, is_file_real, dir_id_opt) = if let Some(
+                let (entry_res, is_sym, is_dir_real, is_file_real, child_dir_id) = if let Some(
                     ref pfd,
                 ) = dir_fd_opt
                 {
@@ -1678,7 +1678,7 @@ fn scan_dir_iterative(
                     if !should_descend(prune_rules, &child_rel, snapshot) {
                         continue;
                     }
-                    let dir_id = dir_id_opt.expect("dir_id set");
+                    let dir_id = child_dir_id.expect("dir_id set");
                     if !active_dirs.contains(&dir_id) {
                         let mut child_segs = raw_segments.clone();
                         child_segs.push(raw_os.clone());
