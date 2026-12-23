@@ -2,7 +2,7 @@
 //! Pure-Rust NAS & cloud backends for **SumSync** (`docs/specs/remote.md`).
 //!
 //! This crate hosts the shared remote safety helpers and pure-Rust NAS/cloud backends:
-//! SFTP (`SftpEndpoint`, `russh 0.66` + `russh-sftp 3.0`), WebDAV (`WebDavEndpoint`,
+//! SFTP (`SftpEndpoint`, `russh 0.66` + `russh-sftp 4.0`), WebDAV (`WebDavEndpoint`,
 //! `opendal 0.57` + `rustls` `ring`), S3 (`S3Endpoint`, `opendal 0.57` + `rustls` `ring`),
 //! and SMB2/3 (`SmbEndpoint`, `smb2 0.35`). It also backs `sumsync-cli`'s `sumsync remote`
 //! profile commands and exposes in-process test servers ([`crate::mock`], [`crate::webdav_mock`],

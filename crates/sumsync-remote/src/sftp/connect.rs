@@ -2,7 +2,7 @@
 //! session pool for [`crate::sftp::SftpEndpoint`] (`docs/specs/remote.md` §8.4.1).
 //!
 //! Builds on `russh 0.66` (pure-Rust SSH transport with the `ring` backend — zero
-//! `aws-lc-sys`/`libssh2-sys`/OpenSSL) and `russh-sftp 3.0` (`RawSftpSession` over the SFTP
+//! `aws-lc-sys`/`libssh2-sys`/OpenSSL) and `russh-sftp 4.0` (`RawSftpSession` over the SFTP
 //! subsystem channel). Each pooled session owns one authenticated `russh` `Handle` plus one
 //! `RawSftpSession`; the pool is bounded by `max_concurrency` and transparently reconnects when
 //! an idle session has dropped or a request fails at the transport level.

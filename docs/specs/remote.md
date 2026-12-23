@@ -24,7 +24,7 @@ Normative specification for **`v0.4` (Step 8)** covering pure-Rust NAS & cloud s
 
 | Protocol | Crate(s) | MSRV 1.89 Baseline | Required Feature Hygiene |
 |---|---|---|---|
-| **SFTP** | `russh` + `russh-sftp` | `russh 0.66` + `russh-sftp 3.0` | `russh`: `default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"]` (pure-Rust `ring` backend, zero `aws-lc-rs`/CMake, patches all `russh < 0.65.1` / `rsa` / `pageant` / `russh-cryptovec` / `libcrux-sha3` security advisories, and avoids `russh 0.56`–`0.63` RustCrypto RC breakage) |
+| **SFTP** | `russh` + `russh-sftp` | `russh 0.66` + `russh-sftp 4.0` | `russh`: `default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"]` (pure-Rust `ring` backend, zero `aws-lc-rs`/CMake, patches all `russh < 0.65.1` / `rsa` / `pageant` / `russh-cryptovec` / `libcrux-sha3` security advisories, and avoids `russh 0.56`–`0.63` RustCrypto RC breakage) |
 | **S3 & WebDAV** | `opendal` + `rustls` | `opendal 0.57` + `rustls 0.23` | `opendal`: `default-features = false, features = ["reqwest-rustls-no-provider-tls", "executors-tokio", "services-s3", "services-webdav"]` paired with `rustls` `ring` provider (avoids `aws-lc-rs`) |
 | **SMB2/3** | `smb2` | `smb2 0.35` (`0.35.0`) | Default `tokio` feature; 100% pure Rust (`rust-version = "1.87"`) with zero OpenSSL/SSPI dependencies |
 
@@ -185,7 +185,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 
 ## 8.4 Protocol-Specific Contracts
 
-### 8.4.1 SFTP (`sumsync-remote::sftp` — `russh 0.66` + `russh-sftp 3.0`)
+### 8.4.1 SFTP (`sumsync-remote::sftp` — `russh 0.66` + `russh-sftp 4.0`)
 
 - **Host-Key Verification (Security-Critical):**
   - Default `known_hosts_policy = strict`: validates server host key against OpenSSH-format `<state_dir>/known_hosts` (or configured path) before authenticating. Unknown hosts fail closed with `StorageError::PermissionDenied` showing the SHA-256 fingerprint and instructing the user to verify and re-run with `--accept-new-host-key` (or add to `known_hosts`).
@@ -289,7 +289,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 ### Phased Sub-Issues Under `#9` (`v0.4`)
 
 1. **Step 8a:** `sumsync-remote` crate scaffold, `check-dag.sh` DAG/TLS enforcement, shared probing & NFC utilities, `remotes.json` + `SecretStore` profile registry, and `sumsync remote` CLI (`add`/`list`/`show`/`remove`/`test`).
-2. **Step 8b:** SFTP backend (`russh 0.66` + `russh-sftp 3.0`), `known_hosts` verification, `posix-rename` probing, `sftp://` job/CLI wiring, and OpenSSH integration tests.
+2. **Step 8b:** SFTP backend (`russh 0.66` + `russh-sftp 4.0`), `known_hosts` verification, `posix-rename` probing, `sftp://` job/CLI wiring, and OpenSSH integration tests.
 3. **Step 8c:** WebDAV backend (`opendal 0.57` + `rustls` `ring`), dynamic case & `MOVE Overwrite: T` atomicity probing, non-atomic Case C recovery, `webdav://` job/CLI wiring, and WebDAV integration tests.
 4. **Step 8d:** S3 backend (`opendal 0.57` + `rustls` `ring`), `EndpointCapabilities::s3_object_store()`, virtual dirs, conditional `PutObject` & multipart abort, `s3://` job/CLI wiring, and S3-compatible (MinIO/Garage) integration tests.
 5. **Step 8e:** SMB2/3 backend (`smb2 0.35`), atomic `FileRenameInformation`, dynamic case probing, `TargetLocked` sharing-violation handling, `smb://` job/CLI wiring, and Samba integration tests.
