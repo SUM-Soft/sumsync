@@ -1,6 +1,6 @@
 # SumSync Spec — Pure 3-Way Diff Engine (`sumsync-engine`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §6)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §6)  
 > **Scope & Context:** Depends ONLY on `sumsync-model` — zero I/O; see [`model.md`](model.md)
 
 ---

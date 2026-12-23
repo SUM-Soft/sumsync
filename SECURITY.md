@@ -6,8 +6,8 @@ SumSync is currently in early `0.x` development. Security fixes are applied to t
 
 | Version | Supported |
 | ------- | --------- |
-| `0.3.x` | Yes |
-| `< 0.3` | No |
+| `0.4.x` | Yes |
+| `< 0.4` | No |
 
 ## Reporting a Vulnerability
 

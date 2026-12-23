@@ -1,6 +1,6 @@
 # SumSync Spec — CLI Surface (`sumsync-cli`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §11)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §11)  
 > **Scope & Context:** Headless, automation-ready CLI frontend; see [`../SPEC.md`](../SPEC.md) & [`runner.md`](runner.md)
 
 ---

@@ -1,6 +1,6 @@
 # SumSync Spec — OneDrive Graph API Backend (`sumsync-onedrive`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §5)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §5)  
 > **Scope & Context:** Depends on `sumsync-model`, `sumsync-storage` (never `sumsync-state`); see [`storage.md`](storage.md) & [`security.md`](security.md)
 
 ---

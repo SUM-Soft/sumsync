@@ -1,6 +1,6 @@
 # SumSync Spec — SQLite State, OS+Fencing Locks, Migrations & Crash Recovery (`sumsync-state`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §7)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §7)  
 > **Scope & Context:** Depends on `sumsync-model`; see [`model.md`](model.md), [`runner.md`](runner.md), & [`security.md`](security.md)
 
 ---

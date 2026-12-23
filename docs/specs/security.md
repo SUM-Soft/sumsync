@@ -1,6 +1,6 @@
 # SumSync Spec — Security & Secrets Model
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §9)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §9)  
 > **Scope & Context:** Cross-cutting security contract referenced by [`state.md`](state.md), [`storage.md`](storage.md), [`onedrive.md`](onedrive.md), and [`remote.md`](remote.md)
 
 ---

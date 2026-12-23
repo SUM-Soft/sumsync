@@ -1,6 +1,6 @@
 # SumSync Spec — Storage Abstraction (`sumsync-storage`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §4)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §4)  
 > **Scope & Context:** Depends on `sumsync-model` (never `sumsync-state`); see [`model.md`](model.md)
 
 ---

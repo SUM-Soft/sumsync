@@ -1,6 +1,6 @@
-# SumSync — Technical Architecture & Specification (`SPEC.md` v0.3.3)
+# SumSync — Technical Architecture & Specification (`SPEC.md` v0.4.0)
 
-> **Version:** 0.3.3 (Endpoint-Driven Case Folding & Single-Source Capabilities)  
+> **Version:** 0.4.0 (Pure-Rust NAS & Cloud Backends, Endpoint-Driven Case Folding & Single-Source Capabilities)  
 > **Brand:** SUMsoft Solutions (`sumsoftsolutions.com`)  
 > **Scope:** `v0.1` Local CLI Core -> `v0.2` Hardening & Crash Recovery -> `v0.3` OneDrive Personal -> `v0.4` NAS & Cloud Backends (SMB/SFTP/S3/WebDAV) -> `v0.5` OneDrive Business/SharePoint  
 > **Core Principle:** **Zero silent data loss.** All sync planning is pure, deterministic, auditable, previewable, and protected by safety guardrails before any I/O occurs.
@@ -121,14 +121,14 @@ Every PR touching `sumsync-model`, `sumsync-engine`, `sumsync-state`, or `sumsyn
 4. **Step 4:** `sumsync-state` (SQLite WAL + `synchronous = FULL`, `user_version` migrations with online backup + downgrade guard, monotonic `fencing_token` `job_locks`, `baseline_entries` incl. `symlink_target`, `transfer_journal` incl. `action_group_id` & `resumed_from_op_id`, `run_audit_events` + CRUD tests).
 5. **Step 5:** `sumsync-runner` (OS exclusive file lock + fenced SQLite lease + heartbeat, Startup Reconciliation Cases A/B/C + compound group recovery + clean `resumable` adoption, DAG-clean delta merge, two-pass hash loop, two-sided TOCTOU, `VerifyPolicy`, collision-free versioning + **all `proptest` invariants I1–I8, I10–I12** + real Linux/Windows OS integration tests).
 6. **Step 6:** `sumsync-onedrive` (`QuickXorHash` + **I9**, least-privilege `Files.ReadWrite` PKCE/Device Code + `AADSTS65001`/`AADSTS50105` diagnostics, pure `DeltaBatch` returning last-occurrence deduplicated items, verified Graph `If-Match` matrix, optional `cTag`, AEAD-encrypted resumable 320 KiB chunked upload with per-chunk `session_expires_ms` refresh + final-chunk source guard + post-upload verification + mock HTTP tests).
-7. **Step 7:** `sumsync-cli` (`job`, `plan`, `sync`, `audit`, `conflicts`, `versions`, `auth` — Local CLI delivered in `v0.1`/`v0.2`, OneDrive commands wired in `v0.3`; unattended scheduling integrates with `systemd` timers, `cron`, `launchd`, and Windows Task Scheduler via `--non-interactive`).
+7. **Step 7:** `sumsync-cli` (`job`, `plan`, `sync`, `audit`, `conflicts`, `versions`, `auth`, `remote` — Local CLI delivered in `v0.1`/`v0.2`, OneDrive commands wired in `v0.3`, remote profile commands wired in `v0.4`; unattended scheduling integrates with `systemd` timers, `cron`, `launchd`, and Windows Task Scheduler via `--non-interactive`).
 8. **Step 8:** `sumsync-remote` (`smb2` + `russh-sftp` + `opendal` for NAS & S3/WebDAV backups).
 
 ### 12.3 Hard Engineering Rules
 1. **Work one crate/milestone at a time** in strict dependency order; verify each milestone before moving to the next.
 2. **Never weaken an invariant test (I1–I12)** in Section 10 to make failing code pass — fix the engine, state layer, or runner instead.
 3. **Never add I/O, `tokio`, or `std::fs` to `sumsync-model` or `sumsync-engine`.**
-4. **Never add `sumsync-state` as a dependency of `sumsync-onedrive` or `sumsync-storage`.**
+4. **Never add `sumsync-state` as a dependency of `sumsync-onedrive`, `sumsync-remote`, or `sumsync-storage`.**
 5. **Never log OAuth tokens, refresh tokens, upload session URLs, or SMB/SFTP credentials** (wrap secrets in `secrecy::SecretString`).
 6. **Run the full verification suite** (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo test --workspace --locked`, and `bash .github/scripts/check-dag.sh`) before merging changes.
 7. **Follow [Conventional Commits v1.0.0](https://www.conventionalcommits.org/)** (`<type>(<optional-scope>): <description>`, e.g. `feat(engine): ...`, `fix(model): ...`, `test(model): ...`, `docs: ...`).

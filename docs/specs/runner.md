@@ -1,6 +1,6 @@
 # SumSync Spec — Execution Safety, Atomicity & Verification (`sumsync-runner`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §8)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §8)  
 > **Scope & Context:** Orchestrates `model`, `engine`, `state`, `storage`; see [`state.md`](state.md) & [`storage.md`](storage.md)
 
 ---

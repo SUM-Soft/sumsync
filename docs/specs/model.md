@@ -1,6 +1,6 @@
 # SumSync Spec — Core Domain Model (`sumsync-model`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §3)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.4.0, §3)  
 > **Scope & Context:** Pure domain crate — zero I/O (see [`../SPEC.md` §2.2](../SPEC.md#22-strict-dependency-dag-enforced-by-code-review--ci))
 
 ---

@@ -1,6 +1,6 @@
 # SumSync Spec — NAS & Cloud Backends (`sumsync-remote`)
 
-> **Parent Index:** [docs/SPEC.md](../SPEC.md) (`SPEC.md` v0.3.3, Step 8 / `v0.4`)  
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (`SPEC.md` v0.4.0, Step 8 / `v0.4`)  
 > **Scope & Context:** Depends on `sumsync-model` and `sumsync-storage` (NEVER `sumsync-state`); see [`storage.md`](storage.md), [`runner.md`](runner.md), [`security.md`](security.md), and [`cli.md`](cli.md)
 
 ---
