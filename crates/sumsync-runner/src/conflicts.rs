@@ -228,9 +228,9 @@ pub fn list_job_conflicts(
             Some(run)
         }
         None => store
-            .list_sync_runs(&job.job_id, Some(1))?
+            .list_sync_runs(&job.job_id, None)?
             .into_iter()
-            .next(),
+            .find(|r| !r.run_id.starts_with("restore-")),
     };
 
     let (resolved_run_id, conflicts) = match &target_run {
@@ -338,6 +338,7 @@ async fn resolve_endpoints_inner(
     let exec_result = run_conflict_resolution_under_lease(
         &store,
         &monitor,
+        job,
         left,
         right,
         local_roots,
@@ -375,6 +376,7 @@ async fn resolve_endpoints_inner(
 async fn run_conflict_resolution_under_lease(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
+    pre_lock_job: &JobRecord,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
     local_roots: (Option<PathBuf>, Option<PathBuf>),
@@ -399,12 +401,21 @@ async fn run_conflict_resolution_under_lease(
             .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?
             .ok_or_else(|| RunnerError::JobNotFound(lease.job_id.clone()))?
     };
+    crate::executor::verify_endpoint_baked_config_unchanged(pre_lock_job, &refreshed_job)?;
     let job = &refreshed_job;
 
     // Probe both endpoints before Startup Reconciliation so reconciliation observes dynamic
     // protocol capabilities (`supports_atomic_rename`, `case_folding`, etc.) rather than
     // unprobed constructor defaults (`docs/specs/runner.md` §8.1, issue #131).
     let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    let local_root_anchors = (
+        local_roots
+            .0
+            .map(crate::executor::capture_local_root_anchor),
+        local_roots
+            .1
+            .map(crate::executor::capture_local_root_anchor),
+    );
     lease_monitor.verify(store, &options.emitter)?;
     if options.cancel.is_cancelled() {
         return Err(RunnerError::Cancelled);
@@ -682,7 +693,7 @@ async fn run_conflict_resolution_under_lease(
         job,
         left,
         right,
-        local_roots,
+        local_root_anchors,
         &run_id,
         run_started_ms,
         initial_audit_seq,

@@ -1053,3 +1053,121 @@ async fn mid_stream_416_truncation_returns_error_and_sends_get_if_match() {
         "expected ranged GET to attach If-Match strong ETag"
     );
 }
+
+#[tokio::test]
+async fn probe_root_downgrades_when_move_ignores_rfc4918_if_header() {
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        enforce_if_match: true,
+        ..Default::default()
+    })
+    .await;
+    srv.set_ignore_move_if_header(true).await;
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-ignore-if",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    ep.probe_root().await.expect("probe_root succeeds");
+    assert!(
+        !ep.capabilities().supports_atomic_rename,
+        "probe_root must downgrade supports_atomic_rename when server ignores RFC 4918 If: on MOVE Overwrite: T"
+    );
+    assert_eq!(
+        srv.list_all_paths().await,
+        vec!["/".to_owned()],
+        "atomic probe files must be cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn probe_read_uses_bounded_range_and_enforces_max_bytes() {
+    use sumsync_storage::{CASE_PROBE_MAX_BYTES, CaseProbeOps};
+
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let ep = make_endpoint(
+        &srv,
+        "dav-probe-read",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    let ok_path = rel(".sumsync.tmp.probejob.read-ok");
+    ep.probe_write(&ok_path, b"hello-probe")
+        .await
+        .expect("probe_write");
+    let got = ep.probe_read(&ok_path).await.expect("probe_read");
+    assert_eq!(got, b"hello-probe");
+    assert!(
+        srv.seen_range_headers().await.iter().any(
+            |(p, r)| p.ends_with(".read-ok") && r == &format!("bytes=0-{CASE_PROBE_MAX_BYTES}")
+        ),
+        "expected probe_read to send bounded Range header"
+    );
+
+    let oversize_path = rel(".sumsync.tmp.probejob.read-big");
+    let big = vec![b'x'; usize::try_from(CASE_PROBE_MAX_BYTES).unwrap() + 1];
+    srv.seed_file(oversize_path.as_str(), &big).await;
+    let err = ep.probe_read(&oversize_path).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Permanent(_)),
+        "oversized probe file must fail closed with Permanent, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn atomic_temp_put_rejects_preexisting_temp_with_412() {
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: true,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        enforce_if_match: true,
+        ..Default::default()
+    })
+    .await;
+    let ep = make_endpoint(
+        &srv,
+        "dav-temp-inm",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    ep.probe_root().await.expect("probe_root succeeds");
+    assert!(ep.capabilities().supports_atomic_rename);
+
+    let job8 = job_prefix("job-webdav-test");
+    let existing_temp = format!(".sumsync.tmp.{job8}.op-collide");
+    srv.seed_file(&existing_temp, b"existing-temp-payload")
+        .await;
+
+    let err = ep
+        .write_stream(
+            "op-collide",
+            &rel("target.txt"),
+            7,
+            1_700_000_000_000,
+            reader_of(b"payload"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect_err("pre-existing temp file must be rejected by If-None-Match: *");
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed (412) on existing temp file, got {err:?}"
+    );
+    assert_eq!(
+        srv.read_file(&existing_temp).await.as_deref(),
+        Some(&b"existing-temp-payload"[..]),
+        "pre-existing temp file must not be overwritten or deleted"
+    );
+    assert!(
+        srv.read_file("target.txt").await.is_none(),
+        "target must remain absent when temp PUT fails"
+    );
+}

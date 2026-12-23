@@ -12,10 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sumsync_model::policy::{DEFAULT_VERSIONS_FOLDER, SYSTEM_TEMP_PREFIXES};
 use sumsync_model::{
-    ContentHash, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm,
-    RelPath, ScanIssue, Side, SymlinkPolicy, VerifyPolicy, VersioningPolicy,
+    Action, ContentHash, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry,
+    HashAlgorithm, JournalStatus, RelPath, ScanIssue, Side, SymlinkPolicy, VerifyPolicy,
+    VersioningPolicy,
 };
-use sumsync_state::{JobRecord, StateError, StateStore};
+use sumsync_state::{
+    DEFAULT_LEASE_TTL_MS, JobLease, JobRecord, NewJournalEntry, RunStatus, StateError, StateStore,
+    SyncRunCounters,
+};
 use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ScanResult, StorageEndpoint,
     StorageError,
@@ -597,6 +601,8 @@ async fn execute_atomic_restore(
     let mut preserved_victim: Option<(RelPath, String)> = None;
     let mut write_expected_target = ExpectedEntryState::absent();
     let mut in_place_overwrite = false;
+    let mut restore_journal: Option<ActiveRestoreJournal> = None;
+    let mut victim_moved = false;
 
     if let Some(existing) = existing_dest {
         if existing.kind == EntryKind::Symlink {
@@ -652,16 +658,105 @@ async fn execute_atomic_restore(
             write_expected_target = expected_victim;
             in_place_overwrite = true;
         } else {
-            let vpath = move_to_version_folder(
+            // Vacating overwrite (Directory or `!supports_atomic_rename` endpoint — issue #143,
+            // I2/I3): acquire a fenced SQLite lease and persist an `in_progress` journal record
+            // (`run_id = "restore-<uuid>"`, `op_id = backup_op_id`) BEFORE moving `dest_path` into
+            // the backup slot so a hard crash mid-restore is automatically reconciled (no-clobber
+            // restore of the victim) on the next `sync`.
+            let journal_action = if existing.kind == EntryKind::Directory {
+                Action::ReplaceSubtree {
+                    target_side,
+                    path: dest_path.clone(),
+                    descendants_deepest_first: Vec::new(),
+                    replacement_kind: EntryKind::File,
+                    action_group_id: format!("restore-{backup_op_id}"),
+                }
+            } else {
+                Action::Delete {
+                    side: target_side,
+                    path: dest_path.clone(),
+                    kind: existing.kind,
+                    expected_target: expected_victim.clone(),
+                    pre_replace: true,
+                    action_group_id: None,
+                }
+            };
+            let jr = start_restore_journal(
+                store,
+                &job.job_id,
+                &backup_run_id,
+                &backup_op_id,
+                &dest_path,
+                journal_action,
+                &expected_victim,
+                backup_ts_ms,
+            )?;
+            let lease_ref = jr.lease.clone();
+            restore_journal = Some(jr);
+
+            match move_to_version_folder(
                 endpoint.as_ref(),
                 &backup_versioning,
                 &backup_op_id,
                 &dest_path,
                 &expected_victim,
-                || verify_no_active_lease(store, &job.job_id),
+                || verify_restore_lease(store, &job.job_id, Some(&lease_ref)),
             )
-            .await?;
-            preserved_victim = Some((vpath, backup_versioning.run_bucket));
+            .await
+            {
+                Ok(vpath) => {
+                    victim_moved = true;
+                    preserved_victim = Some((vpath, backup_versioning.run_bucket));
+                }
+                Err(err) => {
+                    if let Some(jr) = restore_journal.take() {
+                        if matches!(&err, RunnerError::LeaseLost { .. }) {
+                            // Never mutate SQLite after losing our fencing lease (Invariant I12).
+                        } else {
+                            // Mark `Aborted` ONLY on a definite pre-move refusal or when the live
+                            // destination is confirmed still present; otherwise leave
+                            // `ReconcileRequired` + `Failed` so Startup Reconciliation recovers
+                            // any server-committed move on the next `sync` (issue #143, I2/I3).
+                            let definite_pre_move_failure = matches!(
+                                &err,
+                                RunnerError::Storage(
+                                    StorageError::PreconditionFailed { .. }
+                                        | StorageError::PermissionDenied(_)
+                                        | StorageError::Permanent(_)
+                                ) | RunnerError::InvalidFlags(_)
+                                    | RunnerError::Cancelled
+                            );
+                            let dest_still_present = if definite_pre_move_failure {
+                                true
+                            } else {
+                                matches!(endpoint.stat(&dest_path).await, Ok(Some(_)))
+                            };
+                            let (j_status, r_status, msg) = if dest_still_present {
+                                (
+                                    JournalStatus::Aborted,
+                                    RunStatus::Aborted,
+                                    "vacating restore move failed before destination was moved",
+                                )
+                            } else {
+                                (
+                                    JournalStatus::ReconcileRequired,
+                                    RunStatus::Failed,
+                                    "vacating restore move failed with uncertain destination state; awaiting startup reconciliation",
+                                )
+                            };
+                            finish_restore_journal(
+                                store,
+                                &jr,
+                                j_status,
+                                r_status,
+                                Some(msg),
+                                options.now_ms_override.unwrap_or_else(current_unix_ms),
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
     } else if let Some(parent) = dest_path.parent() {
         verify_no_active_lease(store, &job.job_id)?;
@@ -672,6 +767,7 @@ async fn execute_atomic_restore(
     }
 
     // Perform the atomic, read-back-verified streaming restore write.
+    let active_lease = restore_journal.as_ref().map(|jr| jr.lease.clone());
     let restore_op_id = Uuid::new_v4().to_string();
     let hash_alg = caps.preferred_hash.unwrap_or(HashAlgorithm::Blake3);
     let stream_state = StreamHashState::new(Some(hash_alg));
@@ -681,7 +777,7 @@ async fn execute_atomic_restore(
     let mut write_committed = false;
 
     let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
-        verify_no_active_lease(store, &job.job_id)?;
+        verify_restore_lease(store, &job.job_id, active_lease.as_ref())?;
         if options.cancel.is_cancelled() {
             return Err(RunnerError::Cancelled);
         }
@@ -690,7 +786,7 @@ async fn execute_atomic_restore(
         // Re-verify active SQLite lease and cancellation after opening source stream and strictly
         // BEFORE invoking `write_stream` so no temp file or non-atomic write occurs after lease
         // contention (Invariant I12).
-        verify_no_active_lease(store, &job.job_id)?;
+        verify_restore_lease(store, &job.job_id, active_lease.as_ref())?;
         if options.cancel.is_cancelled() {
             return Err(RunnerError::Cancelled);
         }
@@ -713,14 +809,17 @@ async fn execute_atomic_restore(
             let cancel_tok = options.cancel.clone();
             let store_c = Arc::clone(store);
             let job_id_c = job.job_id.clone();
+            let active_lease_c = active_lease.clone();
             let lease_err_c = Arc::clone(&lease_err_cell);
             let hash_out = Arc::clone(&source_hash_cell);
 
             PreCommitHook::new(move || async move {
-                if let Err(state_err) = check_no_active_lease_state(&store_c, &job_id_c) {
+                if let Err(state_err) =
+                    check_restore_lease_state(&store_c, &job_id_c, active_lease_c.as_ref())
+                {
                     *lease_err_c.lock().unwrap_or_else(PoisonError::into_inner) = Some(state_err);
                     return Err(StorageError::Transient(
-                        "active SQLite job lease detected before restore commit".to_owned(),
+                        "SQLite job lease conflict detected before restore commit".to_owned(),
                     ));
                 }
                 if cancel_tok.is_cancelled() {
@@ -741,10 +840,12 @@ async fn execute_atomic_restore(
                 }
 
                 let post_stat = ep.stat(&src_path).await?;
-                if let Err(state_err) = check_no_active_lease_state(&store_c, &job_id_c) {
+                if let Err(state_err) =
+                    check_restore_lease_state(&store_c, &job_id_c, active_lease_c.as_ref())
+                {
                     *lease_err_c.lock().unwrap_or_else(PoisonError::into_inner) = Some(state_err);
                     return Err(StorageError::Transient(
-                        "active SQLite job lease detected before restore commit".to_owned(),
+                        "SQLite job lease conflict detected before restore commit".to_owned(),
                     ));
                 }
                 if cancel_tok.is_cancelled() {
@@ -807,6 +908,7 @@ async fn execute_atomic_restore(
                 cleanup_unverified_restored_target(
                     store,
                     &job.job_id,
+                    active_lease.as_ref(),
                     endpoint.as_ref(),
                     &dest_path,
                     &receipt.entry,
@@ -842,6 +944,7 @@ async fn execute_atomic_restore(
                 cleanup_unverified_restored_target(
                     store,
                     &job.job_id,
+                    active_lease.as_ref(),
                     endpoint.as_ref(),
                     &dest_path,
                     &receipt.entry,
@@ -894,6 +997,7 @@ async fn execute_atomic_restore(
                         cleanup_unverified_restored_target(
                             store,
                             &job.job_id,
+                            active_lease.as_ref(),
                             endpoint.as_ref(),
                             &dest_path,
                             &receipt.entry,
@@ -926,6 +1030,7 @@ async fn execute_atomic_restore(
                 cleanup_unverified_restored_target(
                     store,
                     &job.job_id,
+                    active_lease.as_ref(),
                     endpoint.as_ref(),
                     &dest_path,
                     &receipt.entry,
@@ -963,6 +1068,16 @@ async fn execute_atomic_restore(
 
     match write_res {
         Ok((bytes_written, verified_hash)) => {
+            if let Some(jr) = restore_journal.take() {
+                finish_restore_journal(
+                    store,
+                    &jr,
+                    JournalStatus::Done,
+                    RunStatus::Completed,
+                    None,
+                    options.now_ms_override.unwrap_or_else(current_unix_ms),
+                );
+            }
             let (overwritten, preserved_existing_path) = match preserved_victim {
                 Some((vpath, _)) => (true, Some(vpath)),
                 None => (false, None),
@@ -987,9 +1102,12 @@ async fn execute_atomic_restore(
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
 
-            // Never mutate the endpoint (temp cleanup or victim rollback) when an active SQLite
-            // job lease is held (Invariant I12).
-            if detected_lease_err.is_none() && verify_no_active_lease(store, &job.job_id).is_ok() {
+            let mut rollback_safe = !victim_moved;
+            // Never mutate the endpoint (temp cleanup or victim rollback) when a foreign SQLite
+            // job lease is held or our own restore lease was lost (Invariant I12).
+            if detected_lease_err.is_none()
+                && verify_restore_lease(store, &job.job_id, active_lease.as_ref()).is_ok()
+            {
                 if write_stream_started {
                     let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
                 }
@@ -1014,9 +1132,10 @@ async fn execute_atomic_restore(
                             .await;
                         }
                     } else {
-                        rollback_preserved_victim(
+                        rollback_safe = rollback_preserved_victim(
                             store,
                             &job.job_id,
+                            active_lease.as_ref(),
                             endpoint.as_ref(),
                             version_folder,
                             &vpath,
@@ -1024,6 +1143,35 @@ async fn execute_atomic_restore(
                         )
                         .await;
                     }
+                }
+            }
+
+            if let Some(jr) = restore_journal.take() {
+                if detected_lease_err.is_none() {
+                    let (j_status, r_status, msg) = if rollback_safe {
+                        (
+                            JournalStatus::Aborted,
+                            RunStatus::Aborted,
+                            "vacating restore aborted; destination restored or occupied safely",
+                        )
+                    } else {
+                        (
+                            JournalStatus::ReconcileRequired,
+                            RunStatus::Failed,
+                            "vacating restore rollback incomplete; awaiting startup reconciliation",
+                        )
+                    };
+                    finish_restore_journal(
+                        store,
+                        &jr,
+                        j_status,
+                        r_status,
+                        Some(msg),
+                        options.now_ms_override.unwrap_or_else(current_unix_ms),
+                    );
+                } else {
+                    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = guard.release_lease(&jr.lease);
                 }
             }
 
@@ -1041,14 +1189,15 @@ async fn execute_atomic_restore(
 async fn cleanup_unverified_restored_target(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
+    active_lease: Option<&JobLease>,
     endpoint: &dyn StorageEndpoint,
     dest_path: &RelPath,
     written_entry: &FileEntry,
 ) {
-    if verify_no_active_lease(store, job_id).is_err() {
+    if verify_restore_lease(store, job_id, active_lease).is_err() {
         debug!(
             path = %dest_path,
-            "skipping unverified restored target cleanup because an active SQLite lease is held"
+            "skipping unverified restored target cleanup because SQLite lease check failed"
         );
         return;
     }
@@ -1187,6 +1336,7 @@ async fn copy_existing_to_version_folder(
                 cleanup_empty_restore_parents(
                     store,
                     job_id,
+                    None,
                     endpoint,
                     &versioning.folder_name,
                     &vpath,
@@ -1201,9 +1351,17 @@ async fn copy_existing_to_version_folder(
     };
 
     if receipt.bytes_written != existing.size {
-        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
-        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+        cleanup_unverified_restored_target(store, job_id, None, endpoint, &vpath, &receipt.entry)
             .await;
+        cleanup_empty_restore_parents(
+            store,
+            job_id,
+            None,
+            endpoint,
+            &versioning.folder_name,
+            &vpath,
+        )
+        .await;
         return Err(RunnerError::Storage(StorageError::VerificationMismatch {
             path: vpath,
             expected: format!("{} bytes", existing.size),
@@ -1218,9 +1376,17 @@ async fn copy_existing_to_version_folder(
         .as_ref()
         .is_some_and(|post| source_stable_across_read(existing, post));
     if !stable {
-        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
-        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+        cleanup_unverified_restored_target(store, job_id, None, endpoint, &vpath, &receipt.entry)
             .await;
+        cleanup_empty_restore_parents(
+            store,
+            job_id,
+            None,
+            endpoint,
+            &versioning.folder_name,
+            &vpath,
+        )
+        .await;
         return Err(RunnerError::Storage(StorageError::PreconditionFailed {
             path: dest_path.clone(),
             reason: "existing destination changed during restore backup".to_owned(),
@@ -1232,9 +1398,17 @@ async fn copy_existing_to_version_folder(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let Some(src_h) = source_hash else {
-        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
-        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+        cleanup_unverified_restored_target(store, job_id, None, endpoint, &vpath, &receipt.entry)
             .await;
+        cleanup_empty_restore_parents(
+            store,
+            job_id,
+            None,
+            endpoint,
+            &versioning.folder_name,
+            &vpath,
+        )
+        .await;
         return Err(RunnerError::Storage(StorageError::VerificationMismatch {
             path: vpath,
             expected: "source pre-commit hash".to_owned(),
@@ -1246,9 +1420,17 @@ async fn copy_existing_to_version_folder(
         target_hash = Some(read_back_hash(endpoint, &vpath, src_h.alg, cancel).await?);
     }
     if target_hash.as_ref() != Some(&src_h) {
-        cleanup_unverified_restored_target(store, job_id, endpoint, &vpath, &receipt.entry).await;
-        cleanup_empty_restore_parents(store, job_id, endpoint, &versioning.folder_name, &vpath)
+        cleanup_unverified_restored_target(store, job_id, None, endpoint, &vpath, &receipt.entry)
             .await;
+        cleanup_empty_restore_parents(
+            store,
+            job_id,
+            None,
+            endpoint,
+            &versioning.folder_name,
+            &vpath,
+        )
+        .await;
         return Err(RunnerError::Storage(StorageError::VerificationMismatch {
             path: vpath,
             expected: src_h.value,
@@ -1296,18 +1478,19 @@ async fn read_back_hash(
 async fn rollback_preserved_victim(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
+    active_lease: Option<&JobLease>,
     endpoint: &dyn StorageEndpoint,
     version_folder: &str,
     vpath: &RelPath,
     dest_path: &RelPath,
-) {
-    if verify_no_active_lease(store, job_id).is_err() {
+) -> bool {
+    if verify_restore_lease(store, job_id, active_lease).is_err() {
         debug!(
             from = %vpath,
             to = %dest_path,
-            "skipping restore victim rollback because an active SQLite lease is held"
+            "skipping restore victim rollback because SQLite lease check failed"
         );
-        return;
+        return false;
     }
 
     // Strict no-clobber rollback (`ExpectedEntryState::absent()`): never delete an occupied
@@ -1316,13 +1499,13 @@ async fn rollback_preserved_victim(
     // `version_folder` (Invariants I2 & I4, `docs/specs/cli.md` §11.4).
     match endpoint.stat(vpath).await {
         Ok(Some(victim_entry)) => {
-            if verify_no_active_lease(store, job_id).is_err() {
+            if verify_restore_lease(store, job_id, active_lease).is_err() {
                 debug!(
                     from = %vpath,
                     to = %dest_path,
-                    "aborting restore victim rollback before move because an active SQLite lease appeared"
+                    "aborting restore victim rollback before move because SQLite lease check failed"
                 );
-                return;
+                return false;
             }
             let expected_src = ExpectedEntryState::from_entry(&victim_entry);
             match endpoint
@@ -1335,8 +1518,16 @@ async fn rollback_preserved_victim(
                 .await
             {
                 Ok(_) => {
-                    cleanup_empty_restore_parents(store, job_id, endpoint, version_folder, vpath)
-                        .await;
+                    cleanup_empty_restore_parents(
+                        store,
+                        job_id,
+                        active_lease,
+                        endpoint,
+                        version_folder,
+                        vpath,
+                    )
+                    .await;
+                    true
                 }
                 Err(err) => {
                     warn!(
@@ -1345,6 +1536,8 @@ async fn rollback_preserved_victim(
                         error = %err,
                         "rollback of overwritten destination skipped; prior destination remains preserved in version slot"
                     );
+                    // Safe (no vacant-target window) iff `dest_path` is confirmed occupied.
+                    matches!(endpoint.stat(dest_path).await, Ok(Some(_)))
                 }
             }
         }
@@ -1354,6 +1547,7 @@ async fn rollback_preserved_victim(
                 to = %dest_path,
                 "preserved destination missing during rollback"
             );
+            matches!(endpoint.stat(dest_path).await, Ok(Some(_)))
         }
         Err(err) => {
             warn!(
@@ -1362,6 +1556,7 @@ async fn rollback_preserved_victim(
                 error = %err,
                 "failed to stat preserved destination during rollback"
             );
+            false
         }
     }
 }
@@ -1393,7 +1588,7 @@ async fn restore_in_place_from_backup(
         .await
         .is_ok()
     {
-        cleanup_empty_restore_parents(store, job_id, endpoint, version_folder, vpath).await;
+        cleanup_empty_restore_parents(store, job_id, None, endpoint, version_folder, vpath).await;
     }
 }
 
@@ -1451,7 +1646,7 @@ async fn cleanup_unused_restore_backup_copy(
         .await
         .is_ok()
     {
-        cleanup_empty_restore_parents(store, job_id, endpoint, version_folder, vpath).await;
+        cleanup_empty_restore_parents(store, job_id, None, endpoint, version_folder, vpath).await;
     }
 }
 
@@ -1460,6 +1655,7 @@ async fn cleanup_unused_restore_backup_copy(
 async fn cleanup_empty_restore_parents(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
+    active_lease: Option<&JobLease>,
     endpoint: &dyn StorageEndpoint,
     version_folder: &str,
     vpath: &RelPath,
@@ -1476,7 +1672,7 @@ async fn cleanup_empty_restore_parents(
         if dir_entry.kind != EntryKind::Directory {
             break;
         }
-        if verify_no_active_lease(store, job_id).is_err() {
+        if verify_restore_lease(store, job_id, active_lease).is_err() {
             break;
         }
         let expected_dir = ExpectedEntryState::from_entry(&dir_entry);
@@ -2541,6 +2737,116 @@ fn check_no_active_lease_locked(store: &StateStore, job_id: &str) -> Result<(), 
         });
     }
     Ok(())
+}
+
+struct ActiveRestoreJournal {
+    lease: JobLease,
+    run_id: String,
+    op_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_restore_journal(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    run_id: &str,
+    op_id: &str,
+    dest_path: &RelPath,
+    action: Action,
+    expected_victim: &ExpectedEntryState,
+    now_ms: i64,
+) -> Result<ActiveRestoreJournal, RunnerError> {
+    let owner_id = format!("restore:{}:{}", std::process::id(), Uuid::new_v4());
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    // Reject any active SQLite lease atomically under the same store lock before acquiring our
+    // own restore lease so a vacating restore can never steal a live job lease (Invariant I12).
+    check_no_active_lease_locked(&guard, job_id).map_err(RunnerError::from_state)?;
+    let lease = guard
+        .acquire_lease(job_id, &owner_id, DEFAULT_LEASE_TTL_MS, now_ms)
+        .map_err(RunnerError::from_state)?;
+    let setup_res: Result<(), StateError> = (|| {
+        guard.start_sync_run(&lease, run_id, RunStatus::Running, now_ms)?;
+        let entry = NewJournalEntry {
+            run_id: run_id.to_owned(),
+            op_index: 0,
+            op_id: op_id.to_owned(),
+            action_group_id: action.action_group_id().map(str::to_owned),
+            resumed_from_op_id: None,
+            rel_path: dest_path.clone(),
+            action,
+            status: JournalStatus::Pending,
+            source_pre_state: None,
+            target_pre_state: Some(expected_victim.clone()),
+            expected_size: expected_victim.size,
+            expected_hash: None,
+            upload_session_url_enc: None,
+            session_expires_ms: None,
+            bytes_transferred: 0,
+            total_bytes: expected_victim.size.unwrap_or(0),
+            last_error: None,
+            updated_at_ms: now_ms,
+        };
+        guard.insert_journal_entries(&lease, &[entry])?;
+        guard.transition_journal_status(&lease, op_id, JournalStatus::InProgress, None, now_ms)?;
+        Ok(())
+    })();
+    if let Err(err) = setup_res {
+        let _ = guard.release_lease(&lease);
+        return Err(RunnerError::from_state(err));
+    }
+    Ok(ActiveRestoreJournal {
+        lease,
+        run_id: run_id.to_owned(),
+        op_id: op_id.to_owned(),
+    })
+}
+
+fn finish_restore_journal(
+    store: &Arc<Mutex<StateStore>>,
+    jr: &ActiveRestoreJournal,
+    journal_status: JournalStatus,
+    run_status: RunStatus,
+    error_summary: Option<&str>,
+    now_ms: i64,
+) {
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = guard.transition_journal_status(
+        &jr.lease,
+        &jr.op_id,
+        journal_status,
+        error_summary,
+        now_ms,
+    );
+    let _ = guard.update_sync_run(
+        &jr.lease,
+        &jr.run_id,
+        run_status,
+        SyncRunCounters::default(),
+        Some(now_ms),
+        error_summary,
+    );
+    let _ = guard.release_lease(&jr.lease);
+}
+
+fn check_restore_lease_state(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    active_lease: Option<&JobLease>,
+) -> Result<(), StateError> {
+    let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lease) = active_lease {
+        guard.verify_lease(lease)
+    } else {
+        check_no_active_lease_locked(&guard, job_id)
+    }
+}
+
+fn verify_restore_lease(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    active_lease: Option<&JobLease>,
+) -> Result<(), RunnerError> {
+    check_restore_lease_state(store, job_id, active_lease).map_err(RunnerError::from_state)
 }
 
 fn check_no_active_lease_state(

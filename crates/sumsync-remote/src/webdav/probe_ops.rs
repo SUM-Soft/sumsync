@@ -13,7 +13,10 @@ use sumsync_storage::{CASE_PROBE_MAX_BYTES, CaseProbeOps, StorageError};
 
 use super::http::{HttpRequestOverrides, with_http_context};
 use super::ops::stat_wire;
-use super::{WebDavEndpoint, map_webdav_error, strong_if_match_value};
+use super::{
+    WebDavEndpoint, map_webdav_error, map_webdav_http_status, parse_retry_after_secs,
+    strong_if_match_value,
+};
 
 #[async_trait]
 impl CaseProbeOps for WebDavEndpoint {
@@ -33,7 +36,6 @@ impl CaseProbeOps for WebDavEndpoint {
     }
 
     async fn probe_read(&self, path: &RelPath) -> Result<Vec<u8>, StorageError> {
-        let op = self.operator().await?;
         let wire = self.wire_path(path);
         let entry = stat_wire(self, path, &wire, false)
             .await?
@@ -51,15 +53,61 @@ impl CaseProbeOps for WebDavEndpoint {
         if entry.size == 0 {
             return Ok(Vec::new());
         }
-        let (res, cap) = with_http_context(HttpRequestOverrides::default(), op.read(&wire)).await;
-        let data = res.map_err(|err| map_webdav_error(&err, &cap, Some(path), false))?;
-        let bytes = data.to_bytes();
-        if bytes.len() as u64 > CASE_PROBE_MAX_BYTES {
-            return Err(StorageError::Permanent(format!(
-                "probe file '{path}' exceeds the {CASE_PROBE_MAX_BYTES}-byte probe budget"
-            )));
+
+        // Bounded ranged GET + incremental chunk cap so neither concurrent growth nor a server
+        // ignoring `Range` can allocate beyond `CASE_PROBE_MAX_BYTES + 1` bytes in RAM.
+        let client = self.stream_client().await?;
+        let auth = self.basic_auth_header().await?;
+        let url = self.full_url_for_wire(&wire);
+        let mut req = client.get(&url).header(
+            reqwest::header::RANGE,
+            format!("bytes=0-{CASE_PROBE_MAX_BYTES}"),
+        );
+        if let Some(auth_val) = auth {
+            req = req.header(
+                reqwest::header::AUTHORIZATION,
+                WebDavEndpoint::sensitive_auth_header(&auth_val)?,
+            );
         }
-        Ok(bytes.to_vec())
+        if let Some(etag) = strong_if_match_value(entry.etag.as_deref()) {
+            req = req.header(reqwest::header::IF_MATCH, etag);
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|err| StorageError::Transient(format!("probe GET '{wire}' failed: {err}")))?;
+        let status = resp.status().as_u16();
+        if !matches!(status, 200 | 206) {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_secs);
+            return Err(map_webdav_http_status(
+                status,
+                &format!("probe GET '{wire}' returned HTTP {status}"),
+                Some(path),
+                retry_after,
+                false,
+            ));
+        }
+
+        let limit = usize::try_from(CASE_PROBE_MAX_BYTES).unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| StorageError::Transient(format!("probe GET '{wire}' failed: {err}")))?
+        {
+            if out.len().saturating_add(chunk.len()) > limit {
+                return Err(StorageError::Permanent(format!(
+                    "probe file '{path}' exceeds the {CASE_PROBE_MAX_BYTES}-byte probe budget"
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     async fn probe_exists(&self, path: &RelPath) -> Result<bool, StorageError> {

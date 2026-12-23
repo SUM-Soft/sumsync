@@ -86,6 +86,12 @@ pub enum RunnerError {
     #[error("fencing lease lost for job '{job_id}' (token {fencing_token})")]
     LeaseLost { job_id: String, fencing_token: i64 },
 
+    /// Endpoint-baked job configuration changed before lock acquisition; retry with a fresh load.
+    #[error(
+        "job '{job_id}' configuration changed before lock acquisition ({fields}); retry to rebuild endpoints with updated settings"
+    )]
+    ConfigChanged { job_id: String, fields: String },
+
     /// Invalid or mutually exclusive execution flags were requested.
     #[error("invalid execution options: {0}")]
     InvalidFlags(String),

@@ -52,7 +52,7 @@ use uuid::Uuid;
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
 use crate::lock::LeaseMonitor;
-use crate::versioning::ActiveVersioning;
+use crate::versioning::{ActiveVersioning, resolve_version_folder_name};
 
 /// Summary produced by Startup Reconciliation.
 #[derive(Debug, Clone, Default)]
@@ -179,10 +179,16 @@ pub(crate) async fn reconcile_startup_state(
     // Collect distinct compound `(run_id, action_group_id)` groups appearing in either
     // `reconcile_ops` OR `stale_pending_ops` (so a crash strictly between step 1 `Done` and
     // step 2 `Pending` — e.g. swap Leg 1 or `ReplaceSubtree` — is also cleanly recovered!).
+    // Interrupted `versions restore --overwrite` vacating records (`run_id` prefixed `restore-`)
+    // are isolated into `restore_reconcile_ops` so they restore victims no-clobber without ever
+    // mutating/deleting `baseline_entries` (issue #143, Invariants I2/I3).
     let mut group_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut standalone_reconcile_ops: Vec<TransferJournalEntry> = Vec::new();
+    let mut restore_reconcile_ops: Vec<TransferJournalEntry> = Vec::new();
     for op in reconcile_ops {
-        if let Some(ref gid) = op.action_group_id {
+        if op.run_id.starts_with("restore-") {
+            restore_reconcile_ops.push(op);
+        } else if let Some(ref gid) = op.action_group_id {
             group_keys.insert((op.run_id.clone(), gid.clone()));
         } else {
             standalone_reconcile_ops.push(op);
@@ -286,6 +292,13 @@ pub(crate) async fn reconcile_startup_state(
         ctx.reconcile_standalone_op(op).await?;
     }
 
+    // Step 2c: Reconcile interrupted `versions restore --overwrite` vacating records (issue #143).
+    for op in &restore_reconcile_ops {
+        ctx.check_lease_and_cancel()?;
+        handled_op_ids.insert(op.op_id.clone());
+        ctx.reconcile_restore_op(op).await?;
+    }
+
     // Step 3: Abort any remaining unstarted `Pending` ops from interrupted prior runs.
     for pending_op in &stale_pending_ops {
         if handled_op_ids.contains(&pending_op.op_id) {
@@ -353,6 +366,13 @@ impl<'a> ReconcileCtx<'a> {
 
     fn prior_versioning(&self, run_id: &str) -> Option<ActiveVersioning> {
         let started_ms = *self.run_started_map.get(run_id)?;
+        if run_id.starts_with("restore-") {
+            return Some(ActiveVersioning::for_restore_backup(
+                resolve_version_folder_name(&self.job.config.versioning),
+                started_ms,
+                run_id,
+            ));
+        }
         ActiveVersioning::from_policy(&self.job.config.versioning, started_ms, run_id)
     }
 
@@ -471,6 +491,75 @@ impl<'a> ReconcileCtx<'a> {
         } else {
             None
         }
+    }
+
+    // =========================================================================
+    // Interrupted Version Restore Reconciliation (issue #143, Invariants I2/I3)
+    // =========================================================================
+
+    async fn reconcile_restore_op(&mut self, op: &TransferJournalEntry) -> Result<(), RunnerError> {
+        let prior_ver = self.prior_versioning(&op.run_id);
+        let (side, restored) = match &op.action {
+            Action::ReplaceSubtree {
+                target_side,
+                path,
+                descendants_deepest_first,
+                ..
+            } => {
+                let r = self
+                    .restore_replace_subtree_no_clobber(
+                        *target_side,
+                        prior_ver.as_ref(),
+                        &op.op_id,
+                        path,
+                        descendants_deepest_first,
+                    )
+                    .await?;
+                (*target_side, r)
+            }
+            Action::Delete { side, path, .. } => {
+                let r = self
+                    .restore_versioned_victim_no_clobber(*side, prior_ver.as_ref(), &op.op_id, path)
+                    .await?;
+                (*side, r)
+            }
+            _ => {
+                // Unknown restore journal action: fail closed without mutating baseline.
+                self.transition_op(
+                    &op.op_id,
+                    JournalStatus::Aborted,
+                    Some("interrupted restore record aborted without mutating baseline"),
+                )?;
+                self.outcome.aborted += 1;
+                return Ok(());
+            }
+        };
+
+        let reason = if restored {
+            format!(
+                "restored interrupted versions-restore backup for '{}' on {side:?} no-clobber",
+                op.rel_path
+            )
+        } else {
+            format!(
+                "interrupted versions-restore aborted for '{}' on {side:?}; destination preserved/occupied or backup absent",
+                op.rel_path
+            )
+        };
+        let action_summary = if restored {
+            "startup_reconciliation:restore_victim_restored"
+        } else {
+            "startup_reconciliation:restore_aborted"
+        };
+        let case_tag = if restored {
+            "restore_victim_restored"
+        } else {
+            "restore_aborted"
+        };
+        self.transition_op(&op.op_id, JournalStatus::Aborted, Some(&reason))?;
+        self.outcome.aborted += 1;
+        self.push_recovery_audit(op, AuditOutcome::Skipped, action_summary, case_tag, &reason);
+        Ok(())
     }
 
     // =========================================================================

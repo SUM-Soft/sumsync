@@ -231,6 +231,40 @@ impl LocalEndpoint {
         os::to_extended_path(path)
     }
 
+    /// Returns a stable physical directory identity token (`dev:ino` on Unix, `vol:file_id` or
+    /// canonical path on Windows) if `path` exists as a real non-symlink/non-reparse directory.
+    ///
+    /// Checks `symlink_metadata` strictly BEFORE `fs::canonicalize` so a symlink/junction root is
+    /// never dereferenced. Returns `Ok(None)` if missing, a symlink/reparse point, or not a dir.
+    pub fn dir_identity_if_real(path: &Path) -> Result<Option<String>, StorageError> {
+        let ext = os::to_extended_path(path);
+        let meta = match std::fs::symlink_metadata(&ext) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(os::map_io_error(&err, path.display())),
+        };
+        if os::is_symlink_or_junction(&ext, &meta) || !meta.is_dir() {
+            return Ok(None);
+        }
+        let canonical = match std::fs::canonicalize(&ext) {
+            Ok(p) => os::to_extended_path(&p),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(os::map_io_error(&err, path.display())),
+        };
+        let canon_meta = match std::fs::symlink_metadata(&canonical) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(os::map_io_error(&err, path.display())),
+        };
+        if os::is_symlink_or_junction(&canonical, &canon_meta) || !canon_meta.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{:?}",
+            os::dir_identity(&canonical, &canon_meta, &canonical)
+        )))
+    }
+
     /// Iteratively removes `<local_root>/<folder_name>/<bucket_name>` without following symlinks
     /// or junctions (`openat(O_DIRECTORY | O_NOFOLLOW)` + `unlinkat` on Unix; `symlink_metadata` +
     /// `is_symlink_or_junction` + `GetFinalPathNameByHandleW` containment on Windows).

@@ -122,6 +122,9 @@ struct ServerState {
     fail_next_copy_status: Option<u16>,
     /// Optional deterministic clock offset for `Last-Modified` timestamps (seconds).
     clock_offset_secs: u64,
+    /// When `true`, `PutObject` ignores `If-Match` while still enforcing `If-None-Match: *`
+    /// and `DeleteObject If-Match` (used to verify conditional probe downgrade).
+    ignore_put_if_match: bool,
 }
 
 impl ServerState {
@@ -155,6 +158,7 @@ impl ServerState {
             copy_returns_200_error: false,
             fail_next_copy_status: None,
             clock_offset_secs: 0,
+            ignore_put_if_match: false,
         }
     }
 
@@ -397,6 +401,12 @@ impl TestS3Server {
     /// Forces the next `CopyObject` request to return `status` (e.g. `307`).
     pub async fn fail_next_copy_status(&self, status: u16) {
         self.state.lock().await.fail_next_copy_status = Some(status);
+    }
+
+    /// Configures `PutObject` to ignore `If-Match` (leaving `If-None-Match: *` and
+    /// `DeleteObject If-Match` enforced) to test `probe_s3_conditionals`.
+    pub async fn set_ignore_put_if_match(&self, ignore: bool) {
+        self.state.lock().await.ignore_put_if_match = ignore;
     }
 
     /// Returns the number of `ListObjectsV2` pages served.
@@ -1174,7 +1184,13 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                     "injected put failure",
                 );
             }
-            if let Some(resp) = check_conditional_write(&st, &key, &req.headers) {
+            if st.ignore_put_if_match {
+                let mut filtered = req.headers.clone();
+                filtered.remove("if-match");
+                if let Some(resp) = check_conditional_write(&st, &key, &filtered) {
+                    return resp;
+                }
+            } else if let Some(resp) = check_conditional_write(&st, &key, &req.headers) {
                 return resp;
             }
             let etag = st.next_etag(req.body.len(), None);

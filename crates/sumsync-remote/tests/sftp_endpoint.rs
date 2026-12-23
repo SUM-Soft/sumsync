@@ -2431,3 +2431,99 @@ async fn multi_batch_readdir_drop_fails_closed() {
     assert_eq!(snapshot.entries.len(), 5);
     env.server.shutdown();
 }
+
+#[tokio::test]
+async fn write_stream_rejects_ancestor_swapped_to_escaping_symlink_in_pre_commit_hook() {
+    let env = TestEnv::new(true).await;
+    let outside = TempDir::new("phase6-outside");
+    let outside_dir = outside.path().to_path_buf();
+    let sub_dir = env.root.join("sub");
+    std::fs::create_dir_all(&sub_dir).expect("create sub/");
+    let backup_dir = env.root.join("sub_backup");
+    let outside_sentinel = outside_dir.join("sentinel.txt");
+    std::fs::write(&outside_sentinel, b"must-survive").expect("write outside sentinel");
+
+    // Probe symlink capability before running.
+    let probe_link = env.root.join("_probe_dir_link");
+    if !try_create_symlink(&outside_dir, &probe_link) {
+        eprintln!("skipping SFTP Phase 6 ancestor swap test: OS refuses symlink creation");
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        env.server.shutdown();
+        return;
+    }
+    let _ = std::fs::remove_file(&probe_link);
+    let _ = std::fs::remove_dir(&probe_link);
+
+    let ep = env.endpoint_with(|ep| ep.with_symlink_policy(SymlinkPolicy::Skip));
+    ep.probe_root().await.expect("probe succeeds");
+
+    let payload = b"payload-must-not-escape";
+    let hook_sub = sub_dir.clone();
+    let hook_backup = backup_dir.clone();
+    let hook_outside = outside_dir.clone();
+    let err = ep
+        .write_stream(
+            "op-swap-anc",
+            &rel("sub/target.txt"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            Box::pin(Cursor::new(payload.to_vec())),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let s = hook_sub.clone();
+                let b = hook_backup.clone();
+                let o = hook_outside.clone();
+                Box::pin(async move {
+                    std::fs::rename(&s, &b).expect("move real sub/ aside");
+                    assert!(
+                        try_create_symlink(&o, &s),
+                        "swap sub/ to symlink pointing outside root"
+                    );
+                    Ok(None)
+                })
+            }),
+        )
+        .await
+        .expect_err("Phase 6 must reject ancestor swapped to escaping symlink");
+
+    assert!(
+        matches!(err, StorageError::PermissionDenied(_)),
+        "expected PermissionDenied when ancestor escapes root in Phase 6, got {err:?}"
+    );
+    assert!(
+        !outside_dir.join("target.txt").exists(),
+        "outside directory must not receive committed target.txt"
+    );
+    assert_eq!(
+        std::fs::read(&outside_sentinel).expect("outside sentinel intact"),
+        b"must-survive"
+    );
+    // Clean up symlink before removing temp dirs.
+    let _ = std::fs::remove_file(&sub_dir);
+    let _ = std::fs::remove_dir(&sub_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_fails_closed_when_directory_vanishes_between_readdir_and_lstat() {
+    let env = TestEnv::new(true).await;
+    std::fs::create_dir_all(env.root.join("z_vanishing_dir")).expect("create dir");
+    env.seed_local("z_vanishing_dir/child.txt", b"important");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe succeeds");
+    env.server
+        .faults()
+        .arm_hide_lstat_suffix_once("z_vanishing_dir");
+
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "vanished directory between readdir and lstat must fail closed with Transient, got {err:?}"
+    );
+    env.server.shutdown();
+}
