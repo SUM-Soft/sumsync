@@ -1,6 +1,6 @@
 //! In-process, filesystem-backed SFTP v3 server for SumSync integration tests
 //! (`docs/specs/remote.md` §8.5). Built on `russh 0.66` (pure-Rust SSH server) +
-//! `russh-sftp 3.0` (`russh_sftp::server`), serving a local temporary directory as the SFTP root.
+//! `russh-sftp 4.0` (`russh_sftp::server`), serving a local temporary directory as the SFTP root.
 //!
 //! This is test infrastructure modelled on `sumsync-onedrive::mock` (the stateful Graph mock):
 //! it lets the `sumsync-remote` and `sumsync-runner` test suites exercise the real SFTP protocol
@@ -46,7 +46,8 @@ use russh::keys::ssh_key::{PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -926,7 +927,7 @@ enum HandleKind {
 struct SftpFileHandler {
     root: PathBuf,
     shared: Arc<ServerShared>,
-    handles: HashMap<String, HandleKind>,
+    handles: HashMap<SftpHandle, HandleKind>,
     next_handle: u64,
 }
 
@@ -937,10 +938,10 @@ impl SftpFileHandler {
         self.shared.translate(&self.root, sftp_path)
     }
 
-    fn next_handle_str(&mut self) -> String {
+    fn next_handle(&mut self) -> SftpHandle {
         let id = self.next_handle;
         self.next_handle += 1;
-        format!("h{id}")
+        SftpHandle::from(format!("h{id}"))
     }
 }
 
@@ -1106,15 +1107,12 @@ impl russh_sftp::server::Handler for SftpFileHandler {
             options.read(true);
         }
         let file = options.open(&local).map_err(|err| map_io_to_status(&err))?;
-        let handle = self.next_handle_str();
+        let handle = self.next_handle();
         self.handles.insert(handle.clone(), HandleKind::File(file));
-        Ok(Handle {
-            id,
-            handle: handle.clone(),
-        })
+        Ok(Handle { id, handle })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         self.handles.remove(&handle);
         Ok(ok_status(id))
     }
@@ -1122,7 +1120,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -1155,7 +1153,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -1194,7 +1192,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let Some(HandleKind::File(file)) = self.handles.get(&handle) else {
             return Err(StatusCode::NoSuchFile);
         };
@@ -1228,7 +1226,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let Some(HandleKind::File(file)) = self.handles.get_mut(&handle) else {
@@ -1270,7 +1268,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         for name in self.shared.overlay_names(&local) {
             entries.push((name, FileAttributes::dummy()));
         }
-        let handle = self.next_handle_str();
+        let handle = self.next_handle();
         self.handles.insert(
             handle.clone(),
             HandleKind::Dir {
@@ -1282,7 +1280,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         if self.shared.faults.take_drop_next_transport_op() {
             self.shared.trigger_drop_sessions();
             std::future::pending::<()>().await;

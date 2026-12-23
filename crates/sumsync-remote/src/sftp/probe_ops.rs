@@ -85,15 +85,15 @@ impl CaseProbeOps for SftpEndpoint {
             }
         };
 
-        let handle_str = handle.handle;
+        let file_handle = handle.handle;
         let write_result = guard
-            .call(|s| Box::pin(s.write(handle_str.clone(), 0, content.to_vec())))
+            .call(|s| Box::pin(s.write(file_handle.clone(), 0, content.to_vec())))
             .await;
         let close_result = if guard.is_broken() {
             Ok(())
         } else {
             guard
-                .call(|s| Box::pin(s.close(handle_str)))
+                .call(|s| Box::pin(s.close(file_handle)))
                 .await
                 .map(|_| ())
         };
@@ -123,7 +123,7 @@ impl CaseProbeOps for SftpEndpoint {
         let handle = guard
             .call(|s| Box::pin(s.open(remote, OpenFlags::READ, FileAttributes::default())))
             .await?;
-        let handle_str = handle.handle;
+        let file_handle = handle.handle;
 
         let mut data: Vec<u8> = Vec::new();
         let mut offset: u64 = 0;
@@ -132,7 +132,7 @@ impl CaseProbeOps for SftpEndpoint {
             let chunk_len =
                 PROBE_READ_CHUNK.min(u32::try_from(budget_left).unwrap_or(u32::MAX).max(1));
             match guard
-                .call_raw(|s| Box::pin(s.read(handle_str.clone(), offset, chunk_len)))
+                .call_raw(|s| Box::pin(s.read(file_handle.clone(), offset, chunk_len)))
                 .await
             {
                 Ok(packet) => {
@@ -143,7 +143,7 @@ impl CaseProbeOps for SftpEndpoint {
                     offset = offset.saturating_add(packet.data.len() as u64);
                     if data.len() as u64 > CASE_PROBE_MAX_BYTES {
                         if !guard.is_broken() {
-                            let _ = guard.call(|s| Box::pin(s.close(handle_str.clone()))).await;
+                            let _ = guard.call(|s| Box::pin(s.close(file_handle.clone()))).await;
                         }
                         return Err(StorageError::Permanent(format!(
                             "probe file '{path}' exceeds the {CASE_PROBE_MAX_BYTES}-byte probe budget"
@@ -155,7 +155,7 @@ impl CaseProbeOps for SftpEndpoint {
                 }
                 Err(err) => {
                     if !guard.is_broken() {
-                        let _ = guard.call(|s| Box::pin(s.close(handle_str.clone()))).await;
+                        let _ = guard.call(|s| Box::pin(s.close(file_handle.clone()))).await;
                     }
                     return Err(super::connect::map_sftp_error(&err));
                 }
@@ -163,7 +163,7 @@ impl CaseProbeOps for SftpEndpoint {
         }
 
         if !guard.is_broken() {
-            guard.call(|s| Box::pin(s.close(handle_str))).await?;
+            guard.call(|s| Box::pin(s.close(file_handle))).await?;
         }
         Ok(data)
     }

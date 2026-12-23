@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode};
 use sumsync_model::{
     CaseFoldingMode, ContentHash, DirectoryPruneDecision, EndpointSnapshot, EntryKind,
     ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy,
@@ -172,7 +172,7 @@ pub(crate) async fn verify_ancestors_no_symlink_and_contained(
 
 /// Closes `handle` on `guard` only when the session is still healthy, avoiding a 30–60 s hang
 /// after a transport timeout.
-async fn close_if_healthy(guard: &mut SessionGuard, handle: String) {
+async fn close_if_healthy(guard: &mut SessionGuard, handle: SftpHandle) {
     if !guard.is_broken() {
         let _ = guard.call(|s| Box::pin(s.close(handle))).await;
     }
@@ -939,7 +939,7 @@ impl StorageEndpoint for SftpEndpoint {
                 ))
             })
             .await?;
-        let handle_str = handle.handle;
+        let file_handle = handle.handle;
 
         let (tx, rx) = mpsc::channel(READER_CAPACITY);
         let error_path = path.clone();
@@ -948,7 +948,7 @@ impl StorageEndpoint for SftpEndpoint {
             let mut guard = guard;
             let mut failure = None;
             loop {
-                let chunk_handle = handle_str.clone();
+                let chunk_handle = file_handle.clone();
                 match guard
                     .call_raw(move |s| Box::pin(s.read(chunk_handle, offset, READER_CHUNK_SIZE)))
                     .await
@@ -971,7 +971,7 @@ impl StorageEndpoint for SftpEndpoint {
                     }
                 }
             }
-            close_if_healthy(&mut guard, handle_str).await;
+            close_if_healthy(&mut guard, file_handle).await;
             if let Some(err) = failure {
                 let _ = tx.send(Err(err)).await;
             }
@@ -1052,7 +1052,7 @@ impl StorageEndpoint for SftpEndpoint {
                 return Err(map_open_temp_error(&mut guard, raw_err, path, &temp_remote).await);
             }
         };
-        let handle_str = handle.handle;
+        let file_handle = handle.handle;
 
         // SFTP advertises `preferred_hash == None` (§8.4.1), so BOTH hashing verify policies
         // stream Blake3 locally while uploading (§8.3.4) — never gate `StreamHash` on the
@@ -1091,7 +1091,7 @@ impl StorageEndpoint for SftpEndpoint {
                     }
                     let data = chunk[..n].to_vec();
                     let write_offset = offset;
-                    let write_handle = handle_str.clone();
+                    let write_handle = file_handle.clone();
                     guard
                         .call(move |s| Box::pin(s.write(write_handle, write_offset, data)))
                         .await?;
@@ -1106,11 +1106,11 @@ impl StorageEndpoint for SftpEndpoint {
             .await;
 
             if let Err(err) = stream_result {
-                close_if_healthy(&mut guard, handle_str.clone()).await;
+                close_if_healthy(&mut guard, file_handle.clone()).await;
                 return Err(err);
             }
             if bytes_written != total_size {
-                close_if_healthy(&mut guard, handle_str.clone()).await;
+                close_if_healthy(&mut guard, file_handle.clone()).await;
                 return Err(StorageError::VerificationMismatch {
                     path: path.clone(),
                     expected: format!("{total_size} bytes"),
@@ -1120,7 +1120,7 @@ impl StorageEndpoint for SftpEndpoint {
 
             // ---- Phase 3: flush (close) + SETSTAT mtime at 1s granularity. ----
             guard
-                .call(|s| Box::pin(s.close(handle_str.clone())))
+                .call(|s| Box::pin(s.close(file_handle.clone())))
                 .await?;
             let mtime_secs = mtime_ms_to_sftp_secs(mtime_ms);
             let stat_attrs = FileAttributes {
@@ -1861,12 +1861,12 @@ async fn hash_remote_file(
             ))
         })
         .await?;
-    let handle_str = handle.handle;
+    let file_handle = handle.handle;
     let mut hasher = ContentHasher::new(alg);
     let mut offset: u64 = 0;
     let read_len = u32::try_from(STREAM_CHUNK_SIZE).unwrap_or(u32::MAX);
     loop {
-        let read_handle = handle_str.clone();
+        let read_handle = file_handle.clone();
         match guard
             .call_raw(move |s| Box::pin(s.read(read_handle, offset, read_len)))
             .await
@@ -1880,12 +1880,12 @@ async fn hash_remote_file(
             }
             Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
             Err(err) => {
-                close_if_healthy(guard, handle_str).await;
+                close_if_healthy(guard, file_handle).await;
                 return Err(map_sftp_error(&err));
             }
         }
     }
-    guard.call(|s| Box::pin(s.close(handle_str))).await?;
+    guard.call(|s| Box::pin(s.close(file_handle))).await?;
     Ok(hasher.finalize())
 }
 

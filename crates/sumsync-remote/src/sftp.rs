@@ -2,7 +2,7 @@
 //!
 //! Implements the [`sumsync_storage::StorageEndpoint`] + [`sumsync_storage::CaseProbeOps`]
 //! contracts over an SFTP v3 server using `russh 0.66` (pure-Rust SSH transport, `ring` backend
-//! — zero `aws-lc-sys` / `libssh2-sys` / OpenSSL) and `russh-sftp 3.0`:
+//! — zero `aws-lc-sys` / `libssh2-sys` / OpenSSL) and `russh-sftp 4.0`:
 //!
 //! - **Strict `known_hosts` host-key verification** (`strict` / `accept_new` TOFU / MITM fail-closed;
 //!   see the `known_hosts` verification module).
