@@ -63,7 +63,7 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 ### Pre-built Binaries (GitHub Releases)
 
-Download the archive for your platform along with `SHA256SUMS` from the [latest GitHub Release](https://github.com/SUM-Soft/sumsync/releases/latest) (where `<version>` is the release tag, e.g. `v0.3.x`):
+Download the archive for your platform along with `SHA256SUMS` from the [latest GitHub Release](https://github.com/SUM-Soft/sumsync/releases/latest) (where `<version>` is the release tag, e.g. `v0.4.0`):
 
 - **Linux (`x86_64`):** `sumsync-<version>-linux-x86_64.tar.gz`
 - **Windows (`x86_64`):** `sumsync-<version>-windows-x86_64.zip`
@@ -143,7 +143,7 @@ sumsync versions restore "Docs-Sync" Reports/q3.xlsx --to Reports/q3-restored.xl
 
 **Safety defaults:**
 - Creating a destructive `--mode mirror` job requires interactive confirmation or `--confirm-mirror-destructive` in scripts.
-- Unattended runs (`--non-interactive`) never delete files unless the job was created with `--allow-unattended-deletes`, and strictly forbid `--force-delete-override` and `--confirm-empty-root`.
+- Unattended runs (`--non-interactive`, or any non-TTY/piped invocation) never delete files unless the job was created with `--allow-unattended-deletes`, and strictly forbid `--force-delete-override` and `--confirm-empty-root`.
 - State is persisted in your OS user data directory by default; override with `--state-db <PATH>` or `SUMSYNC_STATE_DB`.
 
 ## OneDrive Personal Setup (`v0.3`)
@@ -197,7 +197,7 @@ SumSync supports 100% pure-Rust **`SFTP`**, **`SMB2/3`**, **`S3`**, and **`WebDA
 ### SFTP (`russh` + `russh-sftp`)
 
 - **`known_hosts` verification:** Strict by default against `<state_dir>/known_hosts`. Pass `--accept-new-host-key` on initial connection to pin an unseen server key (TOFU); a **changed** host key always fails closed with a mismatch error.
-- **Authentication:** Supply exactly one of `--key <PATH>`, `--agent` (`SSH_AUTH_SOCK` / OpenSSH agent), or `--password-stdin`.
+- **Authentication:** Supply exactly one of `--key <PATH>` (add `--passphrase-stdin` for encrypted private keys), `--agent` (`SSH_AUTH_SOCK` / OpenSSH agent), or `--password-stdin`.
 
 ```bash
 # SSH key authentication (recommended for headless servers)
@@ -231,7 +231,7 @@ sumsync remote test home-nas --json
 ### SMB2/3 (Synology / TrueNAS / Samba)
 
 - SMB1 is strictly forbidden; SMB3 message signing is enabled by default (`--no-require-signing` disables it only if required by a legacy server).
-- Pass `--require-encryption` for untrusted LAN/VPN links.
+- Pass `--require-encryption` to enforce SMB3 transport encryption fail-closed *(note: under `smb2 0.35.0` on MSRV Rust `1.89`, `NegotiateRequest` omits `SMB2_GLOBAL_CAP_ENCRYPTION`, so `--require-encryption` currently fails closed with `PermissionDenied` against Samba 4.20+ until the workspace MSRV advances to Rust `1.90+` and `smb2` is upgraded; see [docs/specs/remote.md](docs/specs/remote.md) §8.4.4)*.
 - `sumsync remote test` dynamically probes whether the share is case-sensitive or case-insensitive (preventing silent `Readme.md` / `readme.md` overwrites on Windows/macOS/case-insensitive NAS shares) and verifies atomic `FileRenameInformation(ReplaceIfExists)` support.
 
 ```bash
