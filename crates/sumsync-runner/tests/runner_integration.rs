@@ -4165,3 +4165,81 @@ async fn sync_reloads_job_safety_policy_after_acquiring_fenced_lock() {
         "extraneous file must NOT be deleted when reloaded SafetyPolicy blocks it"
     );
 }
+
+#[tokio::test]
+async fn pre_lock_endpoint_baked_config_drift_fails_closed() {
+    let ws = TempWorkspace::new("config-drift");
+    let store = Arc::new(Mutex::new(StateStore::open(&ws.db_path).unwrap()));
+    let job = ws.create_local_job(&store, "drift-job", JobConfig::default());
+
+    // Case 1: `symlink_policy` updated after pre-lock endpoint construction.
+    let mut updated_symlink_cfg = job.config.clone();
+    updated_symlink_cfg.symlink_policy = sumsync_model::SymlinkPolicy::Follow;
+    {
+        let mut guard = store.lock().unwrap();
+        guard
+            .update_job(
+                &job.job_id,
+                &job.name,
+                &updated_symlink_cfg,
+                &job.left_endpoint_json,
+                &job.right_endpoint_json,
+                1_700_000_010_000,
+            )
+            .unwrap();
+    }
+    let left = Arc::new(sumsync_storage::LocalEndpoint::new("left", &ws.left).unwrap());
+    let right = Arc::new(sumsync_storage::LocalEndpoint::new("right", &ws.right).unwrap());
+    let err = sumsync_runner::sync_job_with_endpoints(
+        Arc::clone(&store),
+        &job,
+        left,
+        right,
+        SyncOptions::default(),
+    )
+    .await
+    .expect_err("symlink_policy drift must fail closed");
+    assert!(
+        matches!(err, RunnerError::ConfigChanged { ref fields, .. } if fields.contains("symlink_policy")),
+        "expected ConfigChanged(symlink_policy), got {err:?}"
+    );
+
+    // Case 2: `versioning.folder_name` updated after pre-lock endpoint construction.
+    let mut updated_ver_cfg = updated_symlink_cfg.clone();
+    updated_ver_cfg.versioning = VersioningPolicy::MoveToTrashFolder {
+        folder_name: ".custom-versions".to_owned(),
+        retention_days: 30,
+    };
+    let stale_job_with_follow = {
+        let guard = store.lock().unwrap();
+        guard.get_job(&job.job_id).unwrap().unwrap()
+    };
+    {
+        let mut guard = store.lock().unwrap();
+        guard
+            .update_job(
+                &job.job_id,
+                &job.name,
+                &updated_ver_cfg,
+                &job.left_endpoint_json,
+                &job.right_endpoint_json,
+                1_700_000_020_000,
+            )
+            .unwrap();
+    }
+    let left2 = Arc::new(sumsync_storage::LocalEndpoint::new("left", &ws.left).unwrap());
+    let right2 = Arc::new(sumsync_storage::LocalEndpoint::new("right", &ws.right).unwrap());
+    let err2 = sumsync_runner::sync_job_with_endpoints(
+        Arc::clone(&store),
+        &stale_job_with_follow,
+        left2,
+        right2,
+        SyncOptions::default(),
+    )
+    .await
+    .expect_err("versioning folder drift must fail closed");
+    assert!(
+        matches!(err2, RunnerError::ConfigChanged { ref fields, .. } if fields.contains("versioning.folder_name")),
+        "expected ConfigChanged(versioning.folder_name), got {err2:?}"
+    );
+}

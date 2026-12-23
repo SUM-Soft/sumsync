@@ -304,9 +304,9 @@ fn cmd_job_show(state_db_path: &Path, args: &JobShowArgs) -> Result<String, CliE
     let job = resolve_job(&store, &args.job)?;
     let baseline_entries = store.count_baseline_entries(&job.job_id)?;
     let latest_run = store
-        .list_sync_runs(&job.job_id, Some(1))?
+        .list_sync_runs(&job.job_id, None)?
         .into_iter()
-        .next();
+        .find(|r| !r.run_id.starts_with("restore-"));
 
     let report = JobShowReport {
         left_uri: endpoint_uri_display(&job.left_endpoint_json),
@@ -551,9 +551,9 @@ async fn cmd_job_update(
 
     let baseline_entries = store.count_baseline_entries(&updated.job_id)?;
     let latest_run = store
-        .list_sync_runs(&updated.job_id, Some(1))?
+        .list_sync_runs(&updated.job_id, None)?
         .into_iter()
-        .next();
+        .find(|r| !r.run_id.starts_with("restore-"));
 
     // Release OS lock handle without unlinking the lock file.
     drop(os_lock);

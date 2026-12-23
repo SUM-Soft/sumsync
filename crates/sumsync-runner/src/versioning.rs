@@ -144,10 +144,14 @@ where
 /// Prunes expired run-snapshot directories inside `<local_root>/<folder_name>` whose
 /// `YYYY-MM-DD_HH-MM-SS_` timestamp is strictly older than `now_ms - retention_days`.
 ///
-/// Safety guarantees (issue #131, Invariants I2/I3/I12):
+/// Safety guarantees (issue #131, issue #143, Invariants I2/I3/I12):
 /// - NFC-normalizes `folder_name` (and rejects non-single-segment / invalid names).
 /// - Wraps `local_root` (and derived version paths) with [`LocalEndpoint::to_extended_path`]
 ///   so Windows roots exceeding 260 characters canonicalize and prune cleanly.
+/// - Checks `fs::symlink_metadata(&extended_root)` and rejects symlink/reparse/non-directory
+///   `local_root` strictly BEFORE calling `fs::canonicalize`, and verifies the physical root
+///   identity matches `expected_root_identity` when supplied (never following a swapped root
+///   symlink/junction outside the anchored `LocalEndpoint`).
 /// - Skips any bucket whose `run_id` is in `protected_run_ids` (non-terminal journal runs:
 ///   `pending`, `in_progress`, `reconcile_required`, `resumable`, plus the current run).
 /// - Invokes `check_active` (lease + cancellation verification) before each bucket removal.
@@ -158,6 +162,7 @@ where
 /// `RunStatus::Completed` and zero errors.
 pub(crate) fn prune_local_version_root<F>(
     local_root: &Path,
+    expected_root_identity: Option<&str>,
     folder_name: &str,
     retention_days: u32,
     now_ms: i64,
@@ -178,8 +183,24 @@ where
     }
     let nfc_folder = RelPath::from_segments([folder_name])?.as_str().to_owned();
 
-    // Wrap `local_root` with `\\?\` on Windows BEFORE canonicalizing so >260-char roots succeed.
+    // Wrap `local_root` with `\\?\` on Windows and check symlink/reparse status strictly BEFORE
+    // canonicalizing so a swapped symlink/junction `local_root` can never redirect pruning to an
+    // outside directory (issue #143, Invariant I12).
     let extended_root = LocalEndpoint::to_extended_path(local_root);
+    let local_root_meta = match fs::symlink_metadata(&extended_root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(RunnerError::Io {
+                path: local_root.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if is_symlink_or_reparse(&local_root_meta) || !local_root_meta.is_dir() {
+        return Ok(0);
+    }
+
     let canonical_root = match fs::canonicalize(&extended_root) {
         Ok(p) => LocalEndpoint::to_extended_path(&p),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -190,6 +211,13 @@ where
             });
         }
     };
+    if let Some(expected_id) = expected_root_identity {
+        match LocalEndpoint::dir_identity_if_real(&canonical_root) {
+            Ok(Some(actual_id)) if actual_id == expected_id => {}
+            Ok(_) => return Ok(0),
+            Err(source) => return Err(RunnerError::Storage(source)),
+        }
+    }
 
     let version_root = LocalEndpoint::to_extended_path(&canonical_root.join(&nfc_folder));
     let root_meta = match fs::symlink_metadata(&version_root) {
@@ -440,9 +468,16 @@ mod tests {
             .map(str::to_owned)
             .collect();
         let now_ms = 1_765_000_000_000_i64; // 2025-12-06
-        let pruned =
-            prune_local_version_root(&base, decomposed_folder, 30, now_ms, &protected, || Ok(()))
-                .unwrap();
+        let pruned = prune_local_version_root(
+            &base,
+            None,
+            decomposed_folder,
+            30,
+            now_ms,
+            &protected,
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(pruned, 1);
         assert!(!old_unprotected.exists());
         assert!(old_resumable.exists());
@@ -452,7 +487,7 @@ mod tests {
         // Verify cancellation callback aborts before deleting additional expired buckets.
         let cancel_target = vroot.join(format!("{expired_prefix}_cancel-me"));
         fs::create_dir_all(&cancel_target).unwrap();
-        let res = prune_local_version_root(&base, nfc_folder, 30, now_ms, &protected, || {
+        let res = prune_local_version_root(&base, None, nfc_folder, 30, now_ms, &protected, || {
             Err(RunnerError::Cancelled)
         });
         assert!(matches!(res, Err(RunnerError::Cancelled)));
@@ -482,6 +517,7 @@ mod tests {
         // Pass the raw (non-extended) >260-char path to verify `to_extended_path` wrapping.
         let pruned = prune_local_version_root(
             &deep_root,
+            None,
             DEFAULT_VERSIONS_FOLDER,
             30,
             now_ms,
@@ -493,5 +529,71 @@ mod tests {
         assert!(!expired_bucket.exists());
 
         let _ = fs::remove_dir_all(LocalEndpoint::to_extended_path(&base));
+    }
+
+    #[test]
+    fn prune_rejects_symlink_or_junction_local_root_before_canonicalize() {
+        let base =
+            std::env::temp_dir().join(format!("sumsync-prune-root-link-{}", uuid::Uuid::new_v4()));
+        let outside = base.join("outside");
+        let expired_bucket = outside
+            .join(DEFAULT_VERSIONS_FOLDER)
+            .join("2020-01-01_00-00-00_outside-expired");
+        fs::create_dir_all(&expired_bucket).unwrap();
+        fs::write(expired_bucket.join("keep.txt"), b"outside-must-survive").unwrap();
+
+        let link_root = base.join("local_root_link");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &link_root).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(&outside, &link_root).is_ok() {
+                    true
+                } else {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(&link_root)
+                        .arg(&outside)
+                        .status()
+                        .is_ok_and(|s| s.success())
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if !created {
+            eprintln!("skipping symlinked local_root prune test: OS refuses dir link creation");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let protected = HashSet::new();
+        let now_ms = 1_765_000_000_000_i64;
+        let pruned = prune_local_version_root(
+            &link_root,
+            None,
+            DEFAULT_VERSIONS_FOLDER,
+            30,
+            now_ms,
+            &protected,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            pruned, 0,
+            "prune_local_version_root must refuse symlink/junction local_root"
+        );
+        assert!(
+            expired_bucket.join("keep.txt").exists(),
+            "outside directory bucket must remain untouched"
+        );
+
+        let _ = fs::remove_dir(&link_root);
+        let _ = fs::remove_dir_all(&base);
     }
 }

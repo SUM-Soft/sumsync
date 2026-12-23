@@ -77,6 +77,7 @@ struct Node {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServerState {
     config: MockWebDavConfig,
     nodes: BTreeMap<String, Node>,
@@ -96,6 +97,8 @@ struct ServerState {
     seen_if_none_match: Vec<(String, String)>,
     /// Records every RFC 4918 `If` header seen by the server for assertions.
     seen_if_headers: Vec<(String, String)>,
+    /// Records every HTTP `Range` header seen by the server for assertions.
+    seen_range_headers: Vec<(String, String)>,
     /// Per-path raw `PROPFIND` XML override (`rel -> body bytes`).
     raw_propfind_body: BTreeMap<String, Vec<u8>>,
     /// Per-path forced `PROPFIND` HTTP status override (`rel -> status`).
@@ -105,6 +108,8 @@ struct ServerState {
     /// When `true`, `PUT` reads the full request body from the socket but only retains length
     /// metadata (keeps the 33 MiB `stream_budget` test lightweight in RAM).
     discard_large_put_bodies: bool,
+    /// When `true`, `MOVE` ignores RFC 4918 `If:` headers (testing atomic probe downgrade).
+    ignore_move_if_header: bool,
 }
 
 impl ServerState {
@@ -136,10 +141,12 @@ impl ServerState {
             seen_if_match: Vec::new(),
             seen_if_none_match: Vec::new(),
             seen_if_headers: Vec::new(),
+            seen_range_headers: Vec::new(),
             raw_propfind_body: BTreeMap::new(),
             propfind_status_override: BTreeMap::new(),
             force_next_range_416: false,
             discard_large_put_bodies: false,
+            ignore_move_if_header: false,
         }
     }
 
@@ -425,6 +432,16 @@ impl TestWebDavServer {
     /// Returns all `(method, if_header_value)` pairs observed by the server.
     pub async fn seen_if_headers(&self) -> Vec<(String, String)> {
         self.state.lock().await.seen_if_headers.clone()
+    }
+
+    /// Returns all `(path, range_header_value)` pairs observed on `GET` requests.
+    pub async fn seen_range_headers(&self) -> Vec<(String, String)> {
+        self.state.lock().await.seen_range_headers.clone()
+    }
+
+    /// Configures `MOVE` to ignore RFC 4918 `If:` headers (testing atomic probe downgrade).
+    pub async fn set_ignore_move_if_header(&self, ignore: bool) {
+        self.state.lock().await.ignore_move_if_header = ignore;
     }
 
     /// Overrides the raw XML body returned for `PROPFIND` requests targeting `rel`.
@@ -877,6 +894,7 @@ async fn handle_connection(
                 hdrs.push(("ETag", etag.clone()));
             }
             let (status, reason, slice) = if let Some(range) = req.headers.get("range") {
+                st.seen_range_headers.push((rel.clone(), range.clone()));
                 if st.force_next_range_416 {
                     st.force_next_range_416 = false;
                     drop(st);
@@ -1088,6 +1106,7 @@ async fn handle_connection(
                 .await;
             }
             if st.config.enforce_if_match
+                && !st.ignore_move_if_header
                 && let Some(if_hdr) = req.headers.get("if")
                 && let Some(expected_dst_etag) = extract_if_header_etag(if_hdr)
                 && dst_node.as_ref().and_then(|n| n.etag.as_deref()) != Some(expected_dst_etag)

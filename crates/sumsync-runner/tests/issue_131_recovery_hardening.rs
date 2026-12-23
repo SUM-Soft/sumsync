@@ -23,7 +23,7 @@ use sumsync_model::{
 use sumsync_runner::{
     ConflictChoice, ConflictSelection, EndpointConfig, EventEmitter, ResolveConflictsOptions,
     RestoreVersionOptions, SyncOptions, resolve_job_conflicts, restore_endpoint_version,
-    sync_endpoints,
+    restore_job_version, sync_endpoints, sync_job,
 };
 use sumsync_state::{JobRecord, NewJob, NewJournalEntry, RunStatus, StateStore};
 use sumsync_storage::{
@@ -1516,4 +1516,621 @@ async fn item_8_sync_job_retention_preserves_resumable_and_reconcile_required_bu
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn issue_143_restore_overwrite_directory_journals_and_reconciles_crash() {
+    let tmp =
+        std::env::temp_dir().join(format!("sumsync-143-restore-dir-{}", uuid::Uuid::new_v4()));
+    let left_dir = tmp.join("left");
+    let right_dir = tmp.join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    let db_path = tmp.join("state.db");
+
+    let mut store = StateStore::open(&db_path).unwrap();
+    let job = store
+        .create_job(&NewJob {
+            job_id: "job-143-restore-dir".to_owned(),
+            name: "job-143-restore-dir".to_owned(),
+            config: JobConfig::default(),
+            left_endpoint_json: EndpointConfig::local(&left_dir).to_json().unwrap(),
+            right_endpoint_json: EndpointConfig::local(&right_dir).to_json().unwrap(),
+            now_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    fs::create_dir_all(left_dir.join("item")).unwrap();
+    fs::write(left_dir.join("item/nested.txt"), b"live-dir-content").unwrap();
+    fs::create_dir_all(right_dir.join("item")).unwrap();
+    fs::write(right_dir.join("item/nested.txt"), b"live-dir-content").unwrap();
+
+    let store_arc = Arc::new(Mutex::new(store));
+    let r1 = sync_job(Arc::clone(&store_arc), &job.name, SyncOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r1.run.status, RunStatus::Completed);
+
+    // Seed the historical snapshot after `r1` so post-run retention on `r1` never prunes it
+    // regardless of the host wall clock.
+    let snap_dir = left_dir.join(".sumsync-versions/2025-12-06_13-00-00_run-old/op-old");
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::write(snap_dir.join("item"), b"historical-file-v1").unwrap();
+
+    // 1. Happy-path `versions restore --overwrite` over an existing Directory journals the
+    //    vacating overwrite as `restore-*` and completes cleanly (`Done` / `Completed`).
+    let mut opts = RestoreVersionOptions::new(rp("item"));
+    opts.side = Some(Side::Left);
+    opts.overwrite = true;
+    opts.now_ms_override = Some(1_765_026_500_000);
+    let outcome = restore_job_version(Arc::clone(&store_arc), &job.name, opts)
+        .await
+        .expect("restore over existing directory succeeds");
+    assert!(outcome.overwritten);
+    assert_eq!(
+        fs::read(left_dir.join("item")).unwrap(),
+        b"historical-file-v1"
+    );
+    let backup_path = outcome.preserved_existing_path.expect("backup recorded");
+    assert!(
+        left_dir
+            .join(backup_path.as_str())
+            .join("nested.txt")
+            .exists(),
+        "prior directory subtree must be preserved in backup slot"
+    );
+
+    // Restore journal row must exist in terminal `Done` status under a `restore-` run.
+    let has_done_restore_row = {
+        let guard = store_arc.lock().unwrap();
+        let done_ops = guard
+            .list_journal_entries_by_status(&job.job_id, JournalStatus::Done)
+            .unwrap();
+        done_ops.iter().any(|op| {
+            op.run_id.starts_with("restore-")
+                && op.rel_path == rp("item")
+                && matches!(op.action, Action::ReplaceSubtree { .. })
+        })
+    };
+    assert!(
+        has_done_restore_row,
+        "expected journaled ReplaceSubtree record for directory restore overwrite"
+    );
+
+    // 2. Simulate a hard crash right after `move_to_version_folder` vacated `item` on Left (before
+    //    `write_stream` committed): next `sync_job` MUST reconcile the `in_progress` `restore-*`
+    //    record by restoring `item/` no-clobber on Left instead of propagating a delete to Right!
+    let crash_run_id = "restore-crash-test".to_owned();
+    let crash_op_id = "op-crash-restore".to_owned();
+    let crash_ts = 1_765_026_600_000_i64;
+    let crash_vdir = left_dir.join(format!(
+        ".sumsync-versions/2025-12-06_13-10-00_{crash_run_id}/{crash_op_id}/item"
+    ));
+    fs::remove_file(left_dir.join("item")).unwrap();
+    fs::create_dir_all(crash_vdir.parent().unwrap()).unwrap();
+    fs::create_dir_all(&crash_vdir).unwrap();
+    fs::write(crash_vdir.join("nested.txt"), b"live-dir-content").unwrap();
+    {
+        let mut guard = store_arc.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "restore:crash", 30_000, crash_ts)
+            .unwrap();
+        guard
+            .start_sync_run(&lease, &crash_run_id, RunStatus::Running, crash_ts)
+            .unwrap();
+        guard
+            .insert_journal_entries(
+                &lease,
+                &[NewJournalEntry {
+                    run_id: crash_run_id.clone(),
+                    op_index: 0,
+                    op_id: crash_op_id.clone(),
+                    action_group_id: Some(format!("restore-{crash_op_id}")),
+                    resumed_from_op_id: None,
+                    rel_path: rp("item"),
+                    action: Action::ReplaceSubtree {
+                        target_side: Side::Left,
+                        path: rp("item"),
+                        descendants_deepest_first: Vec::new(),
+                        replacement_kind: EntryKind::File,
+                        action_group_id: format!("restore-{crash_op_id}"),
+                    },
+                    status: JournalStatus::Pending,
+                    source_pre_state: None,
+                    target_pre_state: None,
+                    expected_size: None,
+                    expected_hash: None,
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    last_error: None,
+                    updated_at_ms: crash_ts,
+                }],
+            )
+            .unwrap();
+        guard
+            .transition_journal_status(
+                &lease,
+                &crash_op_id,
+                JournalStatus::InProgress,
+                None,
+                crash_ts,
+            )
+            .unwrap();
+        guard.release_lease(&lease).unwrap();
+    }
+
+    let r2 = sync_job(Arc::clone(&store_arc), &job.name, SyncOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert_eq!(
+        fs::read(left_dir.join("item/nested.txt")).unwrap(),
+        b"live-dir-content",
+        "startup reconciliation must restore vacated directory victim on Left"
+    );
+    assert_eq!(
+        fs::read(right_dir.join("item/nested.txt")).unwrap(),
+        b"live-dir-content",
+        "opposite side must NOT receive a false deletion propagation"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+struct CommitThenTransientMoveEndpoint {
+    inner: Arc<MemoryEndpoint>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl StorageEndpoint for CommitThenTransientMoveEndpoint {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.inner.scan(cursor).await
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .create_symlink(path, target, expected_target)
+            .await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        let moved = self
+            .inner
+            .move_entry_if_unchanged(from, to, expected_source, expected_target)
+            .await?;
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(StorageError::Transient(
+                "injected lost ack after vacating move committed".to_owned(),
+            ));
+        }
+        Ok(moved)
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, path, alg).await
+    }
+    async fn cleanup_temp_files(&self, op_id: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id).await
+    }
+}
+
+struct StealLeaseBeforeStartEndpoint {
+    inner: Arc<MemoryEndpoint>,
+    store: Arc<Mutex<StateStore>>,
+    job_id: String,
+    target_path: RelPath,
+    injected: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl StorageEndpoint for StealLeaseBeforeStartEndpoint {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.inner.scan(cursor).await
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        let res = self.inner.stat(path).await;
+        if path == &self.target_path
+            && !self
+                .injected
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut guard = self.store.lock().unwrap();
+            let _ = guard
+                .acquire_lease(
+                    &self.job_id,
+                    "foreign-live-owner",
+                    60_000,
+                    1_765_026_500_000,
+                )
+                .unwrap();
+        }
+        res
+    }
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .create_symlink(path, target, expected_target)
+            .await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, expected_source, expected_target)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, path, alg).await
+    }
+    async fn cleanup_temp_files(&self, op_id: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id).await
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn issue_143_review_uncertain_move_and_lease_steal_and_conflict_listing() {
+    // 1. Uncertain `move_to_version_folder` error after vacating commit leaves
+    //    `ReconcileRequired` + `Failed` and recovers cleanly on the next sync.
+    let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+    let job = {
+        let mut guard = store.lock().unwrap();
+        guard
+            .create_job(&NewJob {
+                job_id: "job-143-uncertain-move".to_owned(),
+                name: "job-143-uncertain-move".to_owned(),
+                config: JobConfig::default(),
+                left_endpoint_json: "{}".to_owned(),
+                right_endpoint_json: "{}".to_owned(),
+                now_ms: 1_700_000_000_000,
+            })
+            .unwrap()
+    };
+    let left = Arc::new(MemoryEndpoint::linux_ext4("left"));
+    let right = Arc::new(MemoryEndpoint::linux_ext4("right"));
+    left.seed_file(
+        &rp("item/nested.txt"),
+        b"dir-bytes".as_slice(),
+        1_700_000_001_000,
+    )
+    .unwrap();
+    right
+        .seed_file(
+            &rp("item/nested.txt"),
+            b"dir-bytes".as_slice(),
+            1_700_000_001_000,
+        )
+        .unwrap();
+    let r1 = sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&right) as Arc<dyn StorageEndpoint>,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.run.status, RunStatus::Completed);
+
+    left.seed_file(
+        &rp(".sumsync-versions/2026-12-20_10-00-00_run-old/op-old/item"),
+        b"historical-file".as_slice(),
+        1_700_000_000_000,
+    )
+    .unwrap();
+    let flaky = Arc::new(CommitThenTransientMoveEndpoint {
+        inner: Arc::clone(&left),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut opts = RestoreVersionOptions::new(rp("item"));
+    opts.side = Some(Side::Left);
+    opts.overwrite = true;
+    opts.now_ms_override = Some(1_765_026_500_000);
+    let err = restore_endpoint_version(Arc::clone(&store), &job, Some(flaky), None, opts)
+        .await
+        .expect_err("transient error after vacating move commit must surface");
+    assert!(
+        matches!(
+            err,
+            sumsync_runner::RunnerError::Storage(StorageError::Transient(_))
+        ),
+        "expected Transient, got {err:?}"
+    );
+    {
+        let guard = store.lock().unwrap();
+        let rec_ops = guard
+            .list_journal_entries_by_status(&job.job_id, JournalStatus::ReconcileRequired)
+            .unwrap();
+        assert_eq!(
+            rec_ops.len(),
+            1,
+            "uncertain move must stay ReconcileRequired for next sync"
+        );
+        let run = guard.get_sync_run(&rec_ops[0].run_id).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+    }
+    let r2 = sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+        Arc::clone(&right) as Arc<dyn StorageEndpoint>,
+        SyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert!(
+        left.stat(&rp("item/nested.txt")).await.unwrap().is_some(),
+        "next sync must reconcile and restore vacated directory on Left"
+    );
+    assert!(
+        right.stat(&rp("item/nested.txt")).await.unwrap().is_some(),
+        "opposite side must NOT receive a false deletion propagation"
+    );
+
+    // 2. `start_restore_journal` must NOT steal an active foreign SQLite lease.
+    let mut steal_opts = RestoreVersionOptions::new(rp("item"));
+    steal_opts.side = Some(Side::Left);
+    steal_opts.overwrite = true;
+    steal_opts.now_ms_override = Some(1_765_026_600_000);
+    let steal_ep = Arc::new(StealLeaseBeforeStartEndpoint {
+        inner: Arc::clone(&left),
+        store: Arc::clone(&store),
+        job_id: job.job_id.clone(),
+        target_path: rp("item"),
+        injected: std::sync::atomic::AtomicBool::new(false),
+    });
+    let steal_err =
+        restore_endpoint_version(Arc::clone(&store), &job, Some(steal_ep), None, steal_opts)
+            .await
+            .expect_err("restore must fail closed when a foreign lease appears before acquire");
+    assert!(
+        matches!(
+            steal_err,
+            sumsync_runner::RunnerError::State(sumsync_state::StateError::JobLocked { .. })
+        ),
+        "expected State(JobLocked), got {steal_err:?}"
+    );
+    {
+        let guard = store.lock().unwrap();
+        let lock = guard.get_job_lock(&job.job_id).unwrap().unwrap();
+        assert_eq!(
+            lock.owner_id.as_deref(),
+            Some("foreign-live-owner"),
+            "foreign lease must NOT be stolen or cleared"
+        );
+        // Clean up the simulated foreign lease for check #3.
+        let mut guard = guard;
+        guard
+            .clear_stale_lease(&job.job_id, 1_765_026_600_000, true)
+            .unwrap();
+    }
+
+    // 3. `list_job_conflicts(..., None)` and `list_latest_run_conflicts` MUST skip `restore-*`
+    //    rows and keep returning unresolved conflicts from the latest real sync run.
+    {
+        let mut guard = store.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "sync-conflict", 30_000, 1_765_027_000_000)
+            .unwrap();
+        guard
+            .start_sync_run(
+                &lease,
+                "real-sync-conflict-run",
+                RunStatus::Running,
+                1_765_027_000_000,
+            )
+            .unwrap();
+        guard
+            .record_audit_events(
+                &lease,
+                "real-sync-conflict-run",
+                &[sumsync_state::NewAuditEvent {
+                    seq: 1,
+                    rel_path: rp("conflict.txt"),
+                    decision_reason: sumsync_model::DecisionReason::ConflictDetected(
+                        sumsync_model::ConflictKind::BothModified,
+                    ),
+                    action_summary: None,
+                    outcome: AuditOutcome::Conflict,
+                    detail_json: None,
+                    timestamp_ms: 1_765_027_000_000,
+                }],
+                false,
+            )
+            .unwrap();
+        guard
+            .update_sync_run(
+                &lease,
+                "real-sync-conflict-run",
+                RunStatus::Completed,
+                sumsync_state::SyncRunCounters::default(),
+                Some(1_765_027_001_000),
+                None,
+            )
+            .unwrap();
+        guard.release_lease(&lease).unwrap();
+
+        // Add a newer `restore-*` row with a higher fencing token.
+        let r_lease = guard
+            .acquire_lease(&job.job_id, "restore:after", 30_000, 1_765_027_002_000)
+            .unwrap();
+        guard
+            .start_sync_run(
+                &r_lease,
+                "restore-newer-after-conflict",
+                RunStatus::Running,
+                1_765_027_002_000,
+            )
+            .unwrap();
+        guard
+            .update_sync_run(
+                &r_lease,
+                "restore-newer-after-conflict",
+                RunStatus::Completed,
+                sumsync_state::SyncRunCounters::default(),
+                Some(1_765_027_002_100),
+                None,
+            )
+            .unwrap();
+        guard.release_lease(&r_lease).unwrap();
+
+        let state_conflicts = guard.list_latest_run_conflicts(&job.job_id).unwrap();
+        assert_eq!(state_conflicts.len(), 1);
+        assert_eq!(state_conflicts[0].rel_path, rp("conflict.txt"));
+
+        let listed = sumsync_runner::list_job_conflicts(&guard, &job.name, None).unwrap();
+        assert_eq!(listed.run_id.as_deref(), Some("real-sync-conflict-run"));
+        assert_eq!(listed.conflicts.len(), 1);
+        assert_eq!(listed.conflicts[0].path, rp("conflict.txt"));
+    }
 }

@@ -301,6 +301,48 @@ pub async fn sync_endpoints(
     sync_endpoints_inner(store, job, left, right, (None, None), options).await
 }
 
+/// Verifies that endpoint-baked settings (`symlink_policy`, `versioning.trash_folder_name()`,
+/// and `{left,right}_endpoint_json`) did not drift between pre-lock endpoint construction and
+/// reloading the persisted [`JobRecord`] under [`FencedJobLock`] (issue #143, Invariant I12).
+pub(crate) fn verify_endpoint_baked_config_unchanged(
+    pre_lock: &JobRecord,
+    refreshed: &JobRecord,
+) -> Result<(), RunnerError> {
+    let mut changed = Vec::new();
+    if pre_lock.config.symlink_policy != refreshed.config.symlink_policy {
+        changed.push("symlink_policy");
+    }
+    if pre_lock.config.versioning.trash_folder_name()
+        != refreshed.config.versioning.trash_folder_name()
+    {
+        changed.push("versioning.folder_name");
+    }
+    if pre_lock.left_endpoint_json != refreshed.left_endpoint_json {
+        changed.push("left_endpoint_json");
+    }
+    if pre_lock.right_endpoint_json != refreshed.right_endpoint_json {
+        changed.push("right_endpoint_json");
+    }
+    if !changed.is_empty() {
+        return Err(RunnerError::ConfigChanged {
+            job_id: refreshed.job_id.clone(),
+            fields: changed.join(", "),
+        });
+    }
+    Ok(())
+}
+
+/// Anchored local root path paired with its physical directory identity captured prior to
+/// post-run version pruning (`issue #143`, Invariant I12).
+pub(crate) type LocalRootAnchor = (PathBuf, Option<String>);
+
+pub(crate) fn capture_local_root_anchor(path: PathBuf) -> LocalRootAnchor {
+    let identity = sumsync_storage::LocalEndpoint::dir_identity_if_real(&path)
+        .ok()
+        .flatten();
+    (path, identity)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn sync_endpoints_inner(
     store: Arc<Mutex<StateStore>>,
@@ -327,6 +369,7 @@ async fn sync_endpoints_inner(
     let exec_result = run_under_lease(
         &store,
         &monitor,
+        job,
         left,
         right,
         local_roots,
@@ -390,6 +433,7 @@ pub(crate) struct ExecutedPlanResult {
 async fn run_under_lease(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
+    pre_lock_job: &JobRecord,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
     local_roots: (Option<PathBuf>, Option<PathBuf>),
@@ -414,12 +458,17 @@ async fn run_under_lease(
             .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?
             .ok_or_else(|| RunnerError::JobNotFound(lease.job_id.clone()))?
     };
+    verify_endpoint_baked_config_unchanged(pre_lock_job, &refreshed_job)?;
     let job = &refreshed_job;
 
     // Probe both endpoints before Startup Reconciliation so reconciliation observes dynamic
     // protocol capabilities (`supports_atomic_rename`, `case_folding`, etc.) rather than
     // unprobed constructor defaults (`docs/specs/runner.md` §8.1, issue #131).
     let (left_root, right_root) = tokio::try_join!(left.probe_root(), right.probe_root())?;
+    let local_root_anchors = (
+        local_roots.0.map(capture_local_root_anchor),
+        local_roots.1.map(capture_local_root_anchor),
+    );
     lease_monitor.verify(store, &options.emitter)?;
     if options.cancel.is_cancelled() {
         return Err(RunnerError::Cancelled);
@@ -523,7 +572,7 @@ async fn run_under_lease(
         job,
         left,
         right,
-        local_roots,
+        local_root_anchors,
         &run_id,
         run_started_ms,
         initial_audit_seq,
@@ -542,7 +591,7 @@ pub(crate) async fn execute_plan_under_lease(
     job: &JobRecord,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
-    local_roots: (Option<PathBuf>, Option<PathBuf>),
+    local_roots: (Option<LocalRootAnchor>, Option<LocalRootAnchor>),
     run_id: &str,
     run_started_ms: i64,
     initial_audit_seq: u64,
@@ -1041,12 +1090,14 @@ pub(crate) async fn execute_plan_under_lease(
             };
             protected_run_ids.insert(run_id.to_owned());
 
-            for root in [&local_roots.0, &local_roots.1].into_iter().flatten() {
+            for (root, expected_id) in [&local_roots.0, &local_roots.1].into_iter().flatten() {
                 ctx.verify_lease_held()?;
                 if options.cancel.is_cancelled() {
                     break;
                 }
                 let root_owned = root.clone();
+                let root_for_warn = root.clone();
+                let expected_id_owned = expected_id.clone();
                 let folder_name = active.folder_name.clone();
                 let retention_days = active.retention_days;
                 let protected_c = protected_run_ids.clone();
@@ -1057,6 +1108,7 @@ pub(crate) async fn execute_plan_under_lease(
                 match tokio::task::spawn_blocking(move || {
                     prune_local_version_root(
                         &root_owned,
+                        expected_id_owned.as_deref(),
                         &folder_name,
                         retention_days,
                         finish_ms,
@@ -1076,10 +1128,10 @@ pub(crate) async fn execute_plan_under_lease(
                     Ok(Err(err @ RunnerError::LeaseLost { .. })) => return Err(err),
                     Ok(Err(RunnerError::Cancelled)) => break,
                     Ok(Err(err)) => {
-                        warn!(root = %root.display(), error = %err, "version retention cleanup failed");
+                        warn!(root = %root_for_warn.display(), error = %err, "version retention cleanup failed");
                     }
                     Err(join_err) => {
-                        warn!(root = %root.display(), error = %join_err, "version retention cleanup task failed");
+                        warn!(root = %root_for_warn.display(), error = %join_err, "version retention cleanup task failed");
                     }
                 }
             }

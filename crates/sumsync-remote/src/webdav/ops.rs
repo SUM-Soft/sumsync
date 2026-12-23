@@ -43,12 +43,9 @@ const UPLOAD_QUEUE_CAPACITY: usize = 4;
 /// Standard RFC 4918 `PROPFIND` `allprop` request body.
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
 
-/// Job-scoped reserved probe suffixes for the atomic `MOVE Overwrite: T` probe (§8.3.2).
-const ATOMIC_PROBE_SRC_SUFFIX: &str = "atomprobe-src";
-const ATOMIC_PROBE_DST_SUFFIX: &str = "atomprobe-dst";
+/// Reserved probe marker payloads for the atomic `MOVE Overwrite: T` probe (§8.3.2).
 const ATOMIC_PROBE_SRC_MARKER: &[u8] = b"sumsync-atomic-src";
 const ATOMIC_PROBE_DST_MARKER: &[u8] = b"sumsync-atomic-dst";
-const ATOMIC_PROBE_BOGUS_ETAG: &str = "\"sumsync-atomic-probe-bogus\"";
 
 // ============================================================================
 // Bounded streaming reader & upload stream adapter
@@ -765,21 +762,39 @@ async fn send_delete_raw(
 }
 
 /// Dynamically probes atomic `PUT` temp + `MOVE Overwrite: T` + RFC 4918 §10.4 conditional `If:`
-/// enforcement (§8.3.2).
+/// enforcement (§8.3.2) using a per-call 16-byte CSPRNG nonce and exclusive `If-None-Match: *`
+/// creation so concurrent `probe_root()` calls never collide.
 ///
 /// Always cleans up both probe files in a finally-style cleanup step before returning.
 async fn probe_atomic_move_overwrite(endpoint: &WebDavEndpoint, op: &Operator) -> bool {
+    let mut nonce_bytes = [0u8; 16];
+    if getrandom::fill(&mut nonce_bytes).is_err() {
+        return false;
+    }
+    let mut nonce = String::with_capacity(32);
+    for b in nonce_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(nonce, "{b:02x}");
+    }
     let (Ok(src), Ok(dst)) = (
-        RelPath::new(temp_file_name(&endpoint.job8, ATOMIC_PROBE_SRC_SUFFIX)),
-        RelPath::new(temp_file_name(&endpoint.job8, ATOMIC_PROBE_DST_SUFFIX)),
+        RelPath::new(temp_file_name(
+            &endpoint.job8,
+            &format!("atomprobe-{nonce}-src"),
+        )),
+        RelPath::new(temp_file_name(
+            &endpoint.job8,
+            &format!("atomprobe-{nonce}-dst"),
+        )),
     ) else {
         return false;
     };
+    let bogus_etag = format!("\"sumsync-atomic-probe-bogus-{nonce}\"");
 
     let src_wire = src.as_str().to_owned();
     let dst_wire = dst.as_str().to_owned();
 
-    let verified = run_atomic_move_probe(endpoint, op, &src, &dst, &src_wire, &dst_wire).await;
+    let verified =
+        run_atomic_move_probe(endpoint, op, &src, &dst, &src_wire, &dst_wire, &bogus_etag).await;
 
     // Guaranteed cleanup regardless of probe outcome.
     let _ = send_delete_raw(endpoint, &src_wire, None).await;
@@ -794,6 +809,7 @@ async fn run_atomic_move_probe(
     dst_rel: &RelPath,
     src_wire: &str,
     dst_wire: &str,
+    bogus_etag: &str,
 ) -> bool {
     if send_put_bytes(
         endpoint,
@@ -801,7 +817,7 @@ async fn run_atomic_move_probe(
         src_rel,
         Bytes::from_static(ATOMIC_PROBE_SRC_MARKER),
         None,
-        None,
+        Some("*"),
     )
     .await
     .is_err()
@@ -815,7 +831,7 @@ async fn run_atomic_move_probe(
         dst_rel,
         Bytes::from_static(ATOMIC_PROBE_DST_MARKER),
         None,
-        None,
+        Some("*"),
     )
     .await
     else {
@@ -835,15 +851,8 @@ async fn run_atomic_move_probe(
     // If the server exposes a strong ETag, verify it enforces RFC 4918 §10.4 tagged-list `If:`
     // preconditions on `MOVE Overwrite: T` (bogus ETag MUST return 412).
     if dst_strong_etag.is_some() {
-        let Ok(bogus_mv) = send_move_raw(
-            endpoint,
-            src_wire,
-            dst_wire,
-            "T",
-            None,
-            Some(ATOMIC_PROBE_BOGUS_ETAG),
-        )
-        .await
+        let Ok(bogus_mv) =
+            send_move_raw(endpoint, src_wire, dst_wire, "T", None, Some(bogus_etag)).await
         else {
             return false;
         };
@@ -1226,15 +1235,25 @@ impl StorageEndpoint for WebDavEndpoint {
         ensure_parent_dirs(op, &target_wire, path).await?;
 
         let (bytes_written, stream_hash) = if caps.supports_atomic_rename {
-            // --- Atomic path: stream PUT temp (<= 256 KiB in flight) -> before_commit -> MOVE ---
+            // --- Atomic path: exclusive stream PUT temp (<= 256 KiB in flight) -> before_commit -> MOVE ---
             let (bytes_written, stream_hash, _hook_hash, _temp_etag) = match stream_put_with_hash(
-                self, &temp_wire, path, total_size, stream, None, None, None,
+                self,
+                &temp_wire,
+                path,
+                total_size,
+                stream,
+                None,
+                Some("*"),
+                None,
             )
             .await
             {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = send_delete_raw(self, &temp_wire, None).await;
+                    // Do not unlink a pre-existing temp file rejected by `If-None-Match: *` (412).
+                    if !matches!(err, StorageError::PreconditionFailed { .. }) {
+                        let _ = send_delete_raw(self, &temp_wire, None).await;
+                    }
                     return Err(err);
                 }
             };
@@ -1273,6 +1292,23 @@ impl StorageEndpoint for WebDavEndpoint {
             } else {
                 None
             };
+            // When overwriting without a strong ETag (weak/absent ETag servers cannot enforce
+            // RFC 4918 `If:` on `MOVE`), re-stat `target_wire` strictly after `before_commit`
+            // and verification before committing (**I12**).
+            if overwrite == "T"
+                && dest_if_etag.is_none()
+                && let Some(expected) = expected_target
+            {
+                let final_check: Result<(), StorageError> = async {
+                    let actual_final = stat_wire(self, path, &target_wire, false).await?;
+                    verify_expected_state(path, expected, actual_final.as_ref(), &caps)
+                }
+                .await;
+                if let Err(err) = final_check {
+                    let _ = send_delete_raw(self, &temp_wire, None).await;
+                    return Err(err);
+                }
+            }
             let mv = match send_move_raw(
                 self,
                 &temp_wire,

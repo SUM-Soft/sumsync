@@ -1940,8 +1940,8 @@ impl StateStore {
         Ok(events)
     }
 
-    /// Lists unresolved `Conflict` audit events from the most recent `sync_runs` record for
-    /// `job_id`.
+    /// Lists unresolved `Conflict` audit events from the most recent non-restore `sync_runs`
+    /// record for `job_id`.
     pub fn list_latest_run_conflicts(
         &self,
         job_id: &str,
@@ -1951,7 +1951,7 @@ impl StateStore {
             .query_row(
                 "SELECT run_id
                  FROM sync_runs
-                 WHERE job_id = ?1
+                 WHERE job_id = ?1 AND run_id NOT LIKE 'restore-%'
                  ORDER BY fencing_token DESC, started_at_ms DESC, run_id DESC
                  LIMIT 1",
                 [job_id],

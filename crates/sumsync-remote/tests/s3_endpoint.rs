@@ -1380,6 +1380,28 @@ async fn list_objects_v2_duplicate_boundary_key_and_mid_page_error() {
     );
 }
 
+#[tokio::test]
+async fn probe_root_downgrades_when_put_if_match_is_ignored() {
+    let srv = TestS3Server::start(MockS3Config {
+        bucket: "cond-bucket".to_owned(),
+        enforce_conditionals: true,
+        ..Default::default()
+    })
+    .await;
+    srv.set_ignore_put_if_match(true).await;
+
+    let ep = make_endpoint(&srv, "s3-no-if-match", "AKIA", "secret", None).await;
+    ep.probe_root().await.expect("probe_root itself succeeds");
+    assert!(
+        !ep.capabilities().supports_atomic_rename,
+        "probe_root must downgrade supports_atomic_rename when PutObject If-Match is ignored"
+    );
+    assert!(
+        srv.list_keys().await.is_empty(),
+        "conditional probe key must be cleaned up"
+    );
+}
+
 proptest::proptest! {
     #[test]
     fn prop_s3_multipart_part_size_stays_within_10000_parts(size in 0u64..=(5u64 * 1024 * 1024 * 1024 * 1024)) {

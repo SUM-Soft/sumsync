@@ -512,8 +512,11 @@ impl StorageEndpoint for SftpEndpoint {
             };
 
             let handle = dir.handle;
-            // Collect raw sibling names for this directory.
+            // Collect raw sibling names (and whether `readdir` reported them as directories so a
+            // directory vanishing between `readdir` and `lstat` fails closed — **I10**).
             let mut raw_names: Vec<String> = Vec::new();
+            let mut readdir_dirs: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut collect_err = None;
             let mut root_denied = None;
             let mut dir_denied = false;
@@ -528,6 +531,9 @@ impl StorageEndpoint for SftpEndpoint {
                         }
                         for file in packet.files {
                             if file.filename != "." && file.filename != ".." {
+                                if file.attrs.file_type().is_dir() {
+                                    readdir_dirs.insert(file.filename.clone());
+                                }
                                 raw_names.push(file.filename);
                             }
                         }
@@ -638,8 +644,14 @@ impl StorageEndpoint for SftpEndpoint {
                 };
                 self.record_raw_rel(&child_rel, &child_raw_rel);
 
+                let was_dir = readdir_dirs.contains(raw_name);
                 let child_remote = self.remote_path(&child_rel);
                 let Some(entry) = lstat_entry(&mut guard, &child_rel, &child_remote).await? else {
+                    if was_dir {
+                        return Err(StorageError::Transient(format!(
+                            "directory '{child_rel}' vanished between readdir and lstat during scan"
+                        )));
+                    }
                     continue;
                 };
 
@@ -1178,7 +1190,11 @@ impl StorageEndpoint for SftpEndpoint {
                 }
             };
 
-            // ---- Phase 6: final precondition re-check (TOCTOU) + commit. ----
+            // ---- Phase 6: final ancestor containment + precondition re-check (TOCTOU) + commit. ----
+            // Re-verify ancestor containment right before commit in case an ancestor directory
+            // was swapped to a symlink escaping the sync root during upload or `PreCommitHook`
+            // (Invariant I12).
+            verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
             let existing_final = lstat_entry(&mut guard, path, &target_remote).await?;
             if let Some(ref entry) = existing_final
                 && entry.kind == EntryKind::Directory
@@ -1244,8 +1260,14 @@ impl StorageEndpoint for SftpEndpoint {
             Ok(receipt) => Ok(receipt),
             Err(err) => {
                 // Best-effort temp cleanup on EVERY error path after temp creation (skipped when
-                // the session is already broken to avoid hanging on another timeout).
-                if !guard.is_broken() {
+                // the session is already broken to avoid hanging on another timeout, and only
+                // after re-verifying ancestor containment so a swapped symlink ancestor cannot
+                // unlink outside the sync root — Invariant I12).
+                if !guard.is_broken()
+                    && verify_ancestors_no_symlink_and_contained(&mut guard, self, path)
+                        .await
+                        .is_ok()
+                {
                     let _ = guard
                         .call(|s| Box::pin(s.remove(temp_remote.clone())))
                         .await;

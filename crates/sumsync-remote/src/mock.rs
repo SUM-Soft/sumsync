@@ -91,6 +91,9 @@ pub struct MockFaults {
     fail_readdir_on_nth_call: AtomicUsize,
     /// Ordinal counter for `readdir` calls.
     readdir_ordinal: AtomicUsize,
+    /// Optional path suffix whose next `lstat` returns `StatusCode::NoSuchFile` (simulating an
+    /// entry vanishing between `readdir` and `lstat`, issue #143).
+    hide_lstat_suffix_once: std::sync::Mutex<Option<String>>,
 }
 
 impl MockFaults {
@@ -128,6 +131,26 @@ impl MockFaults {
 
     fn take_drop_next_transport_op(&self) -> bool {
         self.drop_next_transport_op.swap(false, Ordering::SeqCst)
+    }
+
+    /// Arms a one-shot `NoSuchFile` response on the next `lstat` whose path ends with `suffix`.
+    pub fn arm_hide_lstat_suffix_once(&self, suffix: &str) {
+        if let Ok(mut slot) = self.hide_lstat_suffix_once.lock() {
+            *slot = Some(suffix.to_owned());
+        }
+    }
+
+    fn take_hide_lstat_match(&self, path: &str) -> bool {
+        let Ok(mut slot) = self.hide_lstat_suffix_once.lock() else {
+            return false;
+        };
+        if let Some(ref suffix) = *slot
+            && path.ends_with(suffix.as_str())
+        {
+            *slot = None;
+            return true;
+        }
+        false
     }
 
     /// Arms a `readdir` failure on the `n`th `readdir` call after arming (1-based).
@@ -1157,6 +1180,9 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if self.shared.faults.take_hide_lstat_match(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
         let local = self.translate(&path);
         let meta = fs::symlink_metadata(&local).map_err(|err| map_io_to_status(&err))?;
         let is_symlink = local

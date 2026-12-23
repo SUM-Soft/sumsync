@@ -166,12 +166,13 @@ fn synthetic_dir_entry(path: &RelPath) -> FileEntry {
     }
 }
 
-/// Probes S3 conditional `PutObject If-None-Match: *` and `DeleteObject If-Match` enforcement
-/// using a CSPRNG nonce-scoped `.sumsync.tmp.<job8>.condprobe-<nonce>` key with guaranteed
-/// cleanup (`docs/specs/remote.md` §8.3.2, §8.4.3).
+/// Probes S3 conditional `PutObject If-None-Match: *`, `PutObject If-Match`, and
+/// `DeleteObject If-Match` enforcement using a CSPRNG nonce-scoped
+/// `.sumsync.tmp.<job8>.condprobe-<nonce>` key with guaranteed cleanup
+/// (`docs/specs/remote.md` §8.3.2, §8.4.3).
 ///
-/// Returns `true` ONLY when BOTH conditional overwrite rejection (`412`/`409`) AND conditional
-/// delete rejection (`412`/`409`) are enforced by the server. Never fails `probe_root()`.
+/// Returns `true` ONLY when ALL THREE conditional rejections (`412`/`409`) are enforced by the
+/// server. Never fails `probe_root()`.
 async fn probe_s3_conditionals(endpoint: &S3Endpoint, op: &Operator) -> bool {
     let mut nonce_bytes = [0u8; 16];
     if getrandom::fill(&mut nonce_bytes).is_err() {
@@ -196,6 +197,8 @@ async fn probe_s3_conditionals(endpoint: &S3Endpoint, op: &Operator) -> bool {
     )
     .await;
     if put1_res.is_err() {
+        // Best-effort cleanup if `put1` committed server-side before a transient error/timeout.
+        let _ = with_s3_http_context(S3HttpRequestOverrides::default(), op.delete(&wire)).await;
         return false;
     }
     let mut latest_etag = strong_if_match_value(put1_cap.last_etag.as_deref());
@@ -207,7 +210,7 @@ async fn probe_s3_conditionals(endpoint: &S3Endpoint, op: &Operator) -> bool {
             .if_not_exists(true),
     )
     .await;
-    let put_enforced = match put2_res {
+    let put_inm_enforced = match put2_res {
         Ok(_) => {
             // Server ignored `If-None-Match: *` and clobbered the probe object.
             if let Some(new_etag) = strong_if_match_value(put2_cap.last_etag.as_deref()) {
@@ -216,6 +219,24 @@ async fn probe_s3_conditionals(endpoint: &S3Endpoint, op: &Operator) -> bool {
             false
         }
         Err(_) => matches!(put2_cap.last_status, Some(409 | 412)),
+    };
+
+    // Step 1b: verify `PutObject If-Match: <bogus>` rejects overwriting the existing probe key.
+    let (put3_res, put3_cap) = with_s3_http_context(
+        S3HttpRequestOverrides::default(),
+        op.write_with(&wire, Bytes::from_static(b"sumsync-condprobe-v3"))
+            .if_match(&bogus_etag),
+    )
+    .await;
+    let put_if_match_enforced = match put3_res {
+        Ok(_) => {
+            // Server ignored `PutObject If-Match` and clobbered the probe object.
+            if let Some(new_etag) = strong_if_match_value(put3_cap.last_etag.as_deref()) {
+                latest_etag = Some(new_etag);
+            }
+            false
+        }
+        Err(_) => matches!(put3_cap.last_status, Some(409 | 412)),
     };
 
     // Step 2: verify `DeleteObject If-Match: <bogus>` rejects deleting the probe key.
@@ -250,7 +271,7 @@ async fn probe_s3_conditionals(endpoint: &S3Endpoint, op: &Operator) -> bool {
         .await;
     }
 
-    put_enforced && delete_enforced
+    put_inm_enforced && put_if_match_enforced && delete_enforced
 }
 
 /// Checks exact object key, explicit 0-byte `dir/` marker, and virtual prefix existence.
