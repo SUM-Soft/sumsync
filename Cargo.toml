@@ -38,7 +38,7 @@ opendal = { version = "0.57", default-features = false, features = ["reqwest-rus
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "json"] }
 rpassword = "7.5"
-rusqlite = { version = "0.40", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 russh = { version = "0.66", default-features = false, features = [
     "ring",
