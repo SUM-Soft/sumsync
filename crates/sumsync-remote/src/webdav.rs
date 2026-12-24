@@ -25,7 +25,7 @@
 //!   `PermissionDenied`, unreachable/missing root -> `RootUnavailable`, `500`/`502`/`504`/network
 //!   errors -> `Transient`, `400`/`405`/`413` -> `Permanent`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -104,7 +104,7 @@ impl fmt::Debug for WebDavEndpointConfig {
     }
 }
 
-/// Dynamic runtime state mutated by `probe_root()` and `scan()`.
+/// Dynamic runtime state mutated by `probe_root()`, `scan()`, and directory operations.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeState {
     pub capabilities: EndpointCapabilities,
@@ -112,6 +112,12 @@ pub(crate) struct RuntimeState {
     /// Sparse NFC `RelPath` -> raw on-wire relative path overrides for entries whose server name
     /// differs from its NFC form (§8.3.3).
     pub raw_rel: HashMap<RelPath, String>,
+    /// Normalized directory wire paths (e.g. `"a/b/"`, never `"/"`) known to exist on the server
+    /// from `create_dir_all`, `ensure_parent_dirs`, or `scan_with_options`.
+    pub ensured_dirs: HashSet<String>,
+    /// `true` once `probe_root()` verifies the server strictly rejects `PUT If-None-Match: *`
+    /// onto an existing resource with HTTP `412 Precondition Failed`.
+    pub supports_if_none_match: bool,
 }
 
 /// Pure-Rust WebDAV [`sumsync_storage::StorageEndpoint`] over `opendal 0.57` + `rustls` (`ring`).
@@ -190,6 +196,8 @@ impl WebDavEndpoint {
                 capabilities: EndpointCapabilities::non_atomic_webdav(),
                 root_fingerprint: None,
                 raw_rel: HashMap::new(),
+                ensured_dirs: HashSet::new(),
+                supports_if_none_match: false,
             }),
         })
     }
@@ -475,6 +483,38 @@ impl WebDavEndpoint {
             .retain(|k, _| k != path && !k.as_str().starts_with(&prefix));
     }
 
+    pub(crate) fn is_dir_ensured(&self, dir_wire: &str) -> bool {
+        let norm = normalize_dir_cache_key(dir_wire);
+        if norm == "/" {
+            return true;
+        }
+        self.read_state().ensured_dirs.contains(&norm)
+    }
+
+    pub(crate) fn mark_dir_ensured(&self, dir_wire: &str) {
+        let mut st = self.write_state();
+        insert_dir_with_ancestors(&mut st.ensured_dirs, dir_wire);
+    }
+
+    pub(crate) fn invalidate_dir_cache(&self, dir_wire: &str) {
+        let norm = normalize_dir_cache_key(dir_wire);
+        if norm == "/" {
+            self.write_state().ensured_dirs.clear();
+            return;
+        }
+        self.write_state()
+            .ensured_dirs
+            .retain(|cached| cached != &norm && !cached.starts_with(&norm));
+    }
+
+    pub(crate) fn supports_if_none_match(&self) -> bool {
+        self.read_state().supports_if_none_match
+    }
+
+    pub(crate) fn set_supports_if_none_match(&self, supported: bool) {
+        self.write_state().supports_if_none_match = supported;
+    }
+
     pub(crate) fn set_case_folding(&self, mode: CaseFoldingMode) {
         let mut st = self.write_state();
         st.capabilities.case_folding = mode;
@@ -563,8 +603,35 @@ pub fn strong_if_match_value(etag: Option<&str>) -> Option<String> {
 
 /// Compares two `ETag`s for equality (exact trimmed match; weak `ETag`s are compared verbatim for
 /// `ExpectedEntryState` / baseline fast-path checks, never as content hashes).
-fn etags_match(expected: &str, actual: &str) -> bool {
+pub(crate) fn etags_match(expected: &str, actual: &str) -> bool {
     expected.trim() == actual.trim()
+}
+
+/// Normalizes a relative directory wire path for `RuntimeState::ensured_dirs` (e.g. `"a/b/"`,
+/// never leading `/`, or `"/"` for the root collection).
+pub(crate) fn normalize_dir_cache_key(dir_wire: &str) -> String {
+    let trimmed = dir_wire.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+/// Inserts `dir_wire` and all of its non-root ancestor directories into `cache`.
+pub(crate) fn insert_dir_with_ancestors(cache: &mut HashSet<String>, dir_wire: &str) {
+    let norm = normalize_dir_cache_key(dir_wire);
+    if norm == "/" {
+        return;
+    }
+    let mut cursor = norm.trim_end_matches('/');
+    loop {
+        cache.insert(format!("{cursor}/"));
+        match cursor.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => cursor = parent,
+            _ => break,
+        }
+    }
 }
 
 // ============================================================================
