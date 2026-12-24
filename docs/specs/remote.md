@@ -207,7 +207,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 
 ### 8.4.2 WebDAV (`sumsync-remote::webdav` — `opendal 0.57` `services-webdav` + `rustls` `ring`)
 
-- **TLS & Transport:** Uses `opendal` `reqwest-rustls-no-provider-tls` with `rustls` `ring` provider. Rejects plain `http://` unless host is loopback (`127.0.0.1` / `localhost` / `::1`) or `allow_insecure_http = true` was explicitly configured.
+- **TLS, Timeouts & Transport:** Uses `opendal` `reqwest-rustls-no-provider-tls` with `rustls` `ring` provider. Rejects plain `http://` unless host is loopback (`127.0.0.1` / `localhost` / `::1`) or `allow_insecure_http = true` was explicitly configured. Both the `opendal` HTTP client (`WebDavHttpFetch`) and the streaming `reqwest` client (`stream_client()`) configure explicit `connect_timeout` (`15s`, `DEFAULT_CONNECT_TIMEOUT_MS`) and per-read idle `read_timeout` (`60s`, `DEFAULT_HTTP_READ_TIMEOUT_MS` — **NOT** whole-request `.timeout()`, so slow actively flowing transfers never abort prematurely), overridable via `with_connect_timeout` / `with_read_timeout`. `stream_client()` enforces `redirect::Policy::none()` to prevent credential forwarding across redirects. Transport/body timeouts map to `StorageError::Transient` (or `StorageError::RootUnavailable` when `probe_root()` fails to connect/probe) with actionable messages and zero URL/credential leakage (§8.3.5).
 - **Capabilities:**
   - Starts from `EndpointCapabilities::non_atomic_webdav()` (`CaseFoldingMode::UnicodeFull`, `supports_atomic_rename = false`, `preserves_mtime = false`, `supports_server_side_move = true`, `supports_dir_move = true`, `supports_symlinks = false`, `mtime_granularity_ms = 1_000`, `preferred_hash = None`, `supported_hashes = []`).
   - `probe_root()` dynamically probes:
@@ -227,6 +227,7 @@ Every backend in `sumsync-remote` MUST satisfy all contracts below so invariants
 
 ### 8.4.3 S3 (`sumsync-remote::s3` — `opendal 0.57` `services-s3` + `rustls` `ring`)
 
+- **TLS, Timeouts & Transport:** Both `S3HttpFetch` (backing `opendal` `services-s3`) and the reused `CopyObject` `reqwest::Client` configure explicit `connect_timeout` (`15s`, `DEFAULT_CONNECT_TIMEOUT_MS`) and per-read idle `read_timeout` (`60s`, `DEFAULT_HTTP_READ_TIMEOUT_MS` — **NOT** whole-request `.timeout()`, so slow actively flowing transfers never abort prematurely), overridable via `with_connect_timeout` / `with_read_timeout`. The `CopyObject` client enforces `redirect::Policy::none()` (avoiding redirecting a SigV4-signed `Host` request). Transport/body timeouts map to `StorageError::Transient` (or `StorageError::RootUnavailable` when `probe_root()` fails to connect/probe) with actionable messages and zero URL/credential leakage (§8.3.5).
 - **Object-Store Capability Profile (`EndpointCapabilities::s3_object_store()`):**
   - `case_folding = CaseFoldingMode::None`
   - `supports_case_only_rename = true`

@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -26,10 +27,10 @@ use http::header::{HeaderValue, IF_MATCH, RETRY_AFTER};
 use http::{Request, Response};
 use opendal::Buffer;
 use opendal::raw::oio::Read as _;
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::raw::{HttpBody, HttpFetch};
 
 use super::list_guard::{extract_complete_multipart_etag, validate_list_v2_page};
-use crate::webdav::{ensure_rustls_ring_provider, parse_retry_after_secs};
+use crate::webdav::parse_retry_after_secs;
 
 /// Maximum `ListObjectsV2` single-page XML body inspected in memory (`32 MiB`).
 const MAX_LIST_PAGE_XML_BYTES: usize = 32 * 1024 * 1024;
@@ -151,18 +152,19 @@ fn percent_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `opendal::raw::HttpFetch` adapter wrapping `opendal`'s default `reqwest` + `rustls` client.
+/// `opendal::raw::HttpFetch` adapter wrapping a timeout-configured `reqwest 0.12` + `rustls`
+/// (`ring`) client.
 #[derive(Clone)]
 pub(crate) struct S3HttpFetch {
-    inner: HttpClient,
+    inner: crate::common::TimeoutHttpFetch,
 }
 
 impl S3HttpFetch {
-    /// Creates a new adapter after ensuring the `rustls` `ring` provider is initialized.
-    pub(crate) fn new() -> opendal::Result<Self> {
-        ensure_rustls_ring_provider();
+    /// Creates a new adapter with explicit `connect_timeout` and per-read idle `read_timeout`
+    /// after ensuring the `rustls` `ring` provider is initialized.
+    pub(crate) fn new(connect_timeout: Duration, read_timeout: Duration) -> opendal::Result<Self> {
         Ok(Self {
-            inner: HttpClient::new()?,
+            inner: crate::common::TimeoutHttpFetch::new(connect_timeout, read_timeout, true)?,
         })
     }
 }

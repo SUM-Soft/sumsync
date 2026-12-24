@@ -73,10 +73,14 @@ impl CaseProbeOps for WebDavEndpoint {
             req = req.header(reqwest::header::IF_MATCH, etag);
         }
 
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|err| StorageError::Transient(format!("probe GET '{wire}' failed: {err}")))?;
+        let mut resp = req.send().await.map_err(|err| {
+            StorageError::Transient(crate::common::format_http_transport_error(
+                err,
+                &format!("probe GET '{wire}'"),
+                self.connect_timeout,
+                self.read_timeout,
+            ))
+        })?;
         let status = resp.status().as_u16();
         if !matches!(status, 200 | 206) {
             let retry_after = resp
@@ -95,11 +99,14 @@ impl CaseProbeOps for WebDavEndpoint {
 
         let limit = usize::try_from(CASE_PROBE_MAX_BYTES).unwrap_or(usize::MAX);
         let mut out = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| StorageError::Transient(format!("probe GET '{wire}' failed: {err}")))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            StorageError::Transient(crate::common::format_http_transport_error(
+                err,
+                &format!("probe GET '{wire}'"),
+                self.connect_timeout,
+                self.read_timeout,
+            ))
+        })? {
             if out.len().saturating_add(chunk.len()) > limit {
                 return Err(StorageError::Permanent(format!(
                     "probe file '{path}' exceeds the {CASE_PROBE_MAX_BYTES}-byte probe budget"

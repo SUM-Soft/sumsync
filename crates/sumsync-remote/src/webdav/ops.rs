@@ -31,7 +31,10 @@ use super::{
     WEBDAV_STREAM_BUFFER_BYTES, WebDavEndpoint, map_webdav_error, map_webdav_http_status,
     parse_retry_after_secs, strong_if_match_value, verify_expected_state,
 };
-use crate::common::{is_system_scan_entry, normalize_sibling_names, probe_case_sensitivity};
+use crate::common::{
+    format_http_transport_error, is_system_scan_entry, normalize_sibling_names,
+    probe_case_sensitivity,
+};
 
 /// Bounded streaming chunk size (`64 KiB`).
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -195,7 +198,12 @@ async fn send_propfind_raw(
     }
 
     let resp = req.send().await.map_err(|err| {
-        let msg = format!("PROPFIND '{wire_path}' failed: {err}");
+        let msg = format_http_transport_error(
+            err,
+            &format!("PROPFIND '{wire_path}'"),
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
+        );
         if is_root_op {
             StorageError::RootUnavailable(msg)
         } else {
@@ -224,7 +232,17 @@ async fn send_propfind_raw(
         )));
     }
     let body = resp.bytes().await.map_err(|err| {
-        StorageError::Transient(format!("error reading PROPFIND '{wire_path}' body: {err}"))
+        let msg = format_http_transport_error(
+            err,
+            &format!("reading PROPFIND '{wire_path}' body"),
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
+        );
+        if is_root_op {
+            StorageError::RootUnavailable(msg)
+        } else {
+            StorageError::Transient(msg)
+        }
     })?;
     let entries = parse_multistatus(&body).map_err(|err| {
         StorageError::Transient(format!(
@@ -389,7 +407,12 @@ async fn send_move_raw(
     }
 
     let resp = req.send().await.map_err(|err| {
-        StorageError::Transient(format!("MOVE '{from_wire}' -> '{to_wire}' failed: {err}"))
+        StorageError::Transient(format_http_transport_error(
+            err,
+            &format!("MOVE '{from_wire}' -> '{to_wire}'"),
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
+        ))
     })?;
     Ok(MoveRawResponse {
         status: resp.status().as_u16(),
@@ -475,10 +498,14 @@ async fn stream_put_with_hash(
         } else {
             None
         };
-        let resp =
-            req.body(Bytes::new()).send().await.map_err(|err| {
-                StorageError::Transient(format!("PUT '{wire_path}' failed: {err}"))
-            })?;
+        let resp = req.body(Bytes::new()).send().await.map_err(|err| {
+            StorageError::Transient(format_http_transport_error(
+                err,
+                &format!("PUT '{wire_path}'"),
+                endpoint.connect_timeout,
+                endpoint.read_timeout,
+            ))
+        })?;
         let status = resp.status().as_u16();
         check_dav_2xx_status(
             "PUT",
@@ -624,8 +651,11 @@ async fn stream_put_with_hash(
                 .map(str::to_owned);
             Ok((bytes_written, hash, hook_hash, etag))
         }
-        Err(err) => Err(StorageError::Transient(format!(
-            "PUT '{wire_path}' failed: {err}"
+        Err(err) => Err(StorageError::Transient(format_http_transport_error(
+            err,
+            &format!("PUT '{wire_path}'"),
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
         ))),
     }
 }
@@ -708,11 +738,14 @@ async fn send_put_bytes(
         req = req.header(reqwest::header::IF_NONE_MATCH, inm);
     }
 
-    let resp = req
-        .body(payload)
-        .send()
-        .await
-        .map_err(|err| StorageError::Transient(format!("PUT '{wire_path}' failed: {err}")))?;
+    let resp = req.body(payload).send().await.map_err(|err| {
+        StorageError::Transient(format_http_transport_error(
+            err,
+            &format!("PUT '{wire_path}'"),
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
+        ))
+    })?;
     let status = resp.status().as_u16();
     check_dav_2xx_status(
         "PUT",
@@ -751,10 +784,14 @@ async fn send_delete_raw(
     if let Some(etag) = if_match {
         req = req.header(reqwest::header::IF_MATCH, etag);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|err| StorageError::Transient(format!("DELETE '{wire_path}' failed: {err}")))?;
+    let resp = req.send().await.map_err(|err| {
+        StorageError::Transient(format_http_transport_error(
+            err,
+            &format!("DELETE '{wire_path}'"),
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
+        ))
+    })?;
     Ok(DeleteRawResponse {
         status: resp.status().as_u16(),
         retry_after_secs: retry_after_from_reqwest(&resp),

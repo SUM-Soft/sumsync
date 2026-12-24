@@ -19,11 +19,12 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
 use http::{Request, Response};
 use opendal::Buffer;
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::raw::{HttpBody, HttpFetch};
 
 static HEADER_OVERWRITE: HeaderName = HeaderName::from_static("overwrite");
 static HEADER_IF: HeaderName = HeaderName::from_static("if");
@@ -116,18 +117,19 @@ pub(crate) fn ensure_rustls_ring_provider() {
     });
 }
 
-/// `opendal::raw::HttpFetch` adapter wrapping `opendal`'s default `reqwest` + `rustls` client.
+/// `opendal::raw::HttpFetch` adapter wrapping a timeout-configured `reqwest 0.12` + `rustls`
+/// (`ring`) client.
 #[derive(Clone)]
 pub(crate) struct WebDavHttpFetch {
-    inner: HttpClient,
+    inner: crate::common::TimeoutHttpFetch,
 }
 
 impl WebDavHttpFetch {
-    /// Creates a new adapter after ensuring the `rustls` `ring` provider is initialized.
-    pub(crate) fn new() -> opendal::Result<Self> {
-        ensure_rustls_ring_provider();
+    /// Creates a new adapter with explicit `connect_timeout` and per-read idle `read_timeout`
+    /// after ensuring the `rustls` `ring` provider is initialized.
+    pub(crate) fn new(connect_timeout: Duration, read_timeout: Duration) -> opendal::Result<Self> {
         Ok(Self {
-            inner: HttpClient::new()?,
+            inner: crate::common::TimeoutHttpFetch::new(connect_timeout, read_timeout, true)?,
         })
     }
 }

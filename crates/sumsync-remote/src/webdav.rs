@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use base64::Engine as _;
 use opendal::Operator;
@@ -41,7 +42,8 @@ use sumsync_model::{
 use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::common::{
-    RemoteFailureKind, RemoteProtocol, RemoteSecretField, classify_remote_failure,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HTTP_READ_TIMEOUT_MS, RemoteFailureKind, RemoteProtocol,
+    RemoteSecretField, build_http_client, classify_remote_failure, extract_opendal_transport_error,
     remote_secret_key, validate_remote_base_path, validate_remote_endpoint_url,
 };
 
@@ -120,6 +122,8 @@ pub struct WebDavEndpoint {
     pub(crate) job8: String,
     pub(crate) version_folder: String,
     pub(crate) max_concurrency: usize,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) read_timeout: Duration,
     pub(crate) normalized_root: String,
     pub(crate) operator: tokio::sync::OnceCell<Operator>,
     pub(crate) stream_client: tokio::sync::OnceCell<reqwest::Client>,
@@ -135,6 +139,8 @@ impl fmt::Debug for WebDavEndpoint {
             .field("job_id", &self.job_id)
             .field("version_folder", &self.version_folder)
             .field("max_concurrency", &self.max_concurrency)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
             .field("normalized_root", &self.normalized_root)
             .field("capabilities", &caps)
             .finish_non_exhaustive()
@@ -173,6 +179,8 @@ impl WebDavEndpoint {
             job8,
             version_folder: sumsync_model::policy::DEFAULT_VERSIONS_FOLDER.to_owned(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
+            read_timeout: Duration::from_millis(DEFAULT_HTTP_READ_TIMEOUT_MS),
             normalized_root,
             operator: tokio::sync::OnceCell::new(),
             stream_client: tokio::sync::OnceCell::new(),
@@ -197,6 +205,24 @@ impl WebDavEndpoint {
     #[must_use]
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Overrides the HTTP TCP/TLS connect timeout (default: `15s`).
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Overrides the per-read idle socket timeout for HTTP requests and streaming transfers
+    /// (default: `60s`).
+    ///
+    /// Uses `reqwest`'s idle `read_timeout` — NOT a whole-request timeout — so slow, actively
+    /// flowing transfers are never aborted while bytes continue to arrive.
+    #[must_use]
+    pub const fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
         self
     }
 
@@ -265,11 +291,14 @@ impl WebDavEndpoint {
                     builder = builder.username(username).password(password.expose_secret());
                 }
 
-                let fetch = WebDavHttpFetch::new().map_err(|err| {
-                    StorageError::Transient(format!(
-                        "failed to initialize pure-Rust HTTP/TLS client for WebDAV: {err}"
-                    ))
-                })?;
+                let fetch =
+                    WebDavHttpFetch::new(self.connect_timeout, self.read_timeout).map_err(
+                        |err| {
+                            StorageError::Transient(format!(
+                                "failed to initialize pure-Rust HTTP/TLS client for WebDAV: {err}"
+                            ))
+                        },
+                    )?;
                 let op = Operator::new(builder)
                     .map_err(|err| StorageError::Permanent(format!("invalid WebDAV config: {err}")))?
                     .layer(HttpClientLayer::new(HttpClient::with(fetch)))
@@ -284,15 +313,15 @@ impl WebDavEndpoint {
     pub(crate) async fn stream_client(&self) -> Result<&reqwest::Client, StorageError> {
         self.stream_client
             .get_or_try_init(|| async {
-                ensure_rustls_ring_provider();
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|err| {
-                        StorageError::Transient(format!(
-                            "failed to initialize streaming HTTP/TLS client for WebDAV: {err}"
-                        ))
-                    })
+                // Enforce `redirect::Policy::none()` to prevent credential forwarding across
+                // redirects, with explicit connect_timeout and idle read_timeout (NOT whole-request
+                // timeout) so slow streaming transfers succeed while stalled connections time out.
+                build_http_client(self.connect_timeout, self.read_timeout, false).map_err(|err| {
+                    StorageError::Transient(format!(
+                        "failed to initialize streaming HTTP/TLS client for WebDAV: {}",
+                        err.without_url()
+                    ))
+                })
             })
             .await
     }
@@ -582,7 +611,8 @@ pub(crate) fn map_webdav_error(
     path: Option<&RelPath>,
     is_root_op: bool,
 ) -> StorageError {
-    let detail = err.to_string();
+    let detail =
+        extract_opendal_transport_error(err, None, None).unwrap_or_else(|| err.to_string());
 
     if let Some(status) = captured.last_status
         && status >= 400
