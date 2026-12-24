@@ -301,3 +301,24 @@ async fn webdav_non_atomic_large_stream_aborts_before_commit_on_hook_rejection()
         "aborted non-atomic PUT must NOT commit target on server"
     );
 }
+
+#[test]
+fn smb_streaming_constants_stay_within_per_worker_budget() {
+    use sumsync_remote::smb::{
+        SMB_MAX_STREAM_CHUNK_SIZE, SMB_MIN_STREAM_CHUNK_SIZE, SMB_READER_CAPACITY,
+    };
+
+    const {
+        assert!(SMB_MIN_STREAM_CHUNK_SIZE == 64 * 1024);
+        assert!(SMB_MAX_STREAM_CHUNK_SIZE <= 1024 * 1024);
+        assert!(SMB_MAX_STREAM_CHUNK_SIZE >= SMB_MIN_STREAM_CHUNK_SIZE);
+        assert!(SMB_READER_CAPACITY >= 1);
+        assert!(SMB_READER_CAPACITY * SMB_MAX_STREAM_CHUNK_SIZE <= 8 * 1024 * 1024);
+        assert!(
+            (SMB_READER_CAPACITY + 2) * SMB_MAX_STREAM_CHUNK_SIZE <= PER_WORKER_CHUNK_BUDGET_BYTES
+        );
+    }
+    assert_eq!(SMB_MIN_STREAM_CHUNK_SIZE, 64 * 1024);
+    assert_eq!(SMB_MAX_STREAM_CHUNK_SIZE, 1024 * 1024);
+    assert_eq!(SMB_READER_CAPACITY, 4);
+}

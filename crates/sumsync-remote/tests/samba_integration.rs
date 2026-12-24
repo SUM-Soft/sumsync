@@ -224,6 +224,55 @@ async fn real_samba_probe_atomic_replace_and_crud() {
     rd.read_to_end(&mut got).await.expect("read_to_end");
     assert_eq!(got, v2);
 
+    // Multi-chunk (> 2 MiB + odd tail) transfer exercising negotiated chunk sizing across
+    // `write_temp_exclusive`, `compute_file_hash` (`VerifyReadBack`), and `read_stream`.
+    let big_file = rel("sumsync-it-dir/multichunk.bin");
+    let big_size: usize = 2 * 1024 * 1024 + 13_337;
+    let big_payload: Vec<u8> = (0..big_size)
+        .map(|i| u8::try_from((i * 31 + 11) & 0xff).expect("masked"))
+        .collect();
+    let big_hash = compute_bytes_hash(&big_payload, HashAlgorithm::Blake3);
+    let big_expected = big_hash.clone();
+    let big_receipt = ep
+        .write_stream(
+            "it-op-big",
+            &big_file,
+            big_payload.len() as u64,
+            1_700_020_000,
+            reader_of(&big_payload),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(big_expected),
+        )
+        .await
+        .expect("multi-chunk write_stream with VerifyReadBack");
+    assert_eq!(big_receipt.bytes_written, big_payload.len() as u64);
+    assert_eq!(big_receipt.verified_hash, Some(big_hash.clone()));
+    let mut big_rd = ep
+        .read_stream(&big_file, 0)
+        .await
+        .expect("multi-chunk read_stream");
+    let mut big_got = Vec::new();
+    big_rd
+        .read_to_end(&mut big_got)
+        .await
+        .expect("multi-chunk read_to_end");
+    assert_eq!(big_got, big_payload);
+    assert_eq!(
+        ep.compute_hash(&big_file, HashAlgorithm::Blake3)
+            .await
+            .expect("multi-chunk compute_hash"),
+        big_hash
+    );
+    ep.delete_entry_if_unchanged(
+        &big_file,
+        &ExpectedEntryState::from_entry(&big_receipt.entry),
+    )
+    .await
+    .expect("delete multi-chunk file");
+
     let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan") else {
         panic!("expected full scan");
     };
