@@ -89,6 +89,10 @@ struct Inner {
     nodes: BTreeMap<String, Node>,
     /// Total number of `rename` calls observed (for assertions).
     rename_calls: usize,
+    /// Total number of `stat` calls observed (for RPC-counting assertions).
+    stat_calls: usize,
+    /// Total number of `list_dir` calls observed (for RPC-counting assertions).
+    list_dir_calls: usize,
     /// Total number of `TargetLocked` retries triggered.
     sharing_violation_hits: usize,
     /// Total number of `MockSmbFactory::connect` calls observed.
@@ -180,6 +184,8 @@ impl MockSmbBackend {
                 config,
                 nodes: BTreeMap::new(),
                 rename_calls: 0,
+                stat_calls: 0,
+                list_dir_calls: 0,
                 sharing_violation_hits: 0,
                 connect_calls: 0,
                 transient_connect_failures: 0,
@@ -345,6 +351,26 @@ impl MockSmbBackend {
         self.lock().rename_calls
     }
 
+    /// Returns the count of `stat` calls observed.
+    #[must_use]
+    pub fn stat_calls(&self) -> usize {
+        self.lock().stat_calls
+    }
+
+    /// Returns the count of `list_dir` calls observed.
+    #[must_use]
+    pub fn list_dir_calls(&self) -> usize {
+        self.lock().list_dir_calls
+    }
+
+    /// Resets the `stat`, `list_dir`, and `rename` RPC counters.
+    pub fn reset_rpc_counters(&self) {
+        let mut inner = self.lock();
+        inner.stat_calls = 0;
+        inner.list_dir_calls = 0;
+        inner.rename_calls = 0;
+    }
+
     /// Returns the count of factory `connect()` calls observed.
     #[must_use]
     pub fn connect_calls(&self) -> usize {
@@ -471,6 +497,7 @@ impl SmbSessionOps for MockSmbBackend {
         _logical_path: Option<&RelPath>,
     ) -> Result<Option<SmbMeta>, StorageError> {
         let mut inner = self.lock();
+        inner.stat_calls += 1;
         if !inner.config.share_available {
             return Err(StorageError::RootUnavailable(
                 "share unavailable".to_owned(),
@@ -512,6 +539,7 @@ impl SmbSessionOps for MockSmbBackend {
 
     async fn list_dir(&self, dir_path: &str) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
         let mut inner = self.lock();
+        inner.list_dir_calls += 1;
         if !inner.config.share_available {
             return Err(StorageError::RootUnavailable(
                 "share unavailable".to_owned(),

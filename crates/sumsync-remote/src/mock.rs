@@ -255,6 +255,10 @@ struct ServerShared {
     reads: AtomicUsize,
     /// Observability: total `WRITE` requests served.
     writes: AtomicUsize,
+    /// Observability: total `OPENDIR` requests served.
+    opendirs: AtomicUsize,
+    /// Observability: total `READDIR` requests served.
+    readdirs: AtomicUsize,
 }
 
 impl ServerShared {
@@ -276,6 +280,8 @@ impl ServerShared {
             faults: MockFaults::default(),
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
+            opendirs: AtomicUsize::new(0),
+            readdirs: AtomicUsize::new(0),
         }
     }
 
@@ -700,6 +706,24 @@ impl TestSftpServer {
     #[must_use]
     pub fn write_count(&self) -> usize {
         self.shared.writes.load(Ordering::SeqCst)
+    }
+
+    /// Total `OPENDIR` requests served so far.
+    #[must_use]
+    pub fn opendir_count(&self) -> usize {
+        self.shared.opendirs.load(Ordering::SeqCst)
+    }
+
+    /// Total `READDIR` requests served so far.
+    #[must_use]
+    pub fn readdir_count(&self) -> usize {
+        self.shared.readdirs.load(Ordering::SeqCst)
+    }
+
+    /// Resets the `OPENDIR` and `READDIR` request counters.
+    pub fn reset_dir_counts(&self) {
+        self.shared.opendirs.store(0, Ordering::SeqCst);
+        self.shared.readdirs.store(0, Ordering::SeqCst);
     }
 
     /// Requests a graceful shutdown of the accept loop and aborts the spawned task. [`Drop`]
@@ -1241,6 +1265,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.shared.opendirs.fetch_add(1, Ordering::SeqCst);
         let local = self.translate(&path);
         // Fault injection (**I10**): configured unreadable / vanished directories.
         if self.shared.is_unreadable(&self.root, &local) {
@@ -1281,6 +1306,7 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        self.shared.readdirs.fetch_add(1, Ordering::SeqCst);
         if self.shared.faults.take_drop_next_transport_op() {
             self.shared.trigger_drop_sessions();
             std::future::pending::<()>().await;

@@ -34,6 +34,7 @@ use sumsync_model::{
 };
 use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
+use crate::case_cache::DirCaseCache;
 use crate::common::{
     RemoteProtocol, RemoteSecretField, RetryPolicy, is_cancel_active, remote_secret_key,
     sleep_backoff_cancellable, validate_remote_base_path,
@@ -126,6 +127,7 @@ pub struct SftpEndpoint {
     pub(crate) base_path: Option<String>,
     pub(crate) root_path: Option<RelPath>,
     pub(crate) state: Arc<RwLock<RuntimeState>>,
+    pub(crate) case_cache: Arc<DirCaseCache>,
     pub(crate) force_non_atomic: bool,
     pub(crate) max_concurrency: usize,
     pub(crate) retry_policy: RetryPolicy,
@@ -240,6 +242,7 @@ impl SftpEndpoint {
                 root_fingerprint: None,
                 raw_rel: HashMap::new(),
             })),
+            case_cache: Arc::new(DirCaseCache::default()),
             force_non_atomic: false,
             max_concurrency,
             retry_policy: RetryPolicy::bounded_defaults(),
@@ -450,6 +453,14 @@ impl SftpEndpoint {
     /// Returns the raw on-wire override for `rel`, if `scan()` recorded one.
     pub(crate) fn raw_rel_override(&self, rel: &RelPath) -> Option<String> {
         read_state(&self.state).raw_rel.get(rel).cloned()
+    }
+
+    /// Returns the raw on-wire leaf segment for `rel` (from `raw_rel` override when present,
+    /// else `rel.file_name()`).
+    pub(crate) fn raw_leaf(&self, rel: &RelPath) -> String {
+        self.raw_rel_override(rel)
+            .and_then(|raw| raw.rsplit('/').next().map(str::to_owned))
+            .unwrap_or_else(|| rel.file_name().to_owned())
     }
 
     /// Drops the raw-name override for `rel` AND every descendant. Called after mutations that

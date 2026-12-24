@@ -37,6 +37,7 @@ use smb2::pack::FileTime;
 use sumsync_model::{EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry, RelPath};
 use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
+use crate::case_cache::DirCaseCache;
 use crate::common::{
     RemoteProtocol, RemoteSecretField, RetryPolicy, remote_secret_key, validate_remote_base_path,
 };
@@ -136,6 +137,7 @@ pub struct SmbEndpoint {
     pub(crate) factory: Arc<dyn SmbSessionFactory>,
     pub(crate) session: tokio::sync::Mutex<Option<Arc<dyn SmbSessionOps>>>,
     pub(crate) state: Arc<RwLock<RuntimeState>>,
+    pub(crate) case_cache: Arc<DirCaseCache>,
 }
 
 impl fmt::Debug for SmbEndpoint {
@@ -216,6 +218,7 @@ impl SmbEndpoint {
                 root_fingerprint: None,
                 raw_rel: HashMap::new(),
             })),
+            case_cache: Arc::new(DirCaseCache::default()),
         }
     }
 
@@ -436,6 +439,12 @@ impl SmbEndpoint {
 
     pub(crate) fn raw_rel_override(&self, rel: &RelPath) -> Option<String> {
         read_state(&self.state).raw_rel.get(rel).cloned()
+    }
+
+    pub(crate) fn raw_leaf(&self, rel: &RelPath) -> String {
+        self.raw_rel_override(rel)
+            .and_then(|raw| raw.rsplit('/').next().map(str::to_owned))
+            .unwrap_or_else(|| rel.file_name().to_owned())
     }
 
     pub(crate) fn forget_raw_rel(&self, rel: &RelPath) {

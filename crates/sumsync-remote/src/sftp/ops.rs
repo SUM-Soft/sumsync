@@ -249,12 +249,13 @@ async fn read_link(guard: &mut SessionGuard, remote: &str) -> Result<String, Sto
         })
 }
 
-/// Lists a directory's raw entry names (opendir + readdir until EOF), closing the handle on every
-/// path. Used for case-collision sibling checks and temp cleanup.
-async fn list_dir_names(
+/// Lists a directory's raw entry names (`opendir` + `readdir` until EOF), closing the handle on
+/// every path. Returns `Ok(None)` when the directory is missing or unreadable so callers never
+/// cache a fake empty directory listing.
+async fn list_dir_names_opt(
     guard: &mut SessionGuard,
     remote: &str,
-) -> Result<Vec<String>, StorageError> {
+) -> Result<Option<Vec<String>>, StorageError> {
     let dir = match guard
         .call_raw(|s| Box::pin(s.opendir(remote.to_owned())))
         .await
@@ -264,7 +265,7 @@ async fn list_dir_names(
             if status.status_code == StatusCode::NoSuchFile
                 || status.status_code == StatusCode::PermissionDenied =>
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         Err(err) => return Err(map_sftp_error(&err)),
     };
@@ -295,7 +296,7 @@ async fn list_dir_names(
     }
     close_if_healthy(guard, handle).await;
     result?;
-    Ok(names)
+    Ok(Some(names))
 }
 
 /// Returns `true` when a case-colliding sibling (same case-fold under `capabilities.case_folding`,
@@ -313,8 +314,16 @@ async fn case_collision_exists(
     if capabilities.is_case_sensitive() {
         return Ok(false);
     }
-    let parent_remote = match target.parent() {
-        Some(parent) => endpoint.remote_path(&parent),
+    if let Some(collides) =
+        endpoint
+            .case_cache
+            .check_collision(target, capabilities.case_folding, exclude_file_name)
+    {
+        return Ok(collides);
+    }
+    let parent_rel = target.parent();
+    let parent_remote = match parent_rel {
+        Some(ref parent) => endpoint.remote_path(parent),
         None => endpoint.remote_root(),
     };
     let target_key = RelPath::from_segments([target.file_name()])
@@ -323,7 +332,18 @@ async fn case_collision_exists(
     let Some(target_key) = target_key else {
         return Ok(false);
     };
-    let names = list_dir_names(guard, &parent_remote).await?;
+    let epoch = endpoint
+        .case_cache
+        .current_epoch_for(parent_rel.as_ref(), capabilities.case_folding);
+    let Some(names) = list_dir_names_opt(guard, &parent_remote).await? else {
+        return Ok(false);
+    };
+    endpoint.case_cache.populate_dir_if_fresh(
+        parent_rel.as_ref(),
+        names.iter().map(String::as_str),
+        epoch,
+        capabilities.case_folding,
+    );
     Ok(names.iter().any(|name| {
         if name == target.file_name() || Some(name.as_str()) == exclude_file_name {
             return false;
@@ -400,6 +420,7 @@ impl StorageEndpoint for SftpEndpoint {
             state.capabilities.case_folding = mode;
             state.capabilities.supports_case_only_rename = matches!(mode, CaseFoldingMode::None);
         }
+        self.case_cache.reset_for_mode(mode);
 
         Ok(RootInfo {
             fingerprint,
@@ -433,10 +454,12 @@ impl StorageEndpoint for SftpEndpoint {
         let prune_rules = options.prune_rules.clone();
         let version_folder = self.version_folder.as_str();
 
-        // Refresh the sparse raw-name override map from THIS scan: stale overrides from
-        // previous scans (entries since deleted, moved, or renamed out of band) must never
-        // linger, and every wire name discovered below is re-recorded (§8.3.3, issue #108).
+        // Refresh the sparse raw-name override map and case-folding cache from THIS scan: stale
+        // overrides from previous scans (entries since deleted, moved, or renamed out of band)
+        // must never linger, and every wire name discovered below is re-recorded (§8.3.3, #108).
+        let case_mode = self.capabilities_snapshot().case_folding;
         self.clear_raw_rel();
+        self.case_cache.reset_for_mode(case_mode);
 
         let mut snapshot = EndpointSnapshot::default();
         // `active_dirs` is the DFS ANCESTOR stack (the canonical directory paths currently being
@@ -483,6 +506,9 @@ impl StorageEndpoint for SftpEndpoint {
                     (rel, opendir)
                 }
             };
+            let dir_epoch = self
+                .case_cache
+                .current_epoch_for(rel_dir.as_ref(), case_mode);
             let dir = match guard
                 .call_raw(|s| Box::pin(s.opendir(opendir_path.clone())))
                 .await
@@ -593,6 +619,15 @@ impl StorageEndpoint for SftpEndpoint {
 
             // NFC-normalize + collision-detect siblings (shared helper, §8.3.3).
             let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
+            // Populate `DirCaseCache` from the COMPLETE raw sibling listing (including
+            // NFC-colliding siblings, symlinks, and system artifacts) so subsequent uploads
+            // into this directory incur zero extra `opendir`/`readdir` RPCs (**I6**).
+            self.case_cache.populate_dir_if_fresh(
+                rel_dir.as_ref(),
+                raw_names.iter().map(String::as_str),
+                dir_epoch,
+                case_mode,
+            );
             // Prefix each issue path with the current directory so nested collisions point at
             // `sub/<name>` rather than a root-level `<name>` (the engine reserves/protects the
             // colliding subtree via `normalized_path`).
@@ -1086,6 +1121,22 @@ impl StorageEndpoint for SftpEndpoint {
 
         // ---- Phase 1: preconditions (target kind + `ExpectedEntryState` + case collision). ----
         let existing = lstat_entry(&mut guard, path, &target_remote).await?;
+        let need_in_flight = matches!(expected_target, Some(exp) if !exp.exists)
+            || (expected_target.is_none() && existing.is_none());
+        let mut _in_flight_guard = if need_in_flight {
+            Some(
+                self.case_cache
+                    .try_reserve_in_flight(path, capabilities.case_folding)
+                    .map_err(|other| StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "concurrent in-flight write to case-colliding sibling '{other}'"
+                        ),
+                    })?,
+            )
+        } else {
+            None
+        };
         precondition_check(
             path,
             expected_target,
@@ -1093,6 +1144,7 @@ impl StorageEndpoint for SftpEndpoint {
             &mut guard,
             self,
             &capabilities,
+            true,
         )
         .await?;
 
@@ -1276,31 +1328,66 @@ impl StorageEndpoint for SftpEndpoint {
                 &mut guard,
                 self,
                 &capabilities,
+                false,
             )
             .await?;
 
             let overwrite = existing_final.is_some();
-            if atomic {
+            let rename_res = if atomic {
                 guard
                     .posix_rename(&temp_remote, &target_remote, overwrite)
-                    .await?;
+                    .await
             } else if overwrite {
                 // Non-atomic authorized overwrite (versioned or `allow_non_atomic_overwrite`):
                 // delete the old target then rename. The crash window is recovered by Startup
                 // Reconciliation Case C (**I4**).
-                guard
+                if let Err(err) = guard
                     .call(|s| Box::pin(s.remove(target_remote.clone())))
-                    .await?;
+                    .await
+                {
+                    self.case_cache.invalidate_dir(path.parent().as_ref());
+                    return Err(err);
+                }
                 guard
                     .call(|s| Box::pin(s.rename(temp_remote.clone(), target_remote.clone())))
-                    .await?;
+                    .await
+                    .map(|_| ())
             } else {
                 // Non-atomic no-clobber create: standard RENAME fails if the destination
                 // appeared.
                 guard
                     .call(|s| Box::pin(s.rename(temp_remote.clone(), target_remote.clone())))
-                    .await?;
+                    .await
+                    .map(|_| ())
+            };
+            if let Err(err) = rename_res {
+                // Unconditionally invalidate parent dir on any commit error (including lost-ACK
+                // `Transient` disconnects where the server may have already committed — **I6**).
+                self.case_cache.invalidate_dir(path.parent().as_ref());
+                if !overwrite
+                    && matches!(err, StorageError::Transient(_))
+                    && !guard.is_broken()
+                    && matches!(
+                        lstat_entry(&mut guard, path, &target_remote).await,
+                        Ok(Some(_))
+                    )
+                {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: "target or case-colliding sibling appeared before commit"
+                            .to_owned(),
+                    });
+                }
+                return Err(err);
             }
+            if !overwrite {
+                self.case_cache.record_entry(
+                    path.parent().as_ref(),
+                    path.file_name(),
+                    capabilities.case_folding,
+                );
+            }
+            drop(_in_flight_guard.take());
 
             // ---- Phase 7: post-commit stat => accurate `WriteReceipt`. ----
             let mut committed = lstat_entry(&mut guard, path, &target_remote)
@@ -1385,6 +1472,10 @@ impl StorageEndpoint for SftpEndpoint {
                         Err(SftpError::Status(status))
                             if status.status_code == StatusCode::NoSuchFile =>
                         {
+                            let case_mode = self.capabilities_snapshot().case_folding;
+                            let mkdir_epoch = self
+                                .case_cache
+                                .current_epoch_for(Some(&step_rel), case_mode);
                             let mkdir_result = guard
                                 .call(|s| {
                                     Box::pin({
@@ -1399,9 +1490,22 @@ impl StorageEndpoint for SftpEndpoint {
                                 })
                                 .await;
                             match mkdir_result {
-                                Ok(_) => {}
+                                Ok(_) => {
+                                    self.case_cache.populate_dir_if_fresh(
+                                        Some(&step_rel),
+                                        std::iter::empty::<&str>(),
+                                        mkdir_epoch,
+                                        case_mode,
+                                    );
+                                    self.case_cache.record_entry(
+                                        step_rel.parent().as_ref(),
+                                        segment,
+                                        case_mode,
+                                    );
+                                }
                                 Err(err) => {
-                                    // Race: another creator won. Re-lstat to confirm it is now a directory.
+                                    // Race: another creator won. Invalidate parent cache and re-lstat.
+                                    self.case_cache.invalidate_dir(step_rel.parent().as_ref());
                                     if let Some(entry) =
                                         lstat_entry(&mut guard, &step_rel, &step_remote).await?
                                         && entry.kind == EntryKind::Directory
@@ -1456,8 +1560,23 @@ impl StorageEndpoint for SftpEndpoint {
         // case-insensitive servers a no-clobber symlink create (`expected_target.exists ==
         // false`) must refuse when a case-colliding sibling in the parent would alias the
         // destination. There is no move source here, so no sibling name is excluded.
-        let case_collision = !expected_target.exists
-            && capabilities.case_folding != CaseFoldingMode::None
+        let need_in_flight =
+            !expected_target.exists && capabilities.case_folding != CaseFoldingMode::None;
+        let mut _in_flight_guard = if need_in_flight {
+            Some(
+                self.case_cache
+                    .try_reserve_in_flight(path, capabilities.case_folding)
+                    .map_err(|other| StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "concurrent in-flight write to case-colliding sibling '{other}'"
+                        ),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let case_collision = need_in_flight
             && case_collision_exists(&mut guard, self, path, &capabilities, None).await?;
         verify_expected_state(
             path,
@@ -1483,6 +1602,9 @@ impl StorageEndpoint for SftpEndpoint {
             .call_raw(|s| Box::pin(s.symlink(target.to_owned(), remote.clone())))
             .await
         {
+            // Unconditionally invalidate parent dir on any symlink failure (including lost-ACK
+            // disconnects where the server may have already created the symlink — **I6**).
+            self.case_cache.invalidate_dir(path.parent().as_ref());
             if is_already_exists_sftp(&mut guard, &raw_err, &remote).await {
                 return Err(StorageError::PreconditionFailed {
                     path: path.clone(),
@@ -1491,6 +1613,14 @@ impl StorageEndpoint for SftpEndpoint {
             }
             return Err(map_sftp_error(&raw_err));
         }
+        if existing.is_none() {
+            self.case_cache.record_entry(
+                path.parent().as_ref(),
+                path.file_name(),
+                capabilities.case_folding,
+            );
+        }
+        drop(_in_flight_guard.take());
 
         lstat_entry(&mut guard, path, &remote)
             .await?
@@ -1501,6 +1631,7 @@ impl StorageEndpoint for SftpEndpoint {
             })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn move_entry_if_unchanged(
         &self,
         from: &RelPath,
@@ -1550,9 +1681,23 @@ impl StorageEndpoint for SftpEndpoint {
         // sibling in the destination parent would alias the target. The source's own raw name
         // is EXCLUDED for same-parent case-only renames (`from.parent() == to.parent()`): the
         // source is about to BE the destination's new name, so it must not self-block.
-        let case_collision = if !expected_target.exists
-            && capabilities.case_folding != CaseFoldingMode::None
-        {
+        let need_in_flight =
+            !expected_target.exists && capabilities.case_folding != CaseFoldingMode::None;
+        let mut _in_flight_guard = if need_in_flight {
+            Some(
+                self.case_cache
+                    .try_reserve_in_flight(to, capabilities.case_folding)
+                    .map_err(|other| StorageError::PreconditionFailed {
+                        path: to.clone(),
+                        reason: format!(
+                            "concurrent in-flight write to case-colliding sibling '{other}'"
+                        ),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let case_collision = if need_in_flight {
             let exclude_file_name = if from.parent() == to.parent() {
                 Some(from.file_name())
             } else {
@@ -1590,32 +1735,72 @@ impl StorageEndpoint for SftpEndpoint {
             }
         }
 
-        if capabilities.supports_atomic_rename {
+        let rename_res = if capabilities.supports_atomic_rename {
             // `posix-rename`: REPLACE only when the target is authorized to be overwritten. When
             // `expected_target.exists == false`, the bare RENAME flag fails closed on an occupied
             // destination (§8.4.1 no-clobber guard).
             guard
                 .posix_rename(&from_remote, &to_remote, expected_target.exists)
-                .await?;
+                .await
         } else if target.is_some() {
             // Non-atomic authorized overwrite: delete the destination then rename.
-            guard
-                .call(|s| Box::pin(s.remove(to_remote.clone())))
-                .await?;
+            if let Err(err) = guard.call(|s| Box::pin(s.remove(to_remote.clone()))).await {
+                self.case_cache.invalidate_dir(from.parent().as_ref());
+                self.case_cache.invalidate_dir(to.parent().as_ref());
+                return Err(err);
+            }
             guard
                 .call(|s| Box::pin(s.rename(from_remote.clone(), to_remote.clone())))
-                .await?;
+                .await
+                .map(|_| ())
         } else {
             // Non-atomic no-clobber: standard RENAME fails on an existing destination.
             guard
                 .call(|s| Box::pin(s.rename(from_remote.clone(), to_remote.clone())))
-                .await?;
+                .await
+                .map(|_| ())
+        };
+        if let Err(err) = rename_res {
+            // Unconditionally invalidate source/target parents (and subtrees for directory moves)
+            // on any failed rename, including lost-ACK disconnects (**I6**).
+            self.case_cache.invalidate_dir(from.parent().as_ref());
+            self.case_cache.invalidate_dir(to.parent().as_ref());
+            if source_entry.kind == EntryKind::Directory {
+                self.case_cache.invalidate_subtree(from);
+                self.case_cache.invalidate_subtree(to);
+            }
+            if !expected_target.exists
+                && matches!(err, StorageError::Transient(_))
+                && !guard.is_broken()
+                && matches!(lstat_entry(&mut guard, to, &to_remote).await, Ok(Some(_)))
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: to.clone(),
+                    reason: "destination or case-colliding sibling appeared before rename"
+                        .to_owned(),
+                });
+            }
+            return Err(err);
         }
 
-        // `raw_rel` maintenance (§8.3.3, issue #108): re-home the source's (and its
+        // `raw_rel` & `case_cache` maintenance (§8.3.3, issue #108): re-home the source's (and its
         // descendants') sparse raw-name overrides under the destination so later operations
         // keep resolving the moved subtree's real wire names; no stale override survives the
         // move.
+        let from_raw_leaf = self.raw_leaf(from);
+        self.case_cache.rename_entry(
+            from.parent().as_ref(),
+            &from_raw_leaf,
+            to.parent().as_ref(),
+            to.file_name(),
+            target.is_some(),
+            capabilities.case_folding,
+        );
+        if source_entry.kind == EntryKind::Directory {
+            self.case_cache.invalidate_subtree(from);
+            self.case_cache.invalidate_subtree(to);
+        }
+        drop(_in_flight_guard.take());
         self.move_raw_rel(from, to);
 
         lstat_entry(&mut guard, to, &to_remote)
@@ -1644,9 +1829,13 @@ impl StorageEndpoint for SftpEndpoint {
             &self.capabilities_snapshot(),
         )?;
 
+        let raw_leaf = self.raw_leaf(path);
+        let case_mode = self.capabilities_snapshot().case_folding;
         let Some(entry) = actual else {
             // `expected.exists == false` and already absent: idempotent success. Drop any
             // stale override so the map never outlives the entry it names (§8.3.3).
+            self.case_cache
+                .remove_entry(path.parent().as_ref(), &raw_leaf, case_mode);
             self.forget_raw_rel(path);
             return Ok(());
         };
@@ -1656,10 +1845,16 @@ impl StorageEndpoint for SftpEndpoint {
                 Ok(_) => {
                     // `raw_rel` maintenance (§8.3.3): the entry AND its descendants are gone;
                     // drop every override so no stale raw name survives the delete.
+                    self.case_cache.invalidate_subtree(path);
+                    self.case_cache
+                        .remove_entry(path.parent().as_ref(), &raw_leaf, case_mode);
                     self.forget_raw_rel(path);
                     Ok(())
                 }
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    self.case_cache.invalidate_subtree(path);
+                    self.case_cache
+                        .remove_entry(path.parent().as_ref(), &raw_leaf, case_mode);
                     Ok(())
                 }
                 Err(err) => Err(map_sftp_error(&err)),
@@ -1668,10 +1863,14 @@ impl StorageEndpoint for SftpEndpoint {
             match guard.call_raw(|s| Box::pin(s.remove(remote.clone()))).await {
                 Ok(_) => {
                     // `raw_rel` maintenance (§8.3.3): no stale raw override survives the delete.
+                    self.case_cache
+                        .remove_entry(path.parent().as_ref(), &raw_leaf, case_mode);
                     self.forget_raw_rel(path);
                     Ok(())
                 }
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    self.case_cache
+                        .remove_entry(path.parent().as_ref(), &raw_leaf, case_mode);
                     Ok(())
                 }
                 Err(err) => Err(map_sftp_error(&err)),
@@ -1904,6 +2103,7 @@ async fn precondition_check(
     guard: &mut SessionGuard,
     endpoint: &SftpEndpoint,
     capabilities: &sumsync_model::EndpointCapabilities,
+    allow_remote_list: bool,
 ) -> Result<(), StorageError> {
     if let Some(entry) = existing
         && entry.kind == EntryKind::Directory
@@ -1913,15 +2113,21 @@ async fn precondition_check(
             reason: "cannot overwrite a directory with a file".to_owned(),
         });
     }
-    let case_collision = match expected_target {
-        Some(exp) if !exp.exists => {
+    let need_case_check = matches!(expected_target, Some(exp) if !exp.exists)
+        || (expected_target.is_none() && existing.is_none());
+    let case_collision = need_case_check
+        && if allow_remote_list {
             case_collision_exists(guard, endpoint, path, capabilities, None).await?
-        }
-        None if existing.is_none() => {
-            case_collision_exists(guard, endpoint, path, capabilities, None).await?
-        }
-        _ => false,
-    };
+        } else {
+            // Phase 6 re-check: avoid a second `opendir`/`readdir` round-trip when Phase 1
+            // already checked the cache and Phase 6's no-clobber rename (`replace = false`)
+            // fails closed on the server. Still consult the warm cache in-memory (`0` RPCs) to
+            // catch any non-native UnicodeFull sibling committed concurrently in-process.
+            endpoint
+                .case_cache
+                .check_collision(path, capabilities.case_folding, None)
+                .unwrap_or(false)
+        };
     if let Some(exp) = expected_target {
         verify_expected_state(path, exp, existing, case_collision, capabilities)?;
     } else if existing.is_none() && case_collision {

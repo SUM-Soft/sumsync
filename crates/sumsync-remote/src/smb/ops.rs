@@ -160,19 +160,36 @@ async fn case_collision_exists(
     if capabilities.is_case_sensitive() {
         return Ok(false);
     }
-    let parent_remote = match target.parent() {
-        Some(parent) => endpoint.remote_path(&parent)?,
+    if let Some(collides) =
+        endpoint
+            .case_cache
+            .check_collision(target, capabilities.case_folding, exclude_file_name)
+    {
+        return Ok(collides);
+    }
+    let parent_rel = target.parent();
+    let parent_remote = match parent_rel {
+        Some(ref parent) => endpoint.remote_path(parent)?,
         None => endpoint.remote_root(),
     };
     let Ok(seg) = RelPath::from_segments([target.file_name()]) else {
         return Ok(false);
     };
     let target_key = seg.case_folded_with(capabilities.case_folding);
+    let epoch = endpoint
+        .case_cache
+        .current_epoch_for(parent_rel.as_ref(), capabilities.case_folding);
     let entries = match session.list_dir(&parent_remote).await {
         Ok(Some(entries)) => entries,
         Ok(None) | Err(StorageError::PermissionDenied(_)) => return Ok(false),
         Err(err) => return Err(err),
     };
+    endpoint.case_cache.populate_dir_if_fresh(
+        parent_rel.as_ref(),
+        entries.iter().map(|entry| entry.name.as_str()),
+        epoch,
+        capabilities.case_folding,
+    );
     Ok(entries.iter().any(|entry| {
         if entry.name == target.file_name() || Some(entry.name.as_str()) == exclude_file_name {
             return false;
@@ -189,6 +206,7 @@ async fn precondition_check(
     session: &Arc<dyn SmbSessionOps>,
     endpoint: &SmbEndpoint,
     capabilities: &EndpointCapabilities,
+    allow_remote_list: bool,
 ) -> Result<(), StorageError> {
     if let Some(entry) = existing
         && entry.kind == EntryKind::Directory
@@ -198,15 +216,21 @@ async fn precondition_check(
             reason: "cannot overwrite a directory with a file".to_owned(),
         });
     }
-    let case_collision = match expected_target {
-        Some(exp) if !exp.exists => {
+    let need_case_check = matches!(expected_target, Some(exp) if !exp.exists)
+        || (expected_target.is_none() && existing.is_none());
+    let case_collision = need_case_check
+        && if allow_remote_list {
             case_collision_exists(session, endpoint, path, capabilities, None).await?
-        }
-        None if existing.is_none() => {
-            case_collision_exists(session, endpoint, path, capabilities, None).await?
-        }
-        _ => false,
-    };
+        } else {
+            // Phase 5 re-check: avoid a second `list_dir` round-trip when Phase 1 already checked
+            // the cache and Phase 5's `rename(ReplaceIfExists = false)` is atomically no-clobber
+            // on the server. Still consult the warm cache in-memory (`0` RPCs) to catch any
+            // non-native UnicodeFull sibling committed concurrently in-process.
+            endpoint
+                .case_cache
+                .check_collision(path, capabilities.case_folding, None)
+                .unwrap_or(false)
+        };
     if let Some(exp) = expected_target {
         verify_expected_state(path, exp, existing, case_collision, capabilities)?;
     } else if existing.is_none() && case_collision {
@@ -269,6 +293,7 @@ impl StorageEndpoint for SmbEndpoint {
             state.capabilities.supports_atomic_rename = atomic;
             state.root_fingerprint = Some(fingerprint.clone());
         }
+        self.case_cache.reset_for_mode(mode);
 
         Ok(RootInfo {
             fingerprint,
@@ -292,12 +317,17 @@ impl StorageEndpoint for SmbEndpoint {
             verify_root_reachable(&session, &self.config.share, &root).await?;
 
             let prune_rules = options.prune_rules.clone();
+            let case_mode = self.capabilities_snapshot().case_folding;
             self.clear_raw_rel();
+            self.case_cache.reset_for_mode(case_mode);
 
             let mut snapshot = EndpointSnapshot::default();
             let mut stack: Vec<(Option<RelPath>, String)> = vec![(None, root)];
 
             while let Some((rel_dir, remote_dir)) = stack.pop() {
+                let dir_epoch = self
+                    .case_cache
+                    .current_epoch_for(rel_dir.as_ref(), case_mode);
                 let dir_entries = match session.list_dir_counted(&remote_dir, options).await {
                     Ok(Some(entries)) => entries,
                     Ok(None) => {
@@ -360,6 +390,15 @@ impl StorageEndpoint for SmbEndpoint {
                 }
 
                 let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
+                // Populate `DirCaseCache` from the COMPLETE valid raw listing (including
+                // NFC-colliding siblings, symlinks, and system artifacts) so subsequent
+                // uploads into this directory incur zero extra `list_dir` RPCs (**I6**).
+                self.case_cache.populate_dir_if_fresh(
+                    rel_dir.as_ref(),
+                    raw_names.iter().map(String::as_str),
+                    dir_epoch,
+                    case_mode,
+                );
                 for mut issue in normalization.issues {
                     if let Some(parent) = &rel_dir {
                         match &mut issue {
@@ -505,11 +544,26 @@ impl StorageEndpoint for SmbEndpoint {
         let session = self.get_session().await?;
 
         // Phase 1: target precondition checks (kind, ExpectedEntryState, case collision).
+        let mut _in_flight_guard = None;
         let phase1: Result<(), StorageError> = async {
             let existing = session
                 .stat(&target_remote, Some(path))
                 .await?
                 .map(|m| entry_from_meta(path.clone(), &m));
+            let need_in_flight = matches!(expected_target, Some(exp) if !exp.exists)
+                || (expected_target.is_none() && existing.is_none());
+            if need_in_flight {
+                _in_flight_guard = Some(
+                    self.case_cache
+                        .try_reserve_in_flight(path, capabilities.case_folding)
+                        .map_err(|other| StorageError::PreconditionFailed {
+                            path: path.clone(),
+                            reason: format!(
+                                "concurrent in-flight write to case-colliding sibling '{other}'"
+                            ),
+                        })?,
+                );
+            }
             precondition_check(
                 path,
                 expected_target,
@@ -517,6 +571,7 @@ impl StorageEndpoint for SmbEndpoint {
                 &session,
                 self,
                 &capabilities,
+                true,
             )
             .await
         }
@@ -610,30 +665,50 @@ impl StorageEndpoint for SmbEndpoint {
                 &session,
                 self,
                 &capabilities,
+                false,
             )
             .await?;
 
             let overwrite = existing_final.is_some();
-            if atomic {
+            let rename_res = if atomic {
                 self.with_lock_retry(|| {
                     session.rename(&temp_remote, &target_remote, overwrite, Some(path))
                 })
-                .await?;
+                .await
             } else if overwrite {
                 // Non-atomic authorized overwrite (**I4**): delete old target then rename.
-                self.with_lock_retry(|| session.delete_file(&target_remote, Some(path)))
-                    .await?;
+                if let Err(err) = self
+                    .with_lock_retry(|| session.delete_file(&target_remote, Some(path)))
+                    .await
+                {
+                    self.case_cache.invalidate_dir(path.parent().as_ref());
+                    return Err(err);
+                }
                 self.with_lock_retry(|| {
                     session.rename(&temp_remote, &target_remote, false, Some(path))
                 })
-                .await?;
+                .await
             } else {
                 // No-clobber create.
                 self.with_lock_retry(|| {
                     session.rename(&temp_remote, &target_remote, false, Some(path))
                 })
-                .await?;
+                .await
+            };
+            if let Err(err) = rename_res {
+                // Unconditionally invalidate parent dir on any commit error (including lost-ACK
+                // `Transient` disconnects where the server may have already committed — **I6**).
+                self.case_cache.invalidate_dir(path.parent().as_ref());
+                return Err(err);
             }
+            if !overwrite {
+                self.case_cache.record_entry(
+                    path.parent().as_ref(),
+                    path.file_name(),
+                    capabilities.case_folding,
+                );
+            }
+            drop(_in_flight_guard.take());
 
             // Phase 6: post-commit stat => accurate `WriteReceipt`.
             let mut committed = session
@@ -695,24 +770,43 @@ impl StorageEndpoint for SmbEndpoint {
                             ),
                         });
                     }
-                    None => match session.create_dir(&step_remote).await {
-                        Ok(()) => {}
-                        Err(err) => {
-                            // Concurrent creator race: confirm it is now a real directory (not a link).
-                            match session.stat(&step_remote, Some(&step_rel)).await? {
-                                Some(meta) if meta.is_link => {
-                                    return Err(StorageError::PermissionDenied(format!(
-                                        "refusing to traverse symlink/junction at segment '{segment}' of '{path}'"
-                                    )));
+                    None => {
+                        let case_mode = self.capabilities_snapshot().case_folding;
+                        let mkdir_epoch = self
+                            .case_cache
+                            .current_epoch_for(Some(&step_rel), case_mode);
+                        match session.create_dir(&step_remote).await {
+                            Ok(()) => {
+                                self.case_cache.populate_dir_if_fresh(
+                                    Some(&step_rel),
+                                    std::iter::empty::<&str>(),
+                                    mkdir_epoch,
+                                    case_mode,
+                                );
+                                self.case_cache.record_entry(
+                                    step_rel.parent().as_ref(),
+                                    segment,
+                                    case_mode,
+                                );
+                            }
+                            Err(err) => {
+                                // Concurrent creator race: confirm it is now a real directory (not a link).
+                                self.case_cache.invalidate_dir(step_rel.parent().as_ref());
+                                match session.stat(&step_remote, Some(&step_rel)).await? {
+                                    Some(meta) if meta.is_link => {
+                                        return Err(StorageError::PermissionDenied(format!(
+                                            "refusing to traverse symlink/junction at segment '{segment}' of '{path}'"
+                                        )));
+                                    }
+                                    Some(meta) if meta.is_directory => {
+                                        rel_prefix = Some(step_rel);
+                                        continue;
+                                    }
+                                    _ => return Err(err),
                                 }
-                                Some(meta) if meta.is_directory => {
-                                    rel_prefix = Some(step_rel);
-                                    continue;
-                                }
-                                _ => return Err(err),
                             }
                         }
-                    },
+                    }
                 }
                 rel_prefix = Some(step_rel);
             }
@@ -782,6 +876,21 @@ impl StorageEndpoint for SmbEndpoint {
                 .stat(&to_remote, Some(to))
                 .await?
                 .map(|m| entry_from_meta(to.clone(), &m));
+            let mut _in_flight_guard =
+                if !expected_target.exists && capabilities.case_folding != CaseFoldingMode::None {
+                    Some(
+                        self.case_cache
+                            .try_reserve_in_flight(to, capabilities.case_folding)
+                            .map_err(|other| StorageError::PreconditionFailed {
+                                path: to.clone(),
+                                reason: format!(
+                                    "concurrent in-flight write to case-colliding sibling '{other}'"
+                                ),
+                            })?,
+                    )
+                } else {
+                    None
+                };
             let case_collision =
                 if !expected_target.exists && capabilities.case_folding != CaseFoldingMode::None {
                     let exclude = if from.parent() == to.parent() {
@@ -821,23 +930,54 @@ impl StorageEndpoint for SmbEndpoint {
                 }
             }
 
-            if !expected_target.exists {
+            let rename_res = if !expected_target.exists {
                 // No-clobber rename: ReplaceIfExists = false (§8.4.4).
                 self.with_lock_retry(|| session.rename(&from_remote, &to_remote, false, Some(to)))
-                    .await?;
+                    .await
             } else if capabilities.supports_atomic_rename {
                 self.with_lock_retry(|| session.rename(&from_remote, &to_remote, true, Some(to)))
-                    .await?;
+                    .await
             } else if target.is_some() {
-                self.with_lock_retry(|| session.delete_file(&to_remote, Some(to)))
-                    .await?;
+                if let Err(err) = self
+                    .with_lock_retry(|| session.delete_file(&to_remote, Some(to)))
+                    .await
+                {
+                    self.case_cache.invalidate_dir(from.parent().as_ref());
+                    self.case_cache.invalidate_dir(to.parent().as_ref());
+                    return Err(err);
+                }
                 self.with_lock_retry(|| session.rename(&from_remote, &to_remote, false, Some(to)))
-                    .await?;
+                    .await
             } else {
                 self.with_lock_retry(|| session.rename(&from_remote, &to_remote, false, Some(to)))
-                    .await?;
+                    .await
+            };
+            if let Err(err) = rename_res {
+                // Unconditionally invalidate source/target parents (and subtrees for directory
+                // moves) on any failed rename, including lost-ACK disconnects (**I6**).
+                self.case_cache.invalidate_dir(from.parent().as_ref());
+                self.case_cache.invalidate_dir(to.parent().as_ref());
+                if source_entry.kind == EntryKind::Directory {
+                    self.case_cache.invalidate_subtree(from);
+                    self.case_cache.invalidate_subtree(to);
+                }
+                return Err(err);
             }
 
+            let from_raw_leaf = self.raw_leaf(from);
+            self.case_cache.rename_entry(
+                from.parent().as_ref(),
+                &from_raw_leaf,
+                to.parent().as_ref(),
+                to.file_name(),
+                target.is_some(),
+                capabilities.case_folding,
+            );
+            if source_entry.kind == EntryKind::Directory {
+                self.case_cache.invalidate_subtree(from);
+                self.case_cache.invalidate_subtree(to);
+            }
+            drop(_in_flight_guard.take());
             self.move_raw_rel(from, to);
 
             session
@@ -873,17 +1013,28 @@ impl StorageEndpoint for SmbEndpoint {
             )?;
 
             let Some(entry) = actual else {
+                let raw_leaf = self.raw_leaf(path);
+                self.case_cache.remove_entry(
+                    path.parent().as_ref(),
+                    &raw_leaf,
+                    self.capabilities_snapshot().case_folding,
+                );
                 self.forget_raw_rel(path);
                 return Ok(());
             };
 
+            let raw_leaf = self.raw_leaf(path);
+            let case_mode = self.capabilities_snapshot().case_folding;
             if entry.kind == EntryKind::Directory {
                 self.with_lock_retry(|| session.delete_dir(&remote, Some(path)))
                     .await?;
+                self.case_cache.invalidate_subtree(path);
             } else {
                 self.with_lock_retry(|| session.delete_file(&remote, Some(path)))
                     .await?;
             }
+            self.case_cache
+                .remove_entry(path.parent().as_ref(), &raw_leaf, case_mode);
             self.forget_raw_rel(path);
             Ok(())
         })
