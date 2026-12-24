@@ -738,12 +738,11 @@ impl<'a> ReconcileCtx<'a> {
                 &op.op_id,
             )
             .await?;
-        let restored_victim = if target_pre.exists && target_now.is_none() {
-            self.restore_versioned_victim_no_clobber(to, prior_ver.as_ref(), &op.op_id, path)
-                .await?
-        } else {
-            false
-        };
+        let restored_victim = target_pre.exists
+            && target_now.is_none()
+            && self
+                .restore_versioned_victim_no_clobber(to, prior_ver.as_ref(), &op.op_id, path)
+                .await?;
 
         if matches_pre || restored_victim {
             // If `best_effort_restore_victim` already moved the victim back before a prior crash
@@ -2177,12 +2176,11 @@ impl<'a> ReconcileCtx<'a> {
                         &op.op_id,
                     )
                     .await?;
-                let restored_victim = if target_pre.exists && target_now.is_none() {
-                    self.restore_versioned_victim_no_clobber(*to, prior_ver, &op.op_id, path)
-                        .await?
-                } else {
-                    false
-                };
+                let restored_victim = target_pre.exists
+                    && target_now.is_none()
+                    && self
+                        .restore_versioned_victim_no_clobber(*to, prior_ver, &op.op_id, path)
+                        .await?;
 
                 if matches_pre || restored_victim {
                     // If `best_effort_restore_victim` already moved the victim back before a prior

@@ -1454,12 +1454,9 @@ impl StorageEndpoint for SftpEndpoint {
         // case-insensitive servers a no-clobber symlink create (`expected_target.exists ==
         // false`) must refuse when a case-colliding sibling in the parent would alias the
         // destination. There is no move source here, so no sibling name is excluded.
-        let case_collision =
-            if !expected_target.exists && capabilities.case_folding != CaseFoldingMode::None {
-                case_collision_exists(&mut guard, self, path, &capabilities, None).await?
-            } else {
-                false
-            };
+        let case_collision = !expected_target.exists
+            && capabilities.case_folding != CaseFoldingMode::None
+            && case_collision_exists(&mut guard, self, path, &capabilities, None).await?;
         verify_expected_state(
             path,
             expected_target,
