@@ -819,3 +819,48 @@ async fn scan_fails_closed_on_vanished_subdirectory_mid_scan() {
         "vanished subdir mid-scan must abort with Transient (I10), got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn smb_retries_transient_connect_and_idempotent_ops_after_session_eviction() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    backend.seed_file("alpha.txt", b"hello-smb".to_vec(), 1_700_000_000);
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None).await;
+
+    // 1. Transient connect failures recover transparently within RetryPolicy bounds.
+    backend.set_transient_connect_failures(2);
+    ep.probe_root()
+        .await
+        .expect("probe recovers after transient connect drops");
+    assert!(backend.connect_calls() >= 3);
+
+    // 2. Transient disconnect during idempotent stat / scan evicts session and retries.
+    let before = backend.connect_calls();
+    backend.set_transient_disconnect_ops(1);
+    let entry = ep
+        .stat(&rel("alpha.txt"))
+        .await
+        .expect("stat recovers after transient disconnect")
+        .expect("alpha.txt exists");
+    assert_eq!(entry.size, 9);
+    assert!(
+        backend.connect_calls() > before,
+        "evicted session must trigger reconnect on retry"
+    );
+
+    let before_scan = backend.connect_calls();
+    // Fail both `stat("")` AND the Samba `list_dir("")` fallback on attempt 1 so `scan` must
+    // evict the dead session, reconnect, and succeed on attempt 2.
+    backend.set_transient_disconnect_ops(2);
+    let ScanResult::Full { snapshot, .. } = ep
+        .scan(None)
+        .await
+        .expect("scan recovers after transient disconnect")
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.entries.contains_key(&rel("alpha.txt")));
+    assert!(backend.connect_calls() > before_scan);
+}

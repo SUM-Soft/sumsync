@@ -3483,11 +3483,8 @@ fn resolve_existing_path_locked(
         let (matches, is_dir_if_single) = {
             let dir = get_dir_by_raw_path(&guard.root, &raw_chain)?;
             let matches = find_nfc_matches(dir, seg, !guard.has_non_nfc_raw_names);
-            let is_dir = if matches.len() == 1 {
-                matches!(dir.children.get(&matches[0]), Some(Node::Directory(_)))
-            } else {
-                false
-            };
+            let is_dir = matches.len() == 1
+                && matches!(dir.children.get(&matches[0]), Some(Node::Directory(_)));
             (matches, is_dir)
         };
 

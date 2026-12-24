@@ -35,6 +35,7 @@ impl CaseProbeOps for WebDavEndpoint {
             .map_err(|err| map_webdav_error(&err, &cap, Some(path), false))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn probe_read(&self, path: &RelPath) -> Result<Vec<u8>, StorageError> {
         let wire = self.wire_path(path);
         let entry = stat_wire(self, path, &wire, false)
@@ -59,29 +60,73 @@ impl CaseProbeOps for WebDavEndpoint {
         let client = self.stream_client().await?;
         let auth = self.basic_auth_header().await?;
         let url = self.full_url_for_wire(&wire);
-        let mut req = client.get(&url).header(
-            reqwest::header::RANGE,
-            format!("bytes=0-{CASE_PROBE_MAX_BYTES}"),
-        );
-        if let Some(auth_val) = auth {
-            req = req.header(
-                reqwest::header::AUTHORIZATION,
-                WebDavEndpoint::sensitive_auth_header(&auth_val)?,
+        let strong_etag = strong_if_match_value(entry.etag.as_deref());
+        let mut attempt = 0_u32;
+        let (mut resp, status) = loop {
+            let mut req = client.get(&url).header(
+                reqwest::header::RANGE,
+                format!("bytes=0-{CASE_PROBE_MAX_BYTES}"),
             );
-        }
-        if let Some(etag) = strong_if_match_value(entry.etag.as_deref()) {
-            req = req.header(reqwest::header::IF_MATCH, etag);
-        }
+            if let Some(ref auth_val) = auth {
+                req = req.header(
+                    reqwest::header::AUTHORIZATION,
+                    WebDavEndpoint::sensitive_auth_header(auth_val)?,
+                );
+            }
+            if let Some(ref etag) = strong_etag {
+                req = req.header(reqwest::header::IF_MATCH, etag);
+            }
 
-        let mut resp = req.send().await.map_err(|err| {
-            StorageError::Transient(crate::common::format_http_transport_error(
-                err,
-                &format!("probe GET '{wire}'"),
-                self.connect_timeout,
-                self.read_timeout,
-            ))
-        })?;
-        let status = resp.status().as_u16();
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let storage_err =
+                        StorageError::Transient(crate::common::format_http_transport_error(
+                            err,
+                            &format!("probe GET '{wire}'"),
+                            self.connect_timeout,
+                            self.read_timeout,
+                        ));
+                    if !crate::common::is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if crate::common::sleep_backoff_cancellable(delay, self.cancel.as_ref())
+                            .await
+                        {
+                            return Err(StorageError::Transient(format!(
+                                "probe GET '{wire}' cancelled during retry backoff"
+                            )));
+                        }
+                        continue;
+                    }
+                    return Err(storage_err);
+                }
+            };
+            let status = resp.status().as_u16();
+            if crate::common::is_retryable_http_status(status)
+                && !crate::common::is_cancel_active(self.cancel.as_ref())
+                && self.retry_policy.should_retry(attempt, true)
+            {
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after_secs)
+                    .map(std::time::Duration::from_secs);
+                let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                attempt = attempt.saturating_add(1);
+                drop(resp);
+                if crate::common::sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                    return Err(StorageError::Transient(format!(
+                        "probe GET '{wire}' cancelled during retry backoff"
+                    )));
+                }
+                continue;
+            }
+            break (resp, status);
+        };
         if !matches!(status, 200 | 206) {
             let retry_after = resp
                 .headers()

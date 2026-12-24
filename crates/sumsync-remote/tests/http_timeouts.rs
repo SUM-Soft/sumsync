@@ -1025,7 +1025,13 @@ async fn s3_move_copy_object_times_out_keeps_source_and_reuses_client() {
         format!("http://127.0.0.1:{}", addr.port()),
         "s3-copy-timeout",
     )
-    .await;
+    .await
+    .with_retry_policy(sumsync_remote::common::RetryPolicy {
+        max_retries: 0,
+        base_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+        ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+    });
 
     let expected_src = ExpectedEntryState {
         exists: true,

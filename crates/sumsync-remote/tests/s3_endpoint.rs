@@ -470,9 +470,17 @@ async fn multipart_upload_exceeds_8mib_and_aborts_on_error_and_before_commit_fai
     assert_eq!(srv.active_multipart_uploads().await, 0);
     assert!(srv.read_object("dropped.bin").await.is_none());
 
-    // --- CompleteMultipartUpload failure (500) aborts cleanly ---
+    // --- CompleteMultipartUpload persistent failure (500) aborts cleanly ---
+    let ep_no_retry = make_endpoint(&srv, "s3-mp-no-retry", "AKIA", "secret", None)
+        .await
+        .with_retry_policy(sumsync_remote::common::RetryPolicy {
+            max_retries: 0,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+        });
     srv.fail_next_complete(500).await;
-    let err = ep
+    let err = ep_no_retry
         .write_stream(
             "mp-complete-fail",
             &rel("fail-complete.bin"),
@@ -596,7 +604,15 @@ async fn scan_detects_nfc_collisions_and_cleanup_temp_files_is_job_scoped() {
 #[tokio::test]
 async fn throttled_429_preserves_retry_after() {
     let srv = TestS3Server::start(MockS3Config::default()).await;
-    let ep = make_endpoint(&srv, "s3-429", "AKIA", "secret", None).await;
+    // Use max_retries = 0 so this test verifies exact 429 Retry-After mapping without sleeping.
+    let ep = make_endpoint(&srv, "s3-429", "AKIA", "secret", None)
+        .await
+        .with_retry_policy(sumsync_remote::common::RetryPolicy {
+            max_retries: 0,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+        });
     srv.enqueue_throttle(429, Some(19)).await;
 
     let err = ep.probe_root().await.unwrap_err();
@@ -1117,10 +1133,18 @@ async fn list_objects_v2_pagination_faults_fail_closed() {
     srv.set_list_page_size(Some(2)).await;
     let ep = make_endpoint(&srv, "s3-page-fault", "AKIA", "secret", None).await;
 
-    // 1. Page-2 HTTP 500 -> Transient.
+    // 1. Page-2 HTTP 500 with retries disabled -> Transient.
+    let ep_no_retry = make_endpoint(&srv, "s3-page-fault-nr", "AKIA", "secret", None)
+        .await
+        .with_retry_policy(sumsync_remote::common::RetryPolicy {
+            max_retries: 0,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+        });
     srv.fail_list_page(2, 500).await;
     assert!(matches!(
-        ep.scan(None).await,
+        ep_no_retry.scan(None).await,
         Err(StorageError::Transient(_))
     ));
 
@@ -1369,11 +1393,19 @@ async fn list_objects_v2_duplicate_boundary_key_and_mid_page_error() {
         Ok(ScanResult::Delta { .. }) => panic!("expected Full scan"),
     }
 
-    // Mid-page HTTP 500 on page 2 MUST fail closed (never return partial page-1 snapshot).
+    // Mid-page HTTP 500 on page 2 with retries disabled MUST fail closed (never return partial page-1 snapshot).
+    let ep_no_retry = make_endpoint(&srv, "s3-dup-page-nr", "AKIA", "secret", None)
+        .await
+        .with_retry_policy(sumsync_remote::common::RetryPolicy {
+            max_retries: 0,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+        });
     srv.set_duplicate_list_boundary_key(false).await;
     srv.fail_list_page(srv.list_page_count().await + 2, 500)
         .await;
-    let err = ep.scan(None).await.unwrap_err();
+    let err = ep_no_retry.scan(None).await.unwrap_err();
     assert!(
         matches!(err, StorageError::Transient(_)),
         "expected Transient on page-2 ListObjectsV2 500, got {err:?}"
@@ -1399,6 +1431,334 @@ async fn probe_root_downgrades_when_put_if_match_is_ignored() {
     assert!(
         srv.list_keys().await.is_empty(),
         "conditional probe key must be cleaned up"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn s3_retries_transient_statuses_across_metadata_get_put_multipart_copy_delete() {
+    use sumsync_remote::common::RetryPolicy;
+    use tokio::io::AsyncReadExt;
+
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    for i in 0..4 {
+        srv.seed_object(&format!("p{i}.txt"), b"page-data").await;
+    }
+    srv.set_list_page_size(Some(2)).await;
+
+    let ep = make_endpoint(&srv, "s3-retry", "AKIA", "secret", None)
+        .await
+        .with_retry_policy(RetryPolicy {
+            max_retries: 3,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        });
+
+    // 1. ListObjectsV2 page-2 transient 503 retries ONLY page 2 without triggering cycle guard.
+    srv.fail_list_page(2, 503).await;
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan retries page-2 503")
+    else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(snapshot.entries.len(), 4);
+
+    // 2. HeadObject transient 502 -> succeeds.
+    srv.fail_next_head(502).await;
+    assert!(ep.stat(&rel("p0.txt")).await.unwrap().is_some());
+
+    // 3. GetObject transient 504 -> succeeds.
+    srv.fail_next_get(504).await;
+    let mut rd = ep
+        .read_stream(&rel("p0.txt"), 0)
+        .await
+        .expect("GET retries past 504");
+    let mut got = Vec::new();
+    rd.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"page-data");
+
+    // 4. Buffered PutObject transient 500 -> succeeds (preserving If-None-Match: *).
+    srv.fail_next_put(500).await;
+    let put_receipt = ep
+        .write_stream(
+            "s3-put-retry",
+            &rel("new.txt"),
+            b"hello-s3".len() as u64,
+            1_700_000_000_000,
+            reader_of(b"hello-s3"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("PutObject retries past 500");
+    assert_eq!(
+        srv.read_object("new.txt").await.as_deref(),
+        Some(&b"hello-s3"[..])
+    );
+
+    // 5. CopyObject transient 503 (Retry-After: 0) -> succeeds with headers preserved.
+    srv.enqueue_throttle(503, Some(0)).await;
+    let moved = ep
+        .move_entry_if_unchanged(
+            &rel("new.txt"),
+            &rel("moved.txt"),
+            &ExpectedEntryState::from_entry(&put_receipt.entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("CopyObject retries past 503");
+    assert_eq!(
+        srv.read_object("moved.txt").await.as_deref(),
+        Some(&b"hello-s3"[..])
+    );
+
+    // 6. DeleteObject transient 502 -> succeeds (preserving If-Match).
+    srv.fail_next_delete_key("moved.txt", 502).await;
+    ep.delete_entry_if_unchanged(&rel("moved.txt"), &ExpectedEntryState::from_entry(&moved))
+        .await
+        .expect("DeleteObject retries past 502");
+    assert!(srv.read_object("moved.txt").await.is_none());
+
+    // 7. Multipart UploadPart (503) + CompleteMultipartUpload (500) -> succeeds with 0 leaks.
+    // 3 parts so OpenDAL initiates CreateMultipartUpload + UploadPart before before_commit runs.
+    let size = S3_MULTIPART_PART_SIZE * 2 + 512 * 1024;
+    let payload: Vec<u8> = (0..size)
+        .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+        .collect();
+    let hook_runs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let hook_runs_c = std::sync::Arc::clone(&hook_runs);
+    srv.fail_next_upload_part(503).await;
+    srv.fail_next_complete(500).await;
+    let mp_receipt = ep
+        .write_stream(
+            "s3-mp-retry",
+            &rel("multi.bin"),
+            size as u64,
+            1_700_000_000_000,
+            reader_of(&payload),
+            None,
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let c = std::sync::Arc::clone(&hook_runs_c);
+                Box::pin(async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(None)
+                })
+            }),
+        )
+        .await
+        .expect("multipart UploadPart/Complete retry past transient 503/500");
+    assert_eq!(mp_receipt.bytes_written, size as u64);
+    assert_eq!(srv.read_object("multi.bin").await.unwrap(), payload);
+    assert_eq!(srv.active_multipart_uploads().await, 0);
+    assert_eq!(
+        hook_runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "before_commit must run strictly once even when CompleteMultipartUpload retries (I12)"
+    );
+
+    // 8. Multipart AbortMultipartUpload transient 503 retries cleanly on unrecoverable error (I4).
+    srv.fail_next_abort(503).await;
+    let abort_err = ep
+        .write_stream(
+            "s3-mp-abort-retry",
+            &rel("aborted.bin"),
+            size as u64,
+            1_700_000_000_000,
+            reader_of(&payload),
+            None,
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(|| {
+                Box::pin(async {
+                    Err(StorageError::PreconditionFailed {
+                        path: rel("aborted.bin"),
+                        reason: "hook rejected".to_owned(),
+                    })
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(abort_err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(srv.active_multipart_uploads().await, 0);
+
+    // 9. Fail-fast on non-retryable 412 / 403 (zero retries).
+    srv.take_requests().await;
+    srv.fail_next_get(412).await;
+    let Ok(mut rd_412) = ep.read_stream(&rel("p0.txt"), 0).await else {
+        panic!("read_stream opens reader before lazy GET");
+    };
+    let mut buf_412 = Vec::new();
+    let err = rd_412.read_to_end(&mut buf_412).await.unwrap_err();
+    assert!(
+        err.to_string().contains("412") || err.to_string().contains("precondition"),
+        "expected 412 precondition error, got {err}"
+    );
+    assert_eq!(
+        srv.take_requests()
+            .await
+            .iter()
+            .filter(|r| r.method == "GET")
+            .count(),
+        1,
+        "412 GET must fail fast without retrying"
+    );
+
+    srv.take_requests().await;
+    srv.fail_next_get(403).await;
+    let Ok(mut rd_403) = ep.read_stream(&rel("p0.txt"), 0).await else {
+        panic!("read_stream opens reader before lazy GET");
+    };
+    let mut buf_403 = Vec::new();
+    let err = rd_403.read_to_end(&mut buf_403).await.unwrap_err();
+    assert!(
+        err.to_string().contains("permission denied") || err.to_string().contains("403"),
+        "expected 403 permission denied error, got {err}"
+    );
+    assert_eq!(
+        srv.take_requests()
+            .await
+            .iter()
+            .filter(|r| r.method == "GET")
+            .count(),
+        1,
+        "403 GET must fail fast without retrying"
+    );
+}
+
+#[tokio::test]
+async fn s3_cancelled_multipart_upload_still_aborts_cleanly() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let ep = make_endpoint(&srv, "s3-mp-cancel-abort", "AKIA", "secret", None)
+        .await
+        .with_cancel_signal(rx);
+
+    // 3 parts so OpenDAL initiates CreateMultipartUpload + UploadPart before before_commit runs.
+    let size = S3_MULTIPART_PART_SIZE * 2 + 512 * 1024;
+    let payload: Vec<u8> = (0..size)
+        .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+        .collect();
+    let aborts_before = srv.abort_count().await;
+
+    let err = ep
+        .write_stream(
+            "s3-mp-cancel",
+            &rel("cancelled.bin"),
+            size as u64,
+            1_700_000_000_000,
+            reader_of(&payload),
+            None,
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    // Fire cooperative cancel BEFORE returning Err so AbortMultipartUpload runs
+                    // while cancel is already active (must succeed via with_uncancellable_cleanup).
+                    let _ = tx.send(true);
+                    Err(StorageError::Transient("cancelled in hook".to_owned()))
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, StorageError::Transient(_)));
+    assert!(
+        srv.abort_count().await > aborts_before,
+        "AbortMultipartUpload must run even after cancel fired (I4)"
+    );
+    assert_eq!(
+        srv.active_multipart_uploads().await,
+        0,
+        "no leaked multipart uploads allowed after cancel (I4)"
+    );
+    assert!(srv.read_object("cancelled.bin").await.is_none());
+}
+
+#[tokio::test]
+async fn s3_long_retry_after_exceeding_sigv4_budget_returns_throttled_without_sleeping() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-sigv4-cap", "AKIA", "secret", None).await;
+    // 700 s > MAX_SIGV4_REPLAY_BUDGET (600 s): must NOT sleep and replay stale x-amz-date.
+    srv.enqueue_throttle(429, Some(700)).await;
+    srv.take_requests().await;
+
+    let started = std::time::Instant::now();
+    let err = ep.stat(&rel("any.txt")).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(
+            err,
+            StorageError::Throttled {
+                retry_after_secs: 700
+            }
+        ),
+        "expected Throttled(700) without replaying stale SigV4 headers, got {err:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected immediate return when Retry-After exceeds SigV4 replay budget, took {elapsed:?}"
+    );
+    assert_eq!(srv.take_requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn s3_unverified_mutation_disables_blind_retry_on_503() {
+    use sumsync_remote::common::RetryPolicy;
+
+    let srv = TestS3Server::start(MockS3Config {
+        bucket: "uncond-bucket".to_owned(),
+        enforce_conditionals: true,
+        ..Default::default()
+    })
+    .await;
+    srv.set_ignore_put_if_match(true).await;
+    srv.seed_object("doc.txt", b"original").await;
+
+    let ep = make_endpoint(&srv, "s3-uncond-del", "AKIA", "secret", None)
+        .await
+        .with_retry_policy(RetryPolicy {
+            max_retries: 3,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        });
+    ep.probe_root().await.unwrap();
+    assert!(!ep.capabilities().supports_atomic_rename);
+
+    let entry = ep.stat(&rel("doc.txt")).await.unwrap().expect("doc exists");
+    srv.take_requests().await;
+    srv.fail_next_delete_key("doc.txt", 503).await;
+
+    let err = ep
+        .delete_entry_if_unchanged(&rel("doc.txt"), &ExpectedEntryState::from_entry(&entry))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Throttled { .. }),
+        "expected unverified S3 DELETE to fail closed without blind retry, got {err:?}"
+    );
+    let deletes = srv
+        .take_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.method == "DELETE" && r.key == "doc.txt")
+        .count();
+    assert_eq!(deletes, 1, "unverified DELETE must issue only 1 attempt");
+    assert_eq!(
+        srv.read_object("doc.txt").await.as_deref(),
+        Some(&b"original"[..])
     );
 }
 

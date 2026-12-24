@@ -253,9 +253,23 @@ async fn error_mapping_423_locked_and_429_503_retry_after() {
         "expected TargetLocked, got {err:?}"
     );
 
+    // Use max_retries = 0 so this test verifies exact 429/503 Retry-After mapping without sleeping.
+    let ep_no_retry = make_endpoint(
+        &srv,
+        "dav-err-no-retry",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_retry_policy(sumsync_remote::common::RetryPolicy {
+        max_retries: 0,
+        base_delay: std::time::Duration::ZERO,
+        max_delay: std::time::Duration::ZERO,
+        ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+    });
+
     // 429 Too Many Requests with Retry-After -> Throttled { retry_after_secs: 42 }.
     srv.queue_throttle(429, Some(42)).await;
-    let err = ep.stat(&rel("locked.txt")).await.unwrap_err();
+    let err = ep_no_retry.stat(&rel("locked.txt")).await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -268,7 +282,7 @@ async fn error_mapping_423_locked_and_429_503_retry_after() {
 
     // 503 Service Unavailable with Retry-After -> Throttled { retry_after_secs: 15 }.
     srv.queue_throttle(503, Some(15)).await;
-    let err = ep.stat(&rel("locked.txt")).await.unwrap_err();
+    let err = ep_no_retry.stat(&rel("locked.txt")).await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -549,7 +563,13 @@ async fn mid_stream_put_drop_returns_error_without_corrupting_target() {
     let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
     srv.seed_file("safe.txt", b"intact-v1").await;
 
-    let ep = make_endpoint(&srv, "dav-drop", None, Arc::new(MemorySecretStore::new()));
+    let ep = make_endpoint(&srv, "dav-drop", None, Arc::new(MemorySecretStore::new()))
+        .with_retry_policy(sumsync_remote::common::RetryPolicy {
+            max_retries: 0,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+        });
     ep.probe_root().await.unwrap();
     // Arm the mid-stream drop AFTER probe_root() so probe temp files don't consume it.
     srv.drop_put_matching(Some(".sumsync.tmp.".to_owned()))
@@ -1804,5 +1824,399 @@ async fn read_stream_and_compute_hash_use_single_get_and_fail_closed_on_anomalie
             || err.to_string().contains("EOF")
             || err.to_string().contains("error decoding response body"),
         "expected premature EOF / truncated body error, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn webdav_retries_transient_502_and_429_across_ops_and_preserves_headers() {
+    use sumsync_remote::common::RetryPolicy;
+    use tokio::io::AsyncReadExt;
+
+    let zero_retry = RetryPolicy {
+        max_retries: 3,
+        base_delay: std::time::Duration::ZERO,
+        max_delay: std::time::Duration::ZERO,
+        ..RetryPolicy::bounded_defaults()
+    };
+
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let ep = make_endpoint(&srv, "dav-retry", None, Arc::new(MemorySecretStore::new()))
+        .with_retry_policy(zero_retry.clone());
+    ep.probe_root().await.expect("probe succeeds");
+
+    // 1. PROPFIND: transient 502 then 429 (Retry-After: 0) -> 207 succeeds.
+    srv.queue_method_status("PROPFIND", 502, None).await;
+    srv.queue_method_status("PROPFIND", 429, Some(0)).await;
+    let ScanResult::Full { .. } = ep.scan(None).await.expect("scan retries past 502/429") else {
+        panic!("expected Full scan");
+    };
+
+    // 2. MKCOL: transient 503 (Retry-After: 0) -> succeeds.
+    srv.queue_method_status("MKCOL", 503, Some(0)).await;
+    ep.create_dir_all(&rel("nested/dir"))
+        .await
+        .expect("MKCOL retries past 503");
+
+    // 3. Buffered PUT (<= 8 MiB on atomic server, temp staging with If-None-Match: *): 502 -> 201!
+    srv.queue_method_status("PUT", 502, None).await;
+    let payload = b"retry-put-payload";
+    let receipt = ep
+        .write_stream(
+            "op-put-retry",
+            &rel("nested/dir/leaflet.js"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            reader_of(payload),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("buffered PUT retries past 502");
+    assert_eq!(receipt.bytes_written, payload.len() as u64);
+    assert_eq!(
+        srv.read_file("nested/dir/leaflet.js").await.as_deref(),
+        Some(&payload[..])
+    );
+
+    // 4. GET: transient 502 -> 200 succeeds.
+    srv.queue_method_status("GET", 502, None).await;
+    let mut rd = ep
+        .read_stream(&rel("nested/dir/leaflet.js"), 0)
+        .await
+        .expect("GET retries past 502");
+    let mut got = Vec::new();
+    rd.read_to_end(&mut got).await.expect("read body");
+    assert_eq!(got, payload);
+
+    // 5. Conditional MOVE: transient 502 + 504 -> 201/204 succeeds and preserves headers.
+    let src_entry = ep
+        .stat(&rel("nested/dir/leaflet.js"))
+        .await
+        .unwrap()
+        .expect("src exists");
+    srv.queue_method_status("MOVE", 502, None).await;
+    srv.queue_method_status("MOVE", 504, None).await;
+    let moved = ep
+        .move_entry_if_unchanged(
+            &rel("nested/dir/leaflet.js"),
+            &rel("nested/dir/leaflet-moved.js"),
+            &ExpectedEntryState::from_entry(&src_entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("MOVE retries past 502/504");
+    assert_eq!(moved.path, rel("nested/dir/leaflet-moved.js"));
+
+    // 6. Conditional DELETE: transient 429 + 500 -> 204 succeeds and preserves If-Match.
+    srv.queue_method_status("DELETE", 429, Some(0)).await;
+    srv.queue_method_status("DELETE", 500, None).await;
+    ep.delete_entry_if_unchanged(
+        &rel("nested/dir/leaflet-moved.js"),
+        &ExpectedEntryState::from_entry(&moved),
+    )
+    .await
+    .expect("DELETE retries past 429/500");
+    assert!(srv.read_file("nested/dir/leaflet-moved.js").await.is_none());
+
+    // 7. Fail-fast on non-retryable 412 / 401 / 403 (exactly 1 request each, zero retries).
+    srv.seed_file("auth.txt", b"secret").await;
+    srv.reset_method_counts().await;
+    srv.queue_method_status("GET", 412, None).await;
+    let Err(err) = ep.read_stream(&rel("auth.txt"), 0).await else {
+        panic!("expected 412 error on GET");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(srv.method_count("GET").await, 1);
+
+    srv.reset_method_counts().await;
+    srv.queue_method_status("GET", 401, None).await;
+    let Err(err) = ep.read_stream(&rel("auth.txt"), 0).await else {
+        panic!("expected 401 error on GET");
+    };
+    assert!(matches!(err, StorageError::PermissionDenied(_)));
+    assert_eq!(srv.method_count("GET").await, 1);
+
+    srv.reset_method_counts().await;
+    srv.queue_method_status("GET", 403, None).await;
+    let Err(err) = ep.read_stream(&rel("auth.txt"), 0).await else {
+        panic!("expected 403 error on GET");
+    };
+    assert!(matches!(err, StorageError::PermissionDenied(_)));
+    assert_eq!(srv.method_count("GET").await, 1);
+}
+
+#[tokio::test]
+async fn webdav_uncertain_commit_502_on_if_none_match_fails_closed_without_clobbering() {
+    use sumsync_remote::common::RetryPolicy;
+
+    // 1. Server enforces If-None-Match: * (verified by probe_root): retry gets 412 -> fails closed.
+    let srv_enforced = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        ..Default::default()
+    })
+    .await;
+    let ep_enforced = make_endpoint(
+        &srv_enforced,
+        "dav-uc-enforced",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        base_delay: std::time::Duration::ZERO,
+        max_delay: std::time::Duration::ZERO,
+        ..RetryPolicy::bounded_defaults()
+    });
+    ep_enforced.probe_root().await.unwrap();
+
+    srv_enforced.arm_commit_then_fail_put(502).await;
+    let err = ep_enforced
+        .write_stream(
+            "op-uc-1",
+            &rel("once.txt"),
+            b"first".len() as u64,
+            0,
+            reader_of(b"first"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected fail-closed PreconditionFailed on uncertain-commit 502 with If-None-Match: *, got {err:?}"
+    );
+    assert_eq!(
+        srv_enforced.read_file("once.txt").await.as_deref(),
+        Some(&b"first"[..])
+    );
+
+    // 2. Server ignores If-None-Match: * (unverified): stat_wire detects existing resource and
+    //    refuses to send a second PUT!
+    let srv_unverified = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        ..Default::default()
+    })
+    .await;
+    srv_unverified.set_ignore_put_if_none_match(true).await;
+    let ep_unverified = make_endpoint(
+        &srv_unverified,
+        "dav-uc-unverified",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        base_delay: std::time::Duration::ZERO,
+        max_delay: std::time::Duration::ZERO,
+        ..RetryPolicy::bounded_defaults()
+    });
+    ep_unverified.probe_root().await.unwrap();
+    let puts_before = srv_unverified.put_count().await;
+
+    srv_unverified.arm_commit_then_fail_put(504).await;
+    let err = ep_unverified
+        .write_stream(
+            "op-uc-2",
+            &rel("once2.txt"),
+            b"first2".len() as u64,
+            0,
+            reader_of(b"first2"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected fail-closed PreconditionFailed on unverified uncertain-commit 504, got {err:?}"
+    );
+    assert_eq!(
+        srv_unverified.put_count().await,
+        puts_before + 1,
+        "must NOT send a second PUT when uncertain-commit stat_wire sees resource exists"
+    );
+}
+
+#[tokio::test]
+async fn webdav_non_atomic_put_backoff_aborts_promptly_on_cancel() {
+    use std::time::Duration;
+    use sumsync_remote::common::RetryPolicy;
+
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        ..Default::default()
+    })
+    .await;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let ep = make_endpoint(
+        &srv,
+        "dav-put-cancel",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        base_delay: Duration::from_secs(30),
+        max_delay: Duration::from_secs(60),
+        ..RetryPolicy::bounded_defaults()
+    })
+    .with_cancel_signal(rx);
+    ep.probe_root().await.unwrap();
+
+    srv.queue_method_status("PUT", 429, Some(300)).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = tx.send(true);
+    });
+
+    let started = std::time::Instant::now();
+    let err = ep
+        .write_stream(
+            "op-put-cancel",
+            &rel("slow-retry.txt"),
+            b"payload".len() as u64,
+            0,
+            reader_of(b"payload"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(matches!(err, StorageError::Transient(_)), "got {err:?}");
+    assert!(err.to_string().contains("cancelled"), "got {err}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "non-atomic buffered PUT retry backoff ignored cancel signal: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn webdav_dir_delete_retry_rechecks_emptiness_before_retrying() {
+    use std::time::Duration;
+    use sumsync_remote::common::RetryPolicy;
+
+    let srv = Arc::new(TestWebDavServer::start(MockWebDavConfig::default()).await);
+    srv.seed_dir("victim").await;
+    let ep = make_endpoint(
+        &srv,
+        "dav-dir-del",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_retry_policy(RetryPolicy {
+        max_retries: 2,
+        base_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+        ..RetryPolicy::bounded_defaults()
+    });
+    let dir_entry = ep.stat(&rel("victim")).await.unwrap().expect("dir exists");
+
+    srv.queue_method_status("DELETE", 503, Some(1)).await;
+    let srv_bg = Arc::clone(&srv);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        srv_bg.seed_file("victim/concurrent.txt", b"keep-me").await;
+    });
+
+    let err = ep
+        .delete_entry_if_unchanged(&rel("victim"), &ExpectedEntryState::from_entry(&dir_entry))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "directory DELETE retry must re-verify emptiness and fail closed (I2/I10), got {err:?}"
+    );
+    assert_eq!(
+        srv.read_file("victim/concurrent.txt").await.as_deref(),
+        Some(&b"keep-me"[..]),
+        "concurrently created child inside directory MUST be preserved (I2/I10)"
+    );
+}
+
+#[tokio::test]
+async fn webdav_unverified_inm_429_retry_rechecks_absence_after_backoff() {
+    use std::time::Duration;
+    use sumsync_remote::common::RetryPolicy;
+
+    let srv = Arc::new(
+        TestWebDavServer::start(MockWebDavConfig {
+            atomic_move_overwrite: false,
+            ..Default::default()
+        })
+        .await,
+    );
+    srv.set_ignore_put_if_none_match(true).await;
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-inm-429-race",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_retry_policy(RetryPolicy {
+        max_retries: 2,
+        base_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+        ..RetryPolicy::bounded_defaults()
+    });
+    ep.probe_root().await.unwrap();
+    let puts_before = srv.put_count().await;
+    srv.reset_method_counts().await;
+
+    srv.queue_method_status("PUT", 429, Some(1)).await;
+    let srv_bg = Arc::clone(&srv);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        srv_bg.seed_file("race.txt", b"concurrent-winner").await;
+    });
+
+    let err = ep
+        .write_stream(
+            "op-inm-429-race",
+            &rel("race.txt"),
+            b"loser".len() as u64,
+            0,
+            reader_of(b"loser"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "unverified If-None-Match: * PUT must re-stat after 429 backoff and fail closed (I2), got {err:?}"
+    );
+    assert_eq!(
+        srv.read_file("race.txt").await.as_deref(),
+        Some(&b"concurrent-winner"[..]),
+        "concurrently created file MUST NOT be clobbered during 429 retry backoff (I2)"
+    );
+    assert_eq!(
+        srv.method_count("PUT").await,
+        1,
+        "must NOT send a second PUT after stat_wire sees resource exists"
+    );
+    assert_eq!(
+        srv.put_count().await,
+        puts_before,
+        "no PUT may reach commit handler after concurrent file appears during 429 backoff"
     );
 }

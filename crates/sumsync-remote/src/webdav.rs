@@ -43,8 +43,9 @@ use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::common::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HTTP_READ_TIMEOUT_MS, RemoteFailureKind, RemoteProtocol,
-    RemoteSecretField, build_http_client, classify_remote_failure, extract_opendal_transport_error,
-    remote_secret_key, validate_remote_base_path, validate_remote_endpoint_url,
+    RemoteSecretField, RetryPolicy, build_http_client, classify_remote_failure,
+    extract_opendal_transport_error, remote_secret_key, validate_remote_base_path,
+    validate_remote_endpoint_url,
 };
 
 mod http;
@@ -131,6 +132,7 @@ pub struct WebDavEndpoint {
     pub(crate) connect_timeout: Duration,
     pub(crate) read_timeout: Duration,
     pub(crate) normalized_root: String,
+    pub(crate) retry_policy: RetryPolicy,
     pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) operator: tokio::sync::OnceCell<Operator>,
     pub(crate) stream_client: tokio::sync::OnceCell<reqwest::Client>,
@@ -189,6 +191,7 @@ impl WebDavEndpoint {
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             read_timeout: Duration::from_millis(DEFAULT_HTTP_READ_TIMEOUT_MS),
             normalized_root,
+            retry_policy: RetryPolicy::bounded_defaults(),
             cancel: None,
             operator: tokio::sync::OnceCell::new(),
             stream_client: tokio::sync::OnceCell::new(),
@@ -243,6 +246,13 @@ impl WebDavEndpoint {
         if !folder.is_empty() {
             self.version_folder = folder;
         }
+        self
+    }
+
+    /// Overrides the bounded retry/backoff policy used for transient HTTP and transport retries.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
         self
     }
 

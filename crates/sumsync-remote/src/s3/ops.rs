@@ -28,7 +28,10 @@ use super::{
     S3_MULTIPART_PART_SIZE, S3Endpoint, entry_from_metadata, map_s3_error, multipart_part_size_for,
     verify_expected_state,
 };
-use crate::common::{format_http_transport_error, is_system_scan_entry, normalize_sibling_names};
+use crate::common::{
+    format_http_transport_error, is_cancel_active, is_retryable_http_status, is_system_scan_entry,
+    normalize_sibling_names, sleep_backoff_cancellable,
+};
 use crate::webdav::{parse_retry_after_secs, strong_if_match_value};
 
 /// Bounded streaming chunk size (`64 KiB`).
@@ -115,7 +118,13 @@ impl MultipartAbortGuard {
     async fn abort_now(&mut self) {
         self.armed = false;
         if let Some(mut writer) = self.slot.lock().await.take() {
-            let _ = with_s3_http_context(S3HttpRequestOverrides::default(), writer.abort()).await;
+            // Run AbortMultipartUpload inside an uncancellable cleanup scope so an active
+            // cancel signal never short-circuits abort and leaks the multipart upload (**I4**).
+            let _ = sumsync_storage::with_uncancellable_cleanup(with_s3_http_context(
+                S3HttpRequestOverrides::default(),
+                writer.abort(),
+            ))
+            .await;
         }
     }
 }
@@ -129,8 +138,11 @@ impl Drop for MultipartAbortGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Some(mut writer) = slot.lock().await.take() {
-                    let _ = with_s3_http_context(S3HttpRequestOverrides::default(), writer.abort())
-                        .await;
+                    let _ = sumsync_storage::with_uncancellable_cleanup(with_s3_http_context(
+                        S3HttpRequestOverrides::default(),
+                        writer.abort(),
+                    ))
+                    .await;
                 }
             });
         }
@@ -836,8 +848,17 @@ impl StorageEndpoint for S3Endpoint {
                 fut = fut.if_match(etag);
             }
 
-            let (put_res, put_cap) =
-                with_s3_http_context(S3HttpRequestOverrides::default(), fut).await;
+            let disable_put_retry = expected_target.is_some_and(|exp| {
+                !caps.supports_atomic_rename || (exp.exists && if_match.is_none())
+            });
+            let (put_res, put_cap) = with_s3_http_context(
+                S3HttpRequestOverrides {
+                    disable_retry: disable_put_retry,
+                    ..S3HttpRequestOverrides::default()
+                },
+                fut,
+            )
+            .await;
             put_res.map_err(|err| map_s3_error(&err, &put_cap, Some(path), false))?;
 
             (bytes_written, stream_hash, source_hash, put_cap.last_etag)
@@ -956,10 +977,20 @@ impl StorageEndpoint for S3Endpoint {
                 }
             };
 
+            let disable_complete_retry = expected_target.is_some_and(|exp| {
+                !caps.supports_atomic_rename || (exp.exists && if_match.is_none())
+            });
             let (close_res, close_cap) = {
                 let mut locked = guard.slot.lock().await;
                 if let Some(ref mut w) = *locked {
-                    with_s3_http_context(S3HttpRequestOverrides::default(), w.close()).await
+                    with_s3_http_context(
+                        S3HttpRequestOverrides {
+                            disable_retry: disable_complete_retry,
+                            ..S3HttpRequestOverrides::default()
+                        },
+                        w.close(),
+                    )
+                    .await
                 } else {
                     unreachable!("multipart writer unexpectedly missing")
                 }
@@ -1093,77 +1124,185 @@ impl StorageEndpoint for S3Endpoint {
 
         // Sign `CopyObject` directly with AWS SigV4 so `x-amz-copy-source-if-match` is included in
         // `SignedHeaders` (avoiding 403 SignatureDoesNotMatch and closing the source TOCTOU gap,
-        // **I12**).
+        // **I12**). Retry transient HTTP (`408`/`429`/`500`/`502`/`503`/`504`) and transport errors,
+        // re-signing each attempt so `x-amz-date` stays fresh while preserving all preconditions.
+        // When the server lacks a verified precondition header for source or destination, re-verify
+        // `stat_wire` + `verify_expected_state` after backoff before retrying (**I2**/**I12**).
+        let copy_reverify_src = !caps.supports_atomic_rename || src_if_match.is_none();
+        let copy_reverify_dst =
+            !caps.supports_atomic_rename || (expected_target.exists && dst_if_match.is_none());
         let secret_key = self.secret_access_key().await?;
         let from_bucket_key = self.bucket_relative_key(&from_wire);
         let to_bucket_key = self.bucket_relative_key(&to_wire);
-        let copy_req = build_signed_copy_object_request(&SignedCopyObjectParams {
-            endpoint_url: self.config.endpoint_url.as_deref(),
-            region: &self.config.region,
-            bucket: &self.config.bucket,
-            path_style: self.config.path_style,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &secret_key,
-            from_key: &from_bucket_key,
-            to_key: &to_bucket_key,
-            copy_source_if_match: src_if_match.as_deref(),
-            dest_if_match: dst_if_match.as_deref(),
-            dest_if_not_exists: !expected_target.exists,
-        })
-        .map_err(|err| StorageError::Permanent(format!("failed to sign S3 CopyObject: {err}")))?;
-
         let copy_client = self.copy_client().await?;
-        let (parts, body) = copy_req.into_parts();
-        let copy_url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|_| {
-            StorageError::Permanent("failed to parse signed S3 CopyObject URL".to_owned())
-        })?;
-        let copy_resp = copy_client
-            .request(parts.method, copy_url)
-            .headers(parts.headers)
-            .body(body.to_bytes())
-            .send()
-            .await
+        let copy_label = format!("S3 CopyObject '{from}' -> '{to}'");
+        let mut attempt = 0_u32;
+
+        let copy_body_bytes = loop {
+            if is_cancel_active(self.cancel.as_ref()) {
+                return Err(StorageError::Transient(format!("{copy_label} cancelled")));
+            }
+            let copy_req = build_signed_copy_object_request(&SignedCopyObjectParams {
+                endpoint_url: self.config.endpoint_url.as_deref(),
+                region: &self.config.region,
+                bucket: &self.config.bucket,
+                path_style: self.config.path_style,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &secret_key,
+                from_key: &from_bucket_key,
+                to_key: &to_bucket_key,
+                copy_source_if_match: src_if_match.as_deref(),
+                dest_if_match: dst_if_match.as_deref(),
+                dest_if_not_exists: !expected_target.exists,
+            })
             .map_err(|err| {
-                StorageError::Transient(format_http_transport_error(
-                    err,
-                    &format!("S3 CopyObject '{from}' -> '{to}'"),
-                    self.connect_timeout,
-                    self.read_timeout,
-                ))
+                StorageError::Permanent(format!("failed to sign S3 CopyObject: {err}"))
             })?;
-        let copy_status = copy_resp.status().as_u16();
-        let copy_retry_after = copy_resp
-            .headers()
-            .get(http::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_retry_after_secs);
-        if copy_status >= 400 {
-            let cap = CapturedS3HttpResponse {
-                last_status: Some(copy_status),
-                last_retry_after_secs: copy_retry_after,
-                ..CapturedS3HttpResponse::default()
+
+            let (parts, body) = copy_req.into_parts();
+            let copy_url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|_| {
+                StorageError::Permanent("failed to parse signed S3 CopyObject URL".to_owned())
+            })?;
+            let req = copy_client
+                .request(parts.method, copy_url)
+                .headers(parts.headers)
+                .body(body.to_bytes());
+            let send_res = if sumsync_storage::is_in_cleanup_scope() {
+                req.send().await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = crate::common::wait_for_cancel_watch(self.cancel.as_ref()) => {
+                        return Err(StorageError::Transient(format!(
+                            "{copy_label} cancelled in flight"
+                        )));
+                    }
+                    res = req.send() => res,
+                }
             };
-            let op_err = opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                format!("S3 CopyObject returned HTTP {copy_status}"),
-            );
-            return Err(map_s3_error(&op_err, &cap, Some(to), false));
-        }
-        if !(200..300).contains(&copy_status) {
-            return Err(StorageError::Transient(format!(
-                "S3 CopyObject '{from}' -> '{to}' returned unexpected non-2xx HTTP {copy_status}"
-            )));
-        }
-        // S3 `CopyObject` can report failures inside a `200 OK` XML `<Error>` body; verify
-        // `<CopyObjectResult>` is present before deleting `from_wire` (**I2**).
-        let copy_body_bytes = copy_resp.bytes().await.map_err(|err| {
-            StorageError::Transient(format_http_transport_error(
-                err,
-                &format!("reading S3 CopyObject response '{from}' -> '{to}'"),
-                self.connect_timeout,
-                self.read_timeout,
-            ))
-        })?;
+            let copy_resp = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let storage_err = StorageError::Transient(format_http_transport_error(
+                        err,
+                        &copy_label,
+                        self.connect_timeout,
+                        self.read_timeout,
+                    ));
+                    if !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(StorageError::Transient(format!(
+                                "{copy_label} cancelled during retry backoff"
+                            )));
+                        }
+                        if copy_reverify_src {
+                            let refreshed = stat_wire(op, from, &from_wire, false).await?;
+                            verify_expected_state(
+                                from,
+                                expected_source,
+                                refreshed.as_ref(),
+                                &caps,
+                            )?;
+                        }
+                        if copy_reverify_dst {
+                            let refreshed = stat_wire(op, to, &to_wire, false).await?;
+                            verify_expected_state(to, expected_target, refreshed.as_ref(), &caps)?;
+                        }
+                        continue;
+                    }
+                    return Err(storage_err);
+                }
+            };
+            let copy_status = copy_resp.status().as_u16();
+            let copy_retry_after = copy_resp
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_secs);
+            if is_retryable_http_status(copy_status)
+                && !is_cancel_active(self.cancel.as_ref())
+                && self.retry_policy.should_retry(attempt, true)
+            {
+                let retry_after = copy_retry_after.map(std::time::Duration::from_secs);
+                let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                attempt = attempt.saturating_add(1);
+                drop(copy_resp);
+                if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                    return Err(StorageError::Transient(format!(
+                        "{copy_label} cancelled during retry backoff"
+                    )));
+                }
+                if copy_reverify_src {
+                    let refreshed = stat_wire(op, from, &from_wire, false).await?;
+                    verify_expected_state(from, expected_source, refreshed.as_ref(), &caps)?;
+                }
+                if copy_reverify_dst {
+                    let refreshed = stat_wire(op, to, &to_wire, false).await?;
+                    verify_expected_state(to, expected_target, refreshed.as_ref(), &caps)?;
+                }
+                continue;
+            }
+            if copy_status >= 400 {
+                let cap = CapturedS3HttpResponse {
+                    last_status: Some(copy_status),
+                    last_retry_after_secs: copy_retry_after,
+                    ..CapturedS3HttpResponse::default()
+                };
+                let op_err = opendal::Error::new(
+                    opendal::ErrorKind::Unexpected,
+                    format!("S3 CopyObject returned HTTP {copy_status}"),
+                );
+                return Err(map_s3_error(&op_err, &cap, Some(to), false));
+            }
+            if !(200..300).contains(&copy_status) {
+                return Err(StorageError::Transient(format!(
+                    "{copy_label} returned unexpected non-2xx HTTP {copy_status}"
+                )));
+            }
+            // S3 `CopyObject` can report failures inside a `200 OK` XML `<Error>` body; verify
+            // `<CopyObjectResult>` is present before deleting `from_wire` (**I2**).
+            match copy_resp.bytes().await {
+                Ok(bytes) => break bytes,
+                Err(err) => {
+                    let storage_err = StorageError::Transient(format_http_transport_error(
+                        err,
+                        &format!("reading S3 CopyObject response '{from}' -> '{to}'"),
+                        self.connect_timeout,
+                        self.read_timeout,
+                    ));
+                    if !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(StorageError::Transient(format!(
+                                "{copy_label} cancelled during retry backoff"
+                            )));
+                        }
+                        if copy_reverify_src {
+                            let refreshed = stat_wire(op, from, &from_wire, false).await?;
+                            verify_expected_state(
+                                from,
+                                expected_source,
+                                refreshed.as_ref(),
+                                &caps,
+                            )?;
+                        }
+                        if copy_reverify_dst {
+                            let refreshed = stat_wire(op, to, &to_wire, false).await?;
+                            verify_expected_state(to, expected_target, refreshed.as_ref(), &caps)?;
+                        }
+                        continue;
+                    }
+                    return Err(storage_err);
+                }
+            }
+        };
         let copy_body = String::from_utf8_lossy(&copy_body_bytes);
         if copy_body.contains("<Error>")
             || copy_body.contains(":Error>")
@@ -1174,9 +1313,11 @@ impl StorageEndpoint for S3Endpoint {
             )));
         }
 
+        let disable_src_del_retry = !caps.supports_atomic_rename || src_if_match.is_none();
         let (del_res, del_cap) = with_s3_http_context(
             S3HttpRequestOverrides {
                 delete_if_match: src_if_match,
+                disable_retry: disable_src_del_retry,
                 ..S3HttpRequestOverrides::default()
             },
             op.delete(&from_wire),
@@ -1276,9 +1417,11 @@ impl StorageEndpoint for S3Endpoint {
 
         let delete_if_match =
             strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()));
+        let disable_del_retry = !caps.supports_atomic_rename || delete_if_match.is_none();
         let (del_res, del_cap) = with_s3_http_context(
             S3HttpRequestOverrides {
                 delete_if_match,
+                disable_retry: disable_del_retry,
                 ..S3HttpRequestOverrides::default()
             },
             op.delete(&wire),

@@ -231,7 +231,7 @@ impl StorageEndpoint for SmbEndpoint {
     async fn probe_root(&self) -> Result<RootInfo, StorageError> {
         let root = self.remote_root();
         let session = self
-            .with_session(|session| {
+            .with_session_retry(|session| {
                 let root = root.clone();
                 async move {
                     verify_root_reachable(&session, &self.config.share, &root).await?;
@@ -287,7 +287,7 @@ impl StorageEndpoint for SmbEndpoint {
         _cursor: Option<&str>,
         options: &ScanOptions,
     ) -> Result<ScanResult, StorageError> {
-        self.with_session(|session| async move {
+        self.with_session_retry(|session| async move {
             let root = self.remote_root();
             verify_root_reachable(&session, &self.config.share, &root).await?;
 
@@ -450,28 +450,34 @@ impl StorageEndpoint for SmbEndpoint {
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         let remote = self.remote_path(path)?;
-        self.with_session(|session| async move {
-            let Some(meta) = session.stat(&remote, Some(path)).await? else {
-                return Ok(None);
-            };
-            Ok(Some(entry_from_meta(path.clone(), &meta)))
+        self.with_session_retry(|session| {
+            let remote = remote.clone();
+            async move {
+                let Some(meta) = session.stat(&remote, Some(path)).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(entry_from_meta(path.clone(), &meta)))
+            }
         })
         .await
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         let remote = self.remote_path(path)?;
-        self.with_session(|session| async move {
-            let Some(meta) = session.stat(&remote, Some(path)).await? else {
-                return Err(StorageError::Permanent(format!("file not found: '{path}'")));
-            };
-            if meta.is_directory || meta.is_link {
-                return Err(StorageError::Permanent(format!(
-                    "read_stream target '{path}' is not a regular file"
-                )));
+        self.with_session_retry(|session| {
+            let remote = remote.clone();
+            async move {
+                let Some(meta) = session.stat(&remote, Some(path)).await? else {
+                    return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+                };
+                if meta.is_directory || meta.is_link {
+                    return Err(StorageError::Permanent(format!(
+                        "read_stream target '{path}' is not a regular file"
+                    )));
+                }
+                self.with_lock_retry(|| session.read_stream(&remote, offset, path))
+                    .await
             }
-            self.with_lock_retry(|| session.read_stream(&remote, offset, path))
-                .await
         })
         .await
     }
@@ -660,7 +666,7 @@ impl StorageEndpoint for SmbEndpoint {
     }
 
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
-        self.with_session(|session| async move {
+        self.with_session_retry(|session| async move {
             let mut rel_prefix: Option<RelPath> = None;
 
             for segment in path.segments() {
@@ -958,12 +964,15 @@ impl StorageEndpoint for SmbEndpoint {
         alg: HashAlgorithm,
     ) -> Result<ContentHash, StorageError> {
         let remote = self.remote_path(path)?;
-        self.with_session(|session| async move {
-            if session.stat(&remote, Some(path)).await?.is_none() {
-                return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+        self.with_session_retry(|session| {
+            let remote = remote.clone();
+            async move {
+                if session.stat(&remote, Some(path)).await?.is_none() {
+                    return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+                }
+                self.with_lock_retry(|| session.compute_file_hash(&remote, alg, path))
+                    .await
             }
-            self.with_lock_retry(|| session.compute_file_hash(&remote, alg, path))
-                .await
         })
         .await
     }
@@ -975,14 +984,17 @@ impl StorageEndpoint for SmbEndpoint {
         alg: HashAlgorithm,
     ) -> Result<ContentHash, StorageError> {
         let temp_remote = self.temp_remote_path(path, op_id)?;
-        self.with_session(|session| async move {
-            if session.stat(&temp_remote, Some(path)).await?.is_none() {
-                return Err(StorageError::Permanent(format!(
-                    "temp file '{temp_remote}' (op '{op_id}' for '{path}') does not exist"
-                )));
+        self.with_session_retry(|session| {
+            let temp_remote = temp_remote.clone();
+            async move {
+                if session.stat(&temp_remote, Some(path)).await?.is_none() {
+                    return Err(StorageError::Permanent(format!(
+                        "temp file '{temp_remote}' (op '{op_id}' for '{path}') does not exist"
+                    )));
+                }
+                self.with_lock_retry(|| session.compute_file_hash(&temp_remote, alg, path))
+                    .await
             }
-            self.with_lock_retry(|| session.compute_file_hash(&temp_remote, alg, path))
-                .await
         })
         .await
     }

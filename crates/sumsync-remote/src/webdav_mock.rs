@@ -136,6 +136,11 @@ struct ServerState {
     ignore_get_range: bool,
     /// Optional forced `Content-Range` header on the next `206` `GET`.
     override_next_get_content_range: Option<String>,
+    /// Per-method queued HTTP failure responses `(status, retry_after_secs)`.
+    fail_method_queue: BTreeMap<String, VecDeque<(u16, Option<u64>)>>,
+    /// One-shot uncertain-commit fault: commits the `PUT` node AND replies with this status
+    /// (e.g. `502` or `504`).
+    commit_then_fail_put: Option<u16>,
     /// Per-HTTP-method request counts.
     method_counts: BTreeMap<String, u64>,
 }
@@ -187,6 +192,8 @@ impl ServerState {
             truncate_next_get_bytes: None,
             ignore_get_range: false,
             override_next_get_content_range: None,
+            fail_method_queue: BTreeMap::new(),
+            commit_then_fail_put: None,
             method_counts: BTreeMap::new(),
         }
     }
@@ -443,6 +450,29 @@ impl TestWebDavServer {
             .await
             .throttle_queue
             .push_back((status, retry_after_secs));
+    }
+
+    /// Queues a one-shot HTTP error response for the given HTTP `method` (e.g. `"PUT"`, `"MOVE"`,
+    /// `"DELETE"`, `"MKCOL"`, `"PROPFIND"`, `"GET"`).
+    pub async fn queue_method_status(
+        &self,
+        method: &str,
+        status: u16,
+        retry_after_secs: Option<u64>,
+    ) {
+        self.state
+            .lock()
+            .await
+            .fail_method_queue
+            .entry(method.to_ascii_uppercase())
+            .or_default()
+            .push_back((status, retry_after_secs));
+    }
+
+    /// Arms a one-shot uncertain-commit fault on the next `PUT`: writes the uploaded bytes into
+    /// server state and THEN returns `status` (e.g. `502` or `504`).
+    pub async fn arm_commit_then_fail_put(&self, status: u16) {
+        self.state.lock().await.commit_then_fail_put = Some(status);
     }
 
     /// Forces the next `MOVE` request to fail with `500 Internal Server Error`.
@@ -910,6 +940,20 @@ async fn handle_connection(
         return write_response(&mut stream, status, reason, &hdrs, b"throttled").await;
     }
 
+    // 2b. Per-method queued HTTP failure responses (for targeted retry tests).
+    if let Some((status, retry_after)) = st
+        .fail_method_queue
+        .get_mut(&req.method.to_ascii_uppercase())
+        .and_then(VecDeque::pop_front)
+    {
+        drop(st);
+        let mut hdrs = Vec::new();
+        if let Some(secs) = retry_after {
+            hdrs.push(("Retry-After", secs.to_string()));
+        }
+        return write_response(&mut stream, status, "Injected Failure", &hdrs, b"injected").await;
+    }
+
     let Some(rel) = st.normalize_request_path(uri_path) else {
         drop(st);
         return write_response(&mut stream, 404, "Not Found", &[], b"outside root").await;
@@ -1190,6 +1234,17 @@ async fn handle_connection(
                     canonical_path: rel,
                 },
             );
+            if let Some(fail_status) = st.commit_then_fail_put.take() {
+                drop(st);
+                return write_response(
+                    &mut stream,
+                    fail_status,
+                    "Bad Gateway",
+                    &[],
+                    b"committed before gateway error",
+                )
+                .await;
+            }
             drop(st);
             let mut hdrs = Vec::new();
             if !omit_last_mod {
