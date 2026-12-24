@@ -2068,3 +2068,185 @@ async fn malformed_next_expected_ranges_and_expiration_date_time_fail_closed() {
         );
     }
 }
+
+#[tokio::test]
+async fn chunked_upload_cancels_promptly_during_retry_after_and_preserves_checkpointed_session() {
+    let server = MockGraphServer::start().await;
+    let chunk_size = UPLOAD_CHUNK_ALIGNMENT;
+    let total_len = chunk_size * 3;
+    let total_size = total_len as u64;
+    let payload = deterministic_payload(total_len, 0x5A);
+    let path = rel("cancel-throttle.bin");
+    let mtime_ms = 1_700_000_000_000_i64;
+    let session_url = upload_session_url(&server, "sess-cancel-throttle");
+
+    // 1. createUploadSession -> 200 OK
+    server.enqueue(MockResponse::ok_json(&json!({
+        "uploadUrl": session_url,
+        "expirationDateTime": "2099-01-01T00:00:00Z",
+        "nextExpectedRanges": ["0-"]
+    })));
+    // 2. Chunk 0 -> 202 Accepted (checkpoint will be persisted!)
+    server.enqueue(MockResponse::json(
+        StatusCode::ACCEPTED,
+        &json!({
+            "expirationDateTime": "2099-01-01T01:00:00Z",
+            "nextExpectedRanges": [format!("{chunk_size}-")]
+        }),
+    ));
+    // 3. Chunk 1 -> 429 Too Many Requests with long Retry-After: 60
+    server.enqueue(
+        MockResponse::text(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"activityLimitReached","message":"throttled"}}"#,
+        )
+        .with_header("retry-after", "60"),
+    );
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_in_cb = cancel.clone();
+    let mut graph_cfg = GraphClientConfig::with_base_url(server.base_url());
+    graph_cfg.max_jitter = Duration::ZERO;
+    graph_cfg.max_retries = 4;
+    let cfg = OneDriveEndpointConfig::personal_root("od-cancel")
+        .with_graph_config(graph_cfg)
+        .with_upload_chunk_size(chunk_size);
+    let endpoint = OneDriveEndpoint::new(cfg, Arc::new(StaticTokenProvider::new(SECRET_TOKEN)))
+        .expect("build endpoint")
+        .with_cancel_token(cancel.clone());
+
+    let checkpoints = Arc::new(AtomicUsize::new(0));
+    let checkpoints_cb = checkpoints.clone();
+    let on_checkpoint = CheckpointCallback::new(move |rctx| {
+        let checkpoints_cb = checkpoints_cb.clone();
+        let cancel_in_cb = cancel_in_cb.clone();
+        async move {
+            checkpoints_cb.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(rctx.bytes_transferred, chunk_size as u64);
+            // Fire cancellation shortly after chunk 0 is checkpointed so chunk 1 hits 429 sleep.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                cancel_in_cb.cancel();
+            });
+            Ok(())
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let err = endpoint
+        .write_stream(
+            "op-cancel-throttle",
+            &path,
+            total_size,
+            mtime_ms,
+            Box::pin(Cursor::new(payload)),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            on_checkpoint,
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient cancellation error, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancellation stalled on 60s Retry-After sleep: took {elapsed:?}"
+    );
+    assert_eq!(checkpoints.load(Ordering::Acquire), 1);
+
+    // Must NOT DELETE the checkpointed upload session (Invariant I4d).
+    let reqs = server.recorded_requests();
+    assert!(
+        reqs.iter().all(|r| r.method != "DELETE"),
+        "checkpointed upload session must never be DELETEd on cancellation (I4d): {reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn uncheckpointed_cancel_sends_cleanup_delete_and_cleanup_scope_runs_stat() {
+    let server = MockGraphServer::start().await;
+    let chunk_size = UPLOAD_CHUNK_ALIGNMENT;
+    let total_len = chunk_size * 2;
+    let total_size = total_len as u64;
+    let payload = deterministic_payload(total_len, 0x33);
+    let path = rel("cancel-cleanup.bin");
+    let mtime_ms = 1_700_000_000_000_i64;
+    let session_url = upload_session_url(&server, "sess-uncheckpointed-cancel");
+
+    // 1. createUploadSession -> 200 OK
+    server.enqueue(MockResponse::ok_json(&json!({
+        "uploadUrl": session_url,
+        "expirationDateTime": "2099-01-01T00:00:00Z",
+        "nextExpectedRanges": ["0-"]
+    })));
+    // 2. Chunk 0 -> 503 with long Retry-After (no checkpoint persisted yet!)
+    server.enqueue(
+        MockResponse::text(StatusCode::SERVICE_UNAVAILABLE, "busy")
+            .with_header("retry-after", "60"),
+    );
+    // 3. Best-effort cleanup DELETE <uploadUrl> -> 204 No Content
+    server.enqueue(MockResponse::empty(StatusCode::NO_CONTENT));
+    // 4. Post-cancel stat inside `with_uncancellable_cleanup` -> 404 Not Found
+    server.enqueue(MockResponse::empty(StatusCode::NOT_FOUND));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let mut graph_cfg = GraphClientConfig::with_base_url(server.base_url());
+    graph_cfg.max_jitter = Duration::ZERO;
+    let cfg = OneDriveEndpointConfig::personal_root("od-cleanup")
+        .with_graph_config(graph_cfg)
+        .with_upload_chunk_size(chunk_size);
+    let endpoint = OneDriveEndpoint::new(cfg, Arc::new(StaticTokenProvider::new(SECRET_TOKEN)))
+        .expect("build endpoint")
+        .with_cancel_token(cancel.clone());
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_task.cancel();
+    });
+
+    let err = endpoint
+        .write_stream(
+            "op-uncheckpointed-cancel",
+            &path,
+            total_size,
+            mtime_ms,
+            Box::pin(Cursor::new(payload)),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::Transient(_)));
+    assert!(cancel.is_cancelled());
+
+    // Even though `cancel` is already fired, `best_effort_cancel_upload_session` MUST send DELETE.
+    let reqs = server.recorded_requests();
+    assert!(
+        reqs.iter().any(|r| r.method == "DELETE"),
+        "expected cleanup DELETE <uploadUrl> to run despite fired cancel token (I3): {reqs:?}"
+    );
+
+    // Operations inside `with_uncancellable_cleanup` (victim restore / swap rollback) MUST run
+    // promptly without waiting out a stale 60s throttle window from the cancelled upload.
+    let stat_started = std::time::Instant::now();
+    let stat_res = sumsync_storage::with_uncancellable_cleanup(endpoint.stat(&path)).await;
+    let stat_elapsed = stat_started.elapsed();
+    assert!(
+        matches!(stat_res, Ok(None)),
+        "stat inside with_uncancellable_cleanup must not be aborted by cancel token: {stat_res:?}"
+    );
+    assert!(
+        stat_elapsed < Duration::from_secs(5),
+        "stat inside with_uncancellable_cleanup stalled on stale throttle deadline: {stat_elapsed:?}"
+    );
+}

@@ -188,6 +188,15 @@ impl OneDriveEndpoint {
         &self.client
     }
 
+    /// Attaches a cooperative [`tokio_util::sync::CancellationToken`] so retry/throttle backoffs,
+    /// concurrency waits, in-flight HTTP calls, and multi-chunk transfers stop promptly while
+    /// preserving checkpointed upload sessions (**I4d**).
+    #[must_use]
+    pub fn with_cancel_token(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.client = self.client.with_cancel_token(cancel);
+        self
+    }
+
     /// Returns the configured drive ID, if an explicit drive was specified.
     pub fn drive_id(&self) -> Option<&str> {
         self.drive_id.as_deref()

@@ -2769,3 +2769,197 @@ fn sqlite_busy_timeout_exhaustion_readonly_and_raw_corruption_fail_closed() {
         "corrupt baseline_entries row must fail closed with CorruptData, got {bad_base_err:?}"
     );
 }
+
+#[test]
+fn bulk_abort_unstarted_ops_is_fast_preserves_resumable_and_enforces_fencing_i12() {
+    let tmp = TempDir::new("bulk-abort");
+    let db_path = tmp.path.join("state.db");
+    let mut store = StateStore::open(&db_path).unwrap();
+    let job = store
+        .create_job(&sample_job("job-bulk", "Bulk Abort"))
+        .unwrap();
+
+    // Prior lease holds a valid unexpired `resumable` upload session (I4d).
+    let lease1 = store
+        .acquire_lease(&job.job_id, "owner-1", DEFAULT_LEASE_TTL_MS, 1_000)
+        .unwrap();
+    store
+        .start_sync_run(&lease1, "run-1", RunStatus::Running, 1_000)
+        .unwrap();
+    let mut resumable = copy_journal_entry(
+        "run-1",
+        0,
+        "op-resumable-prior",
+        "big.bin",
+        JournalStatus::Resumable,
+        None,
+    );
+    resumable.upload_session_url_enc = Some(vec![1, 2, 3, 4]);
+    resumable.session_expires_ms = Some(9_999_999);
+    resumable.bytes_transferred = 327_680;
+    store.insert_journal_entries(&lease1, &[resumable]).unwrap();
+    store
+        .update_sync_run(
+            &lease1,
+            "run-1",
+            RunStatus::Aborted,
+            SyncRunCounters::default(),
+            Some(2_000),
+            Some("interrupted"),
+        )
+        .unwrap();
+    store.release_lease(&lease1).unwrap();
+
+    // New lease starts a 10,000-op plan (under PRAGMA synchronous = FULL).
+    let lease2 = store
+        .acquire_lease(&job.job_id, "owner-2", DEFAULT_LEASE_TTL_MS, 3_000)
+        .unwrap();
+    store
+        .start_sync_run(&lease2, "run-2", RunStatus::Running, 3_000)
+        .unwrap();
+
+    let pending_count: usize = 10_000;
+    let mut pending_entries = Vec::with_capacity(pending_count);
+    for i in 0..pending_count {
+        let mut entry = copy_journal_entry(
+            "run-2",
+            i as u64,
+            &format!("op-p-{i}"),
+            &format!("dir/{i:05}.bin"),
+            JournalStatus::Pending,
+            None,
+        );
+        if i == 0 {
+            entry.status = JournalStatus::Done;
+        } else if i == 1 {
+            entry.status = JournalStatus::InProgress;
+        }
+        pending_entries.push(entry);
+    }
+    store
+        .insert_journal_entries(&lease2, &pending_entries)
+        .unwrap();
+
+    // Deferred resumable candidate rows to insert as Aborted inside the same transaction.
+    let mut deferred_aborted = Vec::with_capacity(5);
+    for i in 0..5 {
+        let mut entry = copy_journal_entry(
+            "run-2",
+            (pending_count + i) as u64,
+            &format!("op-def-{i}"),
+            &format!("deferred/{i}.bin"),
+            JournalStatus::Aborted,
+            None,
+        );
+        entry.last_error = Some("run cancelled before starting operation".to_owned());
+        deferred_aborted.push(entry);
+    }
+
+    // Superseded fencing token must abort with LeaseLost without mutating SQLite (I12).
+    let lease_err = store
+        .bulk_abort_unstarted_ops(&lease1, "run-2", None, &deferred_aborted, "stale", 4_000)
+        .unwrap_err();
+    assert!(
+        matches!(lease_err, StateError::LeaseLost { .. }),
+        "expected LeaseLost for stale lease, got {lease_err:?}"
+    );
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::Pending)
+            .unwrap(),
+        pending_count - 2
+    );
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::Aborted)
+            .unwrap(),
+        0
+    );
+
+    // Reject non-Aborted deferred entry without mutating SQLite.
+    let mut bad_deferred = deferred_aborted.clone();
+    bad_deferred[0].status = JournalStatus::Pending;
+    assert!(matches!(
+        store.bulk_abort_unstarted_ops(&lease2, "run-2", None, &bad_deferred, "cancelled", 4_000,),
+        Err(StateError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::Pending)
+            .unwrap(),
+        pending_count - 2
+    );
+
+    // Subset mode (`op_ids = Some(...)`) updates only requested pending ops.
+    let subset = vec!["op-p-2".to_owned(), "op-p-3".to_owned()];
+    let subset_affected = store
+        .bulk_abort_unstarted_ops(&lease2, "run-2", Some(&subset), &[], "subset", 4_100)
+        .unwrap();
+    assert_eq!(subset_affected, 2);
+    assert_eq!(
+        store.get_journal_entry("op-p-2").unwrap().unwrap().status,
+        JournalStatus::Aborted
+    );
+    assert_eq!(
+        store.get_journal_entry("op-p-4").unwrap().unwrap().status,
+        JournalStatus::Pending
+    );
+
+    // Bulk abort all remaining pending rows + deferred inserts in one fenced transaction.
+    let started = std::time::Instant::now();
+    let affected = store
+        .bulk_abort_unstarted_ops(
+            &lease2,
+            "run-2",
+            None,
+            &deferred_aborted,
+            "run cancelled before starting operation",
+            4_200,
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("[issue-150] bulk_abort_unstarted_ops(9996 pending + 5 deferred) took {elapsed:?}");
+    assert_eq!(affected, (pending_count - 4) + deferred_aborted.len());
+    assert!(
+        elapsed.as_millis() < 2_000,
+        "bulk_abort_unstarted_ops unexpectedly slow under synchronous=FULL: {elapsed:?}"
+    );
+
+    // Verify exact journal accounting: Done and InProgress untouched; Pending = 0; Aborted = 9998 + 5.
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::Pending)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::Done)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::InProgress)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .count_journal_entries_by_status(&job.job_id, JournalStatus::Aborted)
+            .unwrap(),
+        (pending_count - 2) + deferred_aborted.len()
+    );
+
+    // Prior-lease resumable upload session MUST be preserved intact (I4d).
+    let preserved = store
+        .get_journal_entry("op-resumable-prior")
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.status, JournalStatus::Resumable);
+    assert_eq!(preserved.upload_session_url_enc, Some(vec![1, 2, 3, 4]));
+    assert_eq!(preserved.session_expires_ms, Some(9_999_999));
+    assert_eq!(preserved.bytes_transferred, 327_680);
+
+    store.release_lease(&lease2).unwrap();
+}

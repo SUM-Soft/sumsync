@@ -125,11 +125,17 @@ pub(crate) struct WebDavHttpFetch {
 }
 
 impl WebDavHttpFetch {
-    /// Creates a new adapter with explicit `connect_timeout` and per-read idle `read_timeout`
-    /// after ensuring the `rustls` `ring` provider is initialized.
-    pub(crate) fn new(connect_timeout: Duration, read_timeout: Duration) -> opendal::Result<Self> {
+    /// Creates a new adapter with explicit `connect_timeout`, per-read idle `read_timeout`,
+    /// and an optional cooperative cancel signal after ensuring the `rustls` `ring` provider is
+    /// initialized.
+    pub(crate) fn new(
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> opendal::Result<Self> {
         Ok(Self {
-            inner: crate::common::TimeoutHttpFetch::new(connect_timeout, read_timeout, true)?,
+            inner: crate::common::TimeoutHttpFetch::new(connect_timeout, read_timeout, true)?
+                .with_cancel_signal(cancel),
         })
     }
 }

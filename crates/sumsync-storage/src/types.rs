@@ -187,3 +187,23 @@ impl fmt::Debug for PreCommitHook {
         f.write_str("PreCommitHook(<fn>)")
     }
 }
+
+tokio::task_local! {
+    static IN_CLEANUP_SCOPE: bool;
+}
+
+/// Runs `fut` inside a task-local cleanup/rollback scope where cooperative cancellation tokens
+/// MUST NOT short-circuit best-effort victim restores, swap rollbacks, unverified target cleanup,
+/// or temp-file deletion (Invariant **I3**).
+pub async fn with_uncancellable_cleanup<F, T>(fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    IN_CLEANUP_SCOPE.scope(true, fut).await
+}
+
+/// Returns `true` when the current task is executing inside [`with_uncancellable_cleanup`].
+#[must_use]
+pub fn is_in_cleanup_scope() -> bool {
+    IN_CLEANUP_SCOPE.try_with(|&v| v).unwrap_or(false)
+}

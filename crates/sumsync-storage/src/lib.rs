@@ -29,5 +29,5 @@ pub use temp::{
 };
 pub use types::{
     BoxAsyncRead, BoxFuture, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions,
-    ScanResult, WriteReceipt,
+    ScanResult, WriteReceipt, is_in_cleanup_scope, with_uncancellable_cleanup,
 };

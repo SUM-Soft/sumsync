@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{
     format_transport_error, map_graph_error, redact_secret_url_for_log, redact_url_for_log,
@@ -57,6 +58,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default per-request HTTP timeout.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bounded timeout for best-effort uncancellable cleanup requests (e.g., `DELETE <uploadUrl>`).
+const CLEANUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns the Microsoft-compliant ISV `User-Agent` header value (`ISV|SUMsoft|SumSync/<version>`).
 pub fn default_user_agent() -> String {
@@ -539,17 +543,42 @@ impl ThrottleCoordinator {
 
     /// Pauses the caller if another concurrent request on this [`GraphClient`] has an active
     /// `429`/`503` backoff window. Fast-paths lock-free when unthrottled.
-    async fn wait_if_throttled(&self, sleeper: &Arc<dyn Sleeper>) {
+    async fn wait_if_throttled(
+        &self,
+        sleeper: &Arc<dyn Sleeper>,
+        cancel: &CancellationToken,
+    ) -> Result<(), StorageError> {
+        let in_cleanup = sumsync_storage::is_in_cleanup_scope();
+        let on_cancel = || {
+            if in_cleanup {
+                Ok(())
+            } else {
+                Err(StorageError::Transient(
+                    "OneDrive request cancelled during throttle wait".to_owned(),
+                ))
+            }
+        };
+        if cancel.is_cancelled() {
+            return on_cancel();
+        }
         let initial = *self.tx.borrow();
         if initial.active_sleepers == 0 && initial.deadline.is_none() {
-            return;
+            return Ok(());
         }
 
         let mut rx = self.tx.subscribe();
         loop {
+            if cancel.is_cancelled() {
+                return on_cancel();
+            }
             let snap = *rx.borrow_and_update();
             if snap.active_sleepers > 0 {
-                if rx.changed().await.is_err() {
+                let changed = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return on_cancel(),
+                    res = rx.changed() => res,
+                };
+                if changed.is_err() {
                     break;
                 }
                 continue;
@@ -557,7 +586,11 @@ impl ThrottleCoordinator {
             if let Some(dl) = snap.deadline {
                 let now = Instant::now();
                 if dl > now {
-                    sleeper.sleep(dl - now).await;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return on_cancel(),
+                        () = sleeper.sleep(dl - now) => {}
+                    }
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if guard.active_sleepers == 0 && guard.deadline.is_some_and(|cur| cur <= dl) {
                         guard.deadline = None;
@@ -573,13 +606,25 @@ impl ThrottleCoordinator {
             }
             break;
         }
+        Ok(())
     }
 
     /// Publishes an active throttle window across sibling workers and sleeps for `delay` via
     /// `sleeper`. Cancellation-safe via [`ActiveThrottleGuard`].
-    async fn record_and_sleep(&self, sleeper: &Arc<dyn Sleeper>, delay: Duration) {
+    async fn record_and_sleep(
+        &self,
+        sleeper: &Arc<dyn Sleeper>,
+        delay: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(), StorageError> {
+        let cancellable = !sumsync_storage::is_in_cleanup_scope();
+        if cancellable && cancel.is_cancelled() {
+            return Err(StorageError::Transient(
+                "OneDrive request cancelled during throttle backoff".to_owned(),
+            ));
+        }
         if delay.is_zero() {
-            return;
+            return Ok(());
         }
         let target = Instant::now() + delay;
         {
@@ -592,8 +637,17 @@ impl ThrottleCoordinator {
             coordinator: self,
             completed: false,
         };
-        sleeper.sleep(delay).await;
+        tokio::select! {
+            biased;
+            () = wait_cancel_if(cancellable, cancel) => {
+                return Err(StorageError::Transient(
+                    "OneDrive request cancelled during throttle backoff".to_owned(),
+                ));
+            }
+            () = sleeper.sleep(delay) => {}
+        }
         active_guard.completed = true;
+        Ok(())
     }
 
     /// Records a throttle deadline when a request hit `429`/`503` on its final attempt and is
@@ -623,6 +677,7 @@ pub struct GraphClient {
     concurrency: Arc<Semaphore>,
     throttle: Arc<ThrottleCoordinator>,
     sleeper: Arc<dyn Sleeper>,
+    cancel: CancellationToken,
 }
 
 impl fmt::Debug for GraphClient {
@@ -736,7 +791,26 @@ impl GraphClient {
             concurrency,
             throttle,
             sleeper,
+            cancel: CancellationToken::new(),
         })
+    }
+
+    /// Attaches a cooperative [`CancellationToken`] that interrupts retry/throttle backoffs,
+    /// concurrency waits, in-flight HTTP calls, and download stream reads promptly.
+    #[must_use]
+    pub fn with_cancel_token(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Returns `true` if the attached cooperative cancellation token has been cancelled and the
+    /// caller is not inside an uncancellable cleanup/rollback scope (**I3**).
+    pub fn is_cancelled(&self) -> bool {
+        !sumsync_storage::is_in_cleanup_scope() && self.cancel.is_cancelled()
+    }
+
+    async fn wait_cancelled(&self) {
+        wait_cancel_if(!sumsync_storage::is_in_cleanup_scope(), &self.cancel).await;
     }
 
     /// Returns the client's immutable configuration.
@@ -744,15 +818,106 @@ impl GraphClient {
         &self.config
     }
 
-    /// Returns the client's configured [`Sleeper`].
-    pub(crate) fn sleeper(&self) -> &Arc<dyn Sleeper> {
-        &self.sleeper
+    /// Sleeps for `delay` via the configured [`Sleeper`], returning early if cancelled.
+    pub(crate) async fn sleep_or_cancel(&self, delay: Duration) -> Result<(), StorageError> {
+        if self.is_cancelled() {
+            return Err(StorageError::Transient(
+                "OneDrive request cancelled during retry backoff".to_owned(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            () = self.wait_cancelled() => Err(StorageError::Transient(
+                "OneDrive request cancelled during retry backoff".to_owned(),
+            )),
+            () = self.sleeper.sleep(delay) => Ok(()),
+        }
+    }
+
+    /// Sends a single short-timeout, uncancellable cleanup request (e.g., best-effort
+    /// `DELETE <uploadUrl>` after cancellation, Invariant **I3**). Never retries and ignores
+    /// `self.cancel`, while preserving all origin, auth, redirect, and secret-URL redaction rules.
+    pub(crate) async fn send_raw_cleanup(
+        &self,
+        req: GraphRequest,
+    ) -> Result<GraphResponse, StorageError> {
+        let redact_path = !req.include_auth || matches!(req.target, RequestTarget::SecretUrl(_));
+        let raw_target = match &req.target {
+            RequestTarget::Standard(s) => s.as_str(),
+            RequestTarget::SecretUrl(secret) => secret.expose_secret(),
+        };
+        let resolved = resolve_url(&self.config.base_url, raw_target);
+        let parsed_url = Url::parse(&resolved).map_err(|_| {
+            StorageError::Permanent(format!(
+                "invalid Graph cleanup request URL: {}",
+                redact_secret_url_for_log(&resolved)
+            ))
+        })?;
+        let target_origin = UrlOrigin::from_url(&parsed_url)?;
+        if req.include_auth && target_origin != self.base_origin {
+            return Err(StorageError::Permanent(format!(
+                "refusing to send bearer token to cross-origin or scheme-mismatched URL: {}",
+                redact_secret_url_for_log(&resolved)
+            )));
+        }
+
+        let builder = self
+            .build_request(&self.http, &req, parsed_url)
+            .await?
+            .timeout(CLEANUP_REQUEST_TIMEOUT);
+
+        let permit = self.concurrency.acquire().await.map_err(|_| {
+            StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
+        })?;
+        let send_outcome = match builder.send().await {
+            Ok(resp) => {
+                let final_url = resp.url().clone();
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                match resp.bytes().await {
+                    Ok(body) => Ok(GraphResponse {
+                        status,
+                        headers,
+                        body,
+                    }),
+                    Err(err) => Err((err, Some(final_url))),
+                }
+            }
+            Err(err) => Err((err, None)),
+        };
+        drop(permit);
+
+        match send_outcome {
+            Ok(resp) => Ok(resp),
+            Err((err, fallback_url)) => {
+                let is_off_origin = |url: &Url| {
+                    UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
+                };
+                if err.is_redirect() {
+                    return Err(StorageError::Permanent(format_transport_error(
+                        err,
+                        fallback_url.as_ref(),
+                        redact_path,
+                        is_off_origin,
+                    )));
+                }
+                Err(StorageError::Transient(format_transport_error(
+                    err,
+                    fallback_url.as_ref(),
+                    redact_path,
+                    is_off_origin,
+                )))
+            }
+        }
     }
 
     /// Publishes a shared `429`/`503` throttle pause across all concurrent workers sharing this
-    /// [`GraphClient`] and sleeps for `delay` via the client's [`Sleeper`].
-    pub(crate) async fn sleep_for_throttle(&self, delay: Duration) {
-        self.throttle.record_and_sleep(&self.sleeper, delay).await;
+    /// [`GraphClient`] and sleeps for `delay` via the client's [`Sleeper`], returning early if
+    /// cancelled.
+    pub(crate) async fn sleep_for_throttle(&self, delay: Duration) -> Result<(), StorageError> {
+        self.throttle
+            .record_and_sleep(&self.sleeper, delay, &self.cancel)
+            .await
     }
 
     /// Records a shared `429`/`503` throttle deadline when a worker exhausts retries and returns
@@ -768,10 +933,13 @@ impl GraphClient {
     /// redaction. Used by resumable chunked uploads (`upload.rs`) so chunk `PUT`s can observe
     /// `429`/`503`/transient errors directly, honor `Retry-After` + jitter, and adapt chunk size
     /// downward before retrying.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn send_once(
         &self,
         req: &GraphRequest,
+        cancellable: bool,
     ) -> Result<GraphResponse, SingleAttemptError> {
+        let effective_cancel = cancellable && !sumsync_storage::is_in_cleanup_scope();
         let redact_path = !req.include_auth || matches!(req.target, RequestTarget::SecretUrl(_));
         let raw_target = match &req.target {
             RequestTarget::Standard(s) => s.as_str(),
@@ -794,35 +962,66 @@ impl GraphClient {
             ))));
         }
 
+        // Fail closed before fetching or attaching a bearer token if already cancelled.
+        if effective_cancel && self.cancel.is_cancelled() {
+            return Err(SingleAttemptError::Fatal(StorageError::Transient(
+                "OneDrive request cancelled".to_owned(),
+            )));
+        }
+
         let builder = self
             .build_request(&self.http, req, parsed_url)
             .await
             .map_err(SingleAttemptError::Fatal)?;
 
-        // Honor any active shared 429/503 backoff window strictly BEFORE acquiring a permit.
-        self.throttle.wait_if_throttled(&self.sleeper).await;
+        // Always honor any active shared 429/503 backoff window strictly BEFORE acquiring a
+        // permit (even on final-chunk commits during normal uncancelled runs — §5.2).
+        // `wait_if_throttled` skips stale windows only inside a post-cancel cleanup scope.
+        self.throttle
+            .wait_if_throttled(&self.sleeper, &self.cancel)
+            .await
+            .map_err(SingleAttemptError::Fatal)?;
 
-        let permit = self.concurrency.acquire().await.map_err(|_| {
-            SingleAttemptError::Fatal(StorageError::Permanent(
-                "Graph concurrency semaphore closed".to_owned(),
-            ))
-        })?;
-
-        let send_outcome = match builder.send().await {
-            Ok(resp) => {
-                let final_url = resp.url().clone();
-                let status = resp.status();
-                let headers = resp.headers().clone();
-                match resp.bytes().await {
-                    Ok(body) => Ok(GraphResponse {
-                        status,
-                        headers,
-                        body,
-                    }),
-                    Err(err) => Err((err, Some(final_url))),
-                }
+        let permit = tokio::select! {
+            biased;
+            () = wait_cancel_if(effective_cancel, &self.cancel) => {
+                return Err(SingleAttemptError::Fatal(StorageError::Transient(
+                    "OneDrive request cancelled while waiting for concurrency slot".to_owned(),
+                )));
             }
-            Err(err) => Err((err, None)),
+            res = self.concurrency.acquire() => res.map_err(|_| {
+                SingleAttemptError::Fatal(StorageError::Permanent(
+                    "Graph concurrency semaphore closed".to_owned(),
+                ))
+            })?,
+        };
+
+        let send_outcome = tokio::select! {
+            biased;
+            () = wait_cancel_if(effective_cancel, &self.cancel) => {
+                drop(permit);
+                return Err(SingleAttemptError::Fatal(StorageError::Transient(
+                    "OneDrive request cancelled in flight".to_owned(),
+                )));
+            }
+            res = async {
+                match builder.send().await {
+                    Ok(resp) => {
+                        let final_url = resp.url().clone();
+                        let status = resp.status();
+                        let headers = resp.headers().clone();
+                        match resp.bytes().await {
+                            Ok(body) => Ok(GraphResponse {
+                                status,
+                                headers,
+                                body,
+                            }),
+                            Err(err) => Err((err, Some(final_url))),
+                        }
+                    }
+                    Err(err) => Err((err, None)),
+                }
+            } => res,
         };
         drop(permit);
 
@@ -963,6 +1162,11 @@ impl GraphClient {
         let mut auth_retried = false;
 
         loop {
+            if self.is_cancelled() {
+                return Err(StorageError::Transient(
+                    "OneDrive request cancelled".to_owned(),
+                ));
+            }
             let mut builder = self.http.request(req.method.clone(), parsed_url.clone());
 
             if req.include_auth {
@@ -997,28 +1201,49 @@ impl GraphClient {
             }
 
             // Honor any active shared 429/503 backoff window strictly BEFORE acquiring a permit.
-            self.throttle.wait_if_throttled(&self.sleeper).await;
+            self.throttle
+                .wait_if_throttled(&self.sleeper, &self.cancel)
+                .await?;
 
             // Acquire concurrency slot strictly around the network round-trip; drop before any retry sleep.
-            let permit = self.concurrency.acquire().await.map_err(|_| {
-                StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
-            })?;
-
-            let send_outcome = match builder.send().await {
-                Ok(resp) => {
-                    let final_url = resp.url().clone();
-                    let status = resp.status();
-                    let headers = resp.headers().clone();
-                    match resp.bytes().await {
-                        Ok(body) => Ok(GraphResponse {
-                            status,
-                            headers,
-                            body,
-                        }),
-                        Err(err) => Err((err, Some(final_url))),
-                    }
+            let permit = tokio::select! {
+                biased;
+                () = self.wait_cancelled() => {
+                    return Err(StorageError::Transient(
+                        "OneDrive request cancelled while waiting for concurrency slot".to_owned(),
+                    ));
                 }
-                Err(err) => Err((err, None)),
+                res = self.concurrency.acquire() => res.map_err(|_| {
+                    StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
+                })?,
+            };
+
+            let send_outcome = tokio::select! {
+                biased;
+                () = self.wait_cancelled() => {
+                    drop(permit);
+                    return Err(StorageError::Transient(
+                        "OneDrive request cancelled in flight".to_owned(),
+                    ));
+                }
+                res = async {
+                    match builder.send().await {
+                        Ok(resp) => {
+                            let final_url = resp.url().clone();
+                            let status = resp.status();
+                            let headers = resp.headers().clone();
+                            match resp.bytes().await {
+                                Ok(body) => Ok(GraphResponse {
+                                    status,
+                                    headers,
+                                    body,
+                                }),
+                                Err(err) => Err((err, Some(final_url))),
+                            }
+                        }
+                        Err(err) => Err((err, None)),
+                    }
+                } => res,
             };
             drop(permit);
 
@@ -1039,7 +1264,7 @@ impl GraphClient {
                             delay_ms = delay.as_millis(),
                             "retrying transient Graph transport error"
                         );
-                        self.sleeper.sleep(delay).await;
+                        self.sleep_or_cancel(delay).await?;
                         attempt += 1;
                         continue;
                     }
@@ -1096,7 +1321,9 @@ impl GraphClient {
                         delay_ms = delay.as_millis(),
                         "throttled by Microsoft Graph; honoring Retry-After + jitter"
                     );
-                    self.throttle.record_and_sleep(&self.sleeper, delay).await;
+                    self.throttle
+                        .record_and_sleep(&self.sleeper, delay, &self.cancel)
+                        .await?;
                     attempt += 1;
                     continue;
                 }
@@ -1128,7 +1355,7 @@ impl GraphClient {
                         delay_ms = delay.as_millis(),
                         "retrying transient Graph server error"
                     );
-                    self.sleeper.sleep(delay).await;
+                    self.sleep_or_cancel(delay).await?;
                     attempt += 1;
                     continue;
                 }
@@ -1186,6 +1413,11 @@ impl GraphClient {
         let mut auth_retried = false;
 
         loop {
+            if self.is_cancelled() {
+                return Err(StorageError::Transient(
+                    "OneDrive streaming request cancelled".to_owned(),
+                ));
+            }
             let mut builder = self
                 .http_stream
                 .request(req.method.clone(), parsed_url.clone());
@@ -1222,55 +1454,71 @@ impl GraphClient {
             }
 
             // Honor any active shared 429/503 backoff window strictly BEFORE acquiring a permit.
-            self.throttle.wait_if_throttled(&self.sleeper).await;
+            self.throttle
+                .wait_if_throttled(&self.sleeper, &self.cancel)
+                .await?;
 
-            let permit = Arc::clone(&self.concurrency)
-                .acquire_owned()
-                .await
-                .map_err(|_| {
+            let permit = tokio::select! {
+                biased;
+                () = self.wait_cancelled() => {
+                    return Err(StorageError::Transient(
+                        "OneDrive streaming request cancelled while waiting for concurrency slot".to_owned(),
+                    ));
+                }
+                res = Arc::clone(&self.concurrency).acquire_owned() => res.map_err(|_| {
                     StorageError::Permanent("Graph concurrency semaphore closed".to_owned())
-                })?;
+                })?,
+            };
 
-            let resp = match builder.send().await {
-                Ok(resp) => resp,
-                Err(err) => {
+            let resp = tokio::select! {
+                biased;
+                () = self.wait_cancelled() => {
                     drop(permit);
-                    if attempt < self.config.max_retries && is_retryable_transport_error(&err) {
-                        let base = compute_backoff_delay(
-                            attempt,
-                            self.config.base_backoff,
-                            self.config.max_backoff,
-                        );
-                        let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
-                        tracing::debug!(
-                            method = %req.method,
-                            url = %safe_url,
-                            attempt,
-                            delay_ms = delay.as_millis(),
-                            "retrying transient Graph streaming transport error"
-                        );
-                        self.sleeper.sleep(delay).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    let is_off_origin = |url: &Url| {
-                        UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
-                    };
-                    if err.is_redirect() {
-                        return Err(StorageError::Permanent(format_transport_error(
+                    return Err(StorageError::Transient(
+                        "OneDrive streaming request cancelled in flight".to_owned(),
+                    ));
+                }
+                res = builder.send() => match res {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        drop(permit);
+                        if attempt < self.config.max_retries && is_retryable_transport_error(&err) {
+                            let base = compute_backoff_delay(
+                                attempt,
+                                self.config.base_backoff,
+                                self.config.max_backoff,
+                            );
+                            let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
+                            tracing::debug!(
+                                method = %req.method,
+                                url = %safe_url,
+                                attempt,
+                                delay_ms = delay.as_millis(),
+                                "retrying transient Graph streaming transport error"
+                            );
+                            self.sleep_or_cancel(delay).await?;
+                            attempt += 1;
+                            continue;
+                        }
+                        let is_off_origin = |url: &Url| {
+                            UrlOrigin::from_url(url).map_or(true, |origin| origin != self.base_origin)
+                        };
+                        if err.is_redirect() {
+                            return Err(StorageError::Permanent(format_transport_error(
+                                err,
+                                None,
+                                redact_path,
+                                is_off_origin,
+                            )));
+                        }
+                        return Err(StorageError::Transient(format_transport_error(
                             err,
                             None,
                             redact_path,
                             is_off_origin,
                         )));
                     }
-                    return Err(StorageError::Transient(format_transport_error(
-                        err,
-                        None,
-                        redact_path,
-                        is_off_origin,
-                    )));
-                }
+                },
             };
 
             let status = resp.status();
@@ -1284,6 +1532,7 @@ impl GraphClient {
                     final_url,
                     redact_path,
                     self.base_origin.clone(),
+                    self.cancel.clone(),
                 );
                 return Ok(GraphStreamResponse {
                     status,
@@ -1294,7 +1543,16 @@ impl GraphClient {
 
             // Non-success response: buffer error body and release concurrency slot immediately.
             let final_url = resp.url().clone();
-            let err_body_res = resp.bytes().await;
+            let err_body_res = tokio::select! {
+                biased;
+                () = self.wait_cancelled() => {
+                    drop(permit);
+                    return Err(StorageError::Transient(
+                        "OneDrive streaming request cancelled while reading error body".to_owned(),
+                    ));
+                }
+                res = resp.bytes() => res,
+            };
             drop(permit);
 
             let body = match err_body_res {
@@ -1307,7 +1565,7 @@ impl GraphClient {
                             self.config.max_backoff,
                         );
                         let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
-                        self.sleeper.sleep(delay).await;
+                        self.sleep_or_cancel(delay).await?;
                         attempt += 1;
                         continue;
                     }
@@ -1354,7 +1612,9 @@ impl GraphClient {
                         delay_ms = delay.as_millis(),
                         "throttled during Graph streaming request; honoring Retry-After + jitter"
                     );
-                    self.throttle.record_and_sleep(&self.sleeper, delay).await;
+                    self.throttle
+                        .record_and_sleep(&self.sleeper, delay, &self.cancel)
+                        .await?;
                     attempt += 1;
                     continue;
                 }
@@ -1377,7 +1637,7 @@ impl GraphClient {
                         self.config.max_backoff,
                     );
                     let delay = base.saturating_add(compute_jitter(self.config.max_jitter));
-                    self.sleeper.sleep(delay).await;
+                    self.sleep_or_cancel(delay).await?;
                     attempt += 1;
                     continue;
                 }
@@ -1411,18 +1671,38 @@ fn build_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+async fn wait_cancel_if(cancellable: bool, cancel: &CancellationToken) {
+    if cancellable {
+        cancel.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 fn spawn_stream_reader(
     mut resp: reqwest::Response,
     permit: OwnedSemaphorePermit,
     final_url: Url,
     redact_path: bool,
     base_origin: UrlOrigin,
+    cancel: CancellationToken,
 ) -> BoxAsyncRead {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
     let pump_task = tokio::spawn(async move {
         let _permit = permit;
         loop {
-            match resp.chunk().await {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = tx.send(Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "OneDrive download stream cancelled",
+                    ))).await;
+                    break;
+                }
+                chunk = resp.chunk() => chunk,
+            };
+            match next {
                 Ok(Some(chunk)) => {
                     if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
                         break;
@@ -1591,5 +1871,34 @@ mod tests {
         // Exceeding 10 hops is blocked.
         let ten_hops = vec![https_graph; 10];
         assert!(check_redirect_allowed(&ten_hops, &https_cdn).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_if_throttled_returns_ok_when_cancelled_mid_wait_in_cleanup_scope() {
+        let coord = ThrottleCoordinator::new();
+        coord.record_exhausted_throttle(Duration::from_secs(60));
+        let sleeper: Arc<dyn Sleeper> = Arc::new(TokioSleeper);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let res =
+            sumsync_storage::with_uncancellable_cleanup(coord.wait_if_throttled(&sleeper, &cancel))
+                .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            res.is_ok(),
+            "cleanup scope must return Ok(()) when cancelled mid-throttle-wait (I3), got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cleanup wait did not unblock promptly when cancel fired mid-wait: {elapsed:?}"
+        );
     }
 }

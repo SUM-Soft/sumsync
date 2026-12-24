@@ -125,6 +125,7 @@ pub struct WebDavEndpoint {
     pub(crate) connect_timeout: Duration,
     pub(crate) read_timeout: Duration,
     pub(crate) normalized_root: String,
+    pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) operator: tokio::sync::OnceCell<Operator>,
     pub(crate) stream_client: tokio::sync::OnceCell<reqwest::Client>,
     pub(crate) state: RwLock<RuntimeState>,
@@ -182,6 +183,7 @@ impl WebDavEndpoint {
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             read_timeout: Duration::from_millis(DEFAULT_HTTP_READ_TIMEOUT_MS),
             normalized_root,
+            cancel: None,
             operator: tokio::sync::OnceCell::new(),
             stream_client: tokio::sync::OnceCell::new(),
             state: RwLock::new(RuntimeState {
@@ -234,6 +236,27 @@ impl WebDavEndpoint {
             self.version_folder = folder;
         }
         self
+    }
+
+    /// Attaches a cooperative cancel signal (`true` when cancelled) so in-flight WebDAV HTTP
+    /// requests stop promptly on shutdown without stalling until socket timeouts expire.
+    #[must_use]
+    pub fn with_cancel_signal(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        !sumsync_storage::is_in_cleanup_scope()
+            && self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    pub(crate) async fn wait_for_cancel(&self) {
+        if sumsync_storage::is_in_cleanup_scope() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        crate::common::wait_for_cancel_watch(self.cancel.as_ref()).await;
     }
 
     pub(crate) fn read_state(&self) -> RwLockReadGuard<'_, RuntimeState> {
@@ -291,14 +314,16 @@ impl WebDavEndpoint {
                     builder = builder.username(username).password(password.expose_secret());
                 }
 
-                let fetch =
-                    WebDavHttpFetch::new(self.connect_timeout, self.read_timeout).map_err(
-                        |err| {
-                            StorageError::Transient(format!(
-                                "failed to initialize pure-Rust HTTP/TLS client for WebDAV: {err}"
-                            ))
-                        },
-                    )?;
+                let fetch = WebDavHttpFetch::new(
+                    self.connect_timeout,
+                    self.read_timeout,
+                    self.cancel.clone(),
+                )
+                .map_err(|err| {
+                    StorageError::Transient(format!(
+                        "failed to initialize pure-Rust HTTP/TLS client for WebDAV: {err}"
+                    ))
+                })?;
                 let op = Operator::new(builder)
                     .map_err(|err| StorageError::Permanent(format!("invalid WebDAV config: {err}")))?
                     .layer(HttpClientLayer::new(HttpClient::with(fetch)))
@@ -888,5 +913,92 @@ mod tests {
             ep.wire_path(&RelPath::new("plain/file.txt").unwrap()),
             "plain/file.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn webdav_cancel_signal_aborts_stalled_propfind_and_preserves_cleanup_delete() {
+        use sumsync_storage::StorageEndpoint;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("slow.bin") {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    } else if req.starts_with("DELETE ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let ep = WebDavEndpoint::new(
+            "dav",
+            WebDavEndpointConfig {
+                profile_name: "test".to_owned(),
+                endpoint_url: format!("http://{addr}/dav"),
+                username: None,
+                base_path: None,
+                root_path: None,
+                allow_insecure_http: true,
+                secret_store: Arc::new(MemorySecretStore::new()),
+            },
+        )
+        .unwrap()
+        .with_read_timeout(Duration::from_secs(30))
+        .with_cancel_signal(rx);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(true);
+        });
+
+        let started = std::time::Instant::now();
+        let err = ep
+            .stat(&RelPath::new("slow.bin").unwrap())
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, StorageError::Transient(_)), "got {err:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "WebDAV PROPFIND did not abort promptly on cancel signal: {elapsed:?}"
+        );
+
+        // Uncancellable cleanup DELETE must still run even after cancel fired (I3).
+        let del_res = sumsync_storage::with_uncancellable_cleanup(ep.delete_entry_if_unchanged(
+            &RelPath::new("tmp.bin").unwrap(),
+            &sumsync_model::ExpectedEntryState::absent(),
+        ))
+        .await;
+        // `delete_entry_if_unchanged` first calls `stat_wire`, so the test server responds 204 to the
+        // second connection (sufficient to prove `with_uncancellable_cleanup` bypassed cancel).
+        assert!(
+            !del_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("cancelled")),
+            "cleanup scope must not abort WebDAV request with cancelled error: {del_res:?}"
+        );
+        server.abort();
     }
 }
