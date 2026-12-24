@@ -103,6 +103,8 @@ struct ServerState {
     raw_propfind_body: BTreeMap<String, Vec<u8>>,
     /// Per-path forced `PROPFIND` HTTP status override (`rel -> status`).
     propfind_status_override: BTreeMap<String, u16>,
+    /// When set, forces the next `GET` request to return the given HTTP status code.
+    force_next_get_status: Option<u16>,
     /// When set, forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
     force_next_range_416: bool,
     /// When `true`, `PUT` reads the full request body from the socket but only retains length
@@ -110,6 +112,32 @@ struct ServerState {
     discard_large_put_bodies: bool,
     /// When `true`, `MOVE` ignores RFC 4918 `If:` headers (testing atomic probe downgrade).
     ignore_move_if_header: bool,
+    /// When `true`, `PUT` ignores `If-None-Match: *` (testing pre-PUT `stat_wire` fallback).
+    ignore_put_if_none_match: bool,
+    /// When `true`, `PUT` omits the `ETag` response header (testing post-write `stat_wire` fallback).
+    omit_put_etag: bool,
+    /// When `true`, `PUT` omits the `Last-Modified` response header (testing post-write `stat_wire` fallback).
+    omit_put_last_modified: bool,
+    /// When `Some(status)`, `PUT`/`MOVE`/`MKCOL` into a missing parent directory fails with `status`
+    /// (typically `409` or `404`).
+    missing_parent_status: Option<u16>,
+    /// Delay applied to every `PROPFIND` response to deterministically observe concurrency.
+    propfind_delay_ms: u64,
+    /// Currently active `PROPFIND` requests.
+    active_propfind: usize,
+    /// Peak concurrent `PROPFIND` requests observed.
+    max_concurrent_propfind: usize,
+    /// Optional forced `ETag` header returned on `GET` responses (mismatch tests).
+    override_get_etag: Option<String>,
+    /// When `Some(n)`, the next `GET` response truncates its body to `n` bytes while keeping the
+    /// full `Content-Length` (premature-EOF tests).
+    truncate_next_get_bytes: Option<usize>,
+    /// When `true`, `GET` ignores `Range` and replies with `200 OK` and full body.
+    ignore_get_range: bool,
+    /// Optional forced `Content-Range` header on the next `206` `GET`.
+    override_next_get_content_range: Option<String>,
+    /// Per-HTTP-method request counts.
+    method_counts: BTreeMap<String, u64>,
 }
 
 impl ServerState {
@@ -144,9 +172,22 @@ impl ServerState {
             seen_range_headers: Vec::new(),
             raw_propfind_body: BTreeMap::new(),
             propfind_status_override: BTreeMap::new(),
+            force_next_get_status: None,
             force_next_range_416: false,
             discard_large_put_bodies: false,
             ignore_move_if_header: false,
+            ignore_put_if_none_match: false,
+            omit_put_etag: false,
+            omit_put_last_modified: false,
+            missing_parent_status: None,
+            propfind_delay_ms: 0,
+            active_propfind: 0,
+            max_concurrent_propfind: 0,
+            override_get_etag: None,
+            truncate_next_get_bytes: None,
+            ignore_get_range: false,
+            override_next_get_content_range: None,
+            method_counts: BTreeMap::new(),
         }
     }
 
@@ -444,6 +485,92 @@ impl TestWebDavServer {
         self.state.lock().await.ignore_move_if_header = ignore;
     }
 
+    /// Configures `PUT` to ignore `If-None-Match: *` (testing pre-`PUT` `stat_wire` fallback).
+    pub async fn set_ignore_put_if_none_match(&self, ignore: bool) {
+        self.state.lock().await.ignore_put_if_none_match = ignore;
+    }
+
+    /// Configures `PUT` to omit `ETag` response headers.
+    pub async fn set_omit_put_etag(&self, omit: bool) {
+        self.state.lock().await.omit_put_etag = omit;
+    }
+
+    /// Configures `PUT` to omit `Last-Modified` response headers.
+    pub async fn set_omit_put_last_modified(&self, omit: bool) {
+        self.state.lock().await.omit_put_last_modified = omit;
+    }
+
+    /// Configures `PUT`/`MOVE`/`MKCOL` to fail with `status` when the parent directory is absent.
+    pub async fn set_missing_parent_status(&self, status: Option<u16>) {
+        self.state.lock().await.missing_parent_status = status;
+    }
+
+    /// Sets an artificial delay on `PROPFIND` requests (for concurrency tests).
+    pub async fn set_propfind_delay_ms(&self, delay_ms: u64) {
+        self.state.lock().await.propfind_delay_ms = delay_ms;
+    }
+
+    /// Returns the peak number of concurrent `PROPFIND` requests observed by the server.
+    pub async fn max_concurrent_propfind(&self) -> usize {
+        self.state.lock().await.max_concurrent_propfind
+    }
+
+    /// Forces `GET` responses to return a mismatched `ETag` header.
+    pub async fn set_override_get_etag(&self, etag: Option<String>) {
+        self.state.lock().await.override_get_etag = etag;
+    }
+
+    /// Truncates the next `GET` response body to `len` bytes while advertising full length.
+    pub async fn truncate_next_get_bytes(&self, len: usize) {
+        self.state.lock().await.truncate_next_get_bytes = Some(len);
+    }
+
+    /// Configures `GET` to ignore `Range` and respond with `200 OK` + full body.
+    pub async fn set_ignore_get_range(&self, ignore: bool) {
+        self.state.lock().await.ignore_get_range = ignore;
+    }
+
+    /// Overrides the `Content-Range` header on the next `206` `GET` response.
+    pub async fn set_override_next_get_content_range(&self, value: Option<String>) {
+        self.state.lock().await.override_next_get_content_range = value;
+    }
+
+    /// Returns a snapshot of per-HTTP-method request counts.
+    pub async fn method_counts(&self) -> BTreeMap<String, u64> {
+        self.state.lock().await.method_counts.clone()
+    }
+
+    /// Returns the count of requests received for `method` (e.g. `"PROPFIND"`, `"MKCOL"`).
+    pub async fn method_count(&self, method: &str) -> u64 {
+        self.state
+            .lock()
+            .await
+            .method_counts
+            .get(method)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Resets per-HTTP-method request counts and peak concurrent `PROPFIND` counter.
+    pub async fn reset_method_counts(&self) {
+        let mut st = self.state.lock().await;
+        st.method_counts.clear();
+        st.max_concurrent_propfind = 0;
+    }
+
+    /// Removes a directory node (without descendants or with descendants) directly from server state.
+    pub async fn remove_node(&self, rel: &str) {
+        let mut st = self.state.lock().await;
+        let k = st.key(rel);
+        let prefix = if k == "/" {
+            "/".to_owned()
+        } else {
+            format!("{k}/")
+        };
+        st.nodes
+            .retain(|existing_k, _| existing_k != &k && !existing_k.starts_with(&prefix));
+    }
+
     /// Overrides the raw XML body returned for `PROPFIND` requests targeting `rel`.
     pub async fn set_raw_propfind_body(&self, rel: &str, body: impl Into<Vec<u8>>) {
         let mut st = self.state.lock().await;
@@ -463,6 +590,11 @@ impl TestWebDavServer {
         let mut st = self.state.lock().await;
         let k = st.key(rel);
         st.propfind_status_override.insert(k, status);
+    }
+
+    /// Forces the next `GET` request to return `status` (e.g. `412 Precondition Failed`).
+    pub async fn force_next_get_status(&self, status: u16) {
+        self.state.lock().await.force_next_get_status = Some(status);
     }
 
     /// Forces the next ranged `GET` request to return HTTP `416 Range Not Satisfiable`.
@@ -742,6 +874,7 @@ async fn handle_connection(
         .map_or(req.target.as_str(), |(p, _)| p);
 
     let mut st = state.lock().await;
+    *st.method_counts.entry(req.method.clone()).or_insert(0) += 1;
 
     // 1. Basic Auth check.
     if let Some((ref user, ref pass)) = st.config.basic_auth {
@@ -806,6 +939,17 @@ async fn handle_connection(
 
     match req.method.as_str() {
         "PROPFIND" => {
+            let delay_ms = st.propfind_delay_ms;
+            if delay_ms > 0 {
+                st.active_propfind = st.active_propfind.saturating_add(1);
+                if st.active_propfind > st.max_concurrent_propfind {
+                    st.max_concurrent_propfind = st.active_propfind;
+                }
+                drop(st);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                st = state.lock().await;
+                st.active_propfind = st.active_propfind.saturating_sub(1);
+            }
             let depth = req.headers.get("depth").map_or("0", String::as_str);
             let k = st.key(&rel);
             if let Some(forced_status) = st.propfind_status_override.get(&k).copied() {
@@ -866,6 +1010,10 @@ async fn handle_connection(
             .await
         }
         "GET" | "HEAD" => {
+            if let Some(status) = st.force_next_get_status.take() {
+                drop(st);
+                return write_response(&mut stream, status, "Forced Error", &[], b"forced").await;
+            }
             let k = st.key(&rel);
             let Some(node) = st.nodes.get(&k).cloned() else {
                 drop(st);
@@ -890,44 +1038,66 @@ async fn handle_connection(
                 .await;
             }
             let mut hdrs = vec![("Last-Modified", format_http_date(node.mtime_secs))];
-            if let Some(ref etag) = node.etag {
+            if let Some(ref etag) = st.override_get_etag.clone().or_else(|| node.etag.clone()) {
                 hdrs.push(("ETag", etag.clone()));
             }
-            let (status, reason, slice) = if let Some(range) = req.headers.get("range") {
-                st.seen_range_headers.push((rel.clone(), range.clone()));
-                if st.force_next_range_416 {
-                    st.force_next_range_416 = false;
-                    drop(st);
-                    return write_response(
-                        &mut stream,
-                        416,
-                        "Range Not Satisfiable",
-                        &[("Content-Range", format!("bytes */{}", node.data.len()))],
-                        b"",
-                    )
-                    .await;
-                }
-                if let Some((start, end)) = parse_byte_range(range, node.data.len()) {
-                    hdrs.push((
-                        "Content-Range",
-                        format!("bytes {start}-{end}/{}", node.data.len()),
-                    ));
-                    (206, "Partial Content", &node.data[start..=end])
+            let truncate_to = st.truncate_next_get_bytes.take();
+            let ignore_range = st.ignore_get_range;
+            let override_cr = st.override_next_get_content_range.take();
+            let (status, reason, slice) =
+                if !ignore_range && let Some(range) = req.headers.get("range") {
+                    st.seen_range_headers.push((rel.clone(), range.clone()));
+                    if st.force_next_range_416 {
+                        st.force_next_range_416 = false;
+                        drop(st);
+                        return write_response(
+                            &mut stream,
+                            416,
+                            "Range Not Satisfiable",
+                            &[("Content-Range", format!("bytes */{}", node.data.len()))],
+                            b"",
+                        )
+                        .await;
+                    }
+                    if let Some((start, end)) = parse_byte_range(range, node.data.len()) {
+                        let cr = override_cr
+                            .unwrap_or_else(|| format!("bytes {start}-{end}/{}", node.data.len()));
+                        hdrs.push(("Content-Range", cr));
+                        (206, "Partial Content", &node.data[start..=end])
+                    } else {
+                        drop(st);
+                        return write_response(
+                            &mut stream,
+                            416,
+                            "Range Not Satisfiable",
+                            &[("Content-Range", format!("bytes */{}", node.data.len()))],
+                            b"",
+                        )
+                        .await;
+                    }
                 } else {
-                    drop(st);
-                    return write_response(
-                        &mut stream,
-                        416,
-                        "Range Not Satisfiable",
-                        &[("Content-Range", format!("bytes */{}", node.data.len()))],
-                        b"",
-                    )
-                    .await;
-                }
-            } else {
-                (200, "OK", node.data.as_slice())
-            };
+                    (200, "OK", node.data.as_slice())
+                };
             drop(st);
+            if let Some(trunc_len) = truncate_to
+                && req.method != "HEAD"
+            {
+                let advertised_len = slice.len();
+                let mut head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {advertised_len}\r\nConnection: close\r\n"
+                );
+                for (k, v) in &hdrs {
+                    use std::fmt::Write as _;
+                    let _ = write!(head, "{k}: {v}\r\n");
+                }
+                head.push_str("\r\n");
+                stream.write_all(head.as_bytes()).await?;
+                let send_len = trunc_len.min(slice.len());
+                if send_len > 0 {
+                    stream.write_all(&slice[..send_len]).await?;
+                }
+                return stream.flush().await;
+            }
             let body = if req.method == "HEAD" { &[][..] } else { slice };
             write_response(&mut stream, status, reason, &hdrs, body).await
         }
@@ -947,12 +1117,30 @@ async fn handle_connection(
                 return write_response(&mut stream, status, "Injected Failure", &[], b"fail").await;
             }
 
+            if let Some(status) = st.missing_parent_status
+                && let Some(parent_rel) = parent_of_rel(&rel)
+            {
+                let parent_k = st.key(&parent_rel);
+                if !st.nodes.get(&parent_k).is_some_and(|n| n.is_dir) {
+                    drop(st);
+                    return write_response(
+                        &mut stream,
+                        status,
+                        "Parent Missing",
+                        &[],
+                        b"no parent",
+                    )
+                    .await;
+                }
+            }
+
             let k = st.key(&rel);
             let existing = st.nodes.get(&k).cloned();
-            if req
-                .headers
-                .get("if-none-match")
-                .is_some_and(|v| v.trim() == "*")
+            if !st.ignore_put_if_none_match
+                && req
+                    .headers
+                    .get("if-none-match")
+                    .is_some_and(|v| v.trim() == "*")
                 && existing.is_some()
             {
                 drop(st);
@@ -987,6 +1175,8 @@ async fn handle_connection(
                 None
             };
             let etag = st.next_etag(req.body_len);
+            let omit_etag = st.omit_put_etag;
+            let omit_last_mod = st.omit_put_last_modified;
             let mtime = now_secs();
             let existed = existing.is_some();
             st.nodes.insert(
@@ -1001,8 +1191,11 @@ async fn handle_connection(
                 },
             );
             drop(st);
-            let mut hdrs = vec![("Last-Modified", format_http_date(mtime))];
-            if let Some(etag) = etag {
+            let mut hdrs = Vec::new();
+            if !omit_last_mod {
+                hdrs.push(("Last-Modified", format_http_date(mtime)));
+            }
+            if !omit_etag && let Some(etag) = etag {
                 hdrs.push(("ETag", etag));
             }
             let (code, reason) = if existed {
@@ -1013,6 +1206,22 @@ async fn handle_connection(
             write_response(&mut stream, code, reason, &hdrs, b"").await
         }
         "MKCOL" => {
+            if let Some(status) = st.missing_parent_status
+                && let Some(parent_rel) = parent_of_rel(&rel)
+            {
+                let parent_k = st.key(&parent_rel);
+                if !st.nodes.get(&parent_k).is_some_and(|n| n.is_dir) {
+                    drop(st);
+                    return write_response(
+                        &mut stream,
+                        if status == 404 { 409 } else { status },
+                        "Conflict",
+                        &[],
+                        b"missing parent collection",
+                    )
+                    .await;
+                }
+            }
             let k = st.key(&rel);
             if st.nodes.contains_key(&k) {
                 drop(st);
@@ -1067,6 +1276,22 @@ async fn handle_connection(
                 drop(st);
                 return write_response(&mut stream, 423, "Locked", &[], b"destination locked")
                     .await;
+            }
+            if let Some(status) = st.missing_parent_status
+                && let Some(parent_rel) = parent_of_rel(&dst_rel)
+            {
+                let parent_k = st.key(&parent_rel);
+                if !st.nodes.get(&parent_k).is_some_and(|n| n.is_dir) {
+                    drop(st);
+                    return write_response(
+                        &mut stream,
+                        if status == 404 { 409 } else { status },
+                        "Conflict",
+                        &[],
+                        b"missing dest parent",
+                    )
+                    .await;
+                }
             }
             let src_k = st.key(&rel);
             let dst_k = st.key(&dst_rel);
@@ -1189,6 +1414,16 @@ async fn handle_connection(
             drop(st);
             write_response(&mut stream, 405, "Method Not Allowed", &[], b"").await
         }
+    }
+}
+
+fn parent_of_rel(rel: &str) -> Option<String> {
+    let trimmed = rel.trim_matches('/');
+    let (parent, _) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() {
+        None
+    } else {
+        Some(format!("/{parent}"))
     }
 }
 

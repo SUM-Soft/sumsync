@@ -1036,14 +1036,12 @@ async fn mid_stream_416_truncation_returns_error_and_sends_get_if_match() {
     ep.probe_root().await.unwrap();
     srv.force_next_range_416().await;
 
-    let mut rd = ep.read_stream(&rel("stream.bin"), 0).await.unwrap();
-    let mut out = Vec::new();
-    let err = tokio::io::AsyncReadExt::read_to_end(&mut rd, &mut out)
-        .await
-        .unwrap_err();
+    let Err(err) = ep.read_stream(&rel("stream.bin"), 1024).await else {
+        panic!("expected HTTP 416 error from ranged read_stream");
+    };
     assert!(
-        err.to_string().contains("416") || err.to_string().contains("shrank"),
-        "expected HTTP 416 error instead of clean EOF, got {err}"
+        matches!(err, StorageError::PreconditionFailed { .. }) && err.to_string().contains("416"),
+        "expected PreconditionFailed with HTTP 416, got {err:?}"
     );
     assert!(
         srv.seen_if_match()
@@ -1169,5 +1167,642 @@ async fn atomic_temp_put_rejects_preexisting_temp_with_412() {
     assert!(
         srv.read_file("target.txt").await.is_none(),
         "target must remain absent when temp PUT fails"
+    );
+}
+
+// ============================================================================
+// Issue #148 Performance & Safety Regression Tests
+// ============================================================================
+
+#[tokio::test]
+async fn concurrent_scan_bounds_propfind_and_preserves_determinism_and_barriers() {
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    for i in 0..8 {
+        let dir = format!("d{i}");
+        srv.seed_dir(&dir).await;
+        srv.seed_dir(&format!("{dir}/nested")).await;
+        srv.seed_file(
+            &format!("{dir}/nested/file-{i}.txt"),
+            format!("v{i}").as_bytes(),
+        )
+        .await;
+    }
+    // Add a 403 barrier subtree (**I10**) and an NFC/NFD collision inside a sibling dir.
+    srv.seed_dir("restricted").await;
+    srv.seed_file("restricted/secret.txt", b"no").await;
+    srv.forbid_path("restricted").await;
+    srv.seed_dir("coll").await;
+    srv.seed_file("coll/caf\u{00E9}.txt", b"nfc").await;
+    srv.seed_file("coll/cafe\u{0301}.txt", b"nfd").await;
+    // Add a user-excluded directory that must be pruned.
+    srv.seed_dir("ignored_dir").await;
+    srv.seed_file("ignored_dir/skip.txt", b"skip").await;
+
+    srv.set_propfind_delay_ms(40).await;
+    srv.reset_method_counts().await;
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-conc-scan",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_max_concurrency(4);
+
+    let rules = sumsync_model::FilterRules {
+        exclude_globs: vec!["ignored_dir/**".to_owned()],
+        ..Default::default()
+    }
+    .compile(None)
+    .unwrap();
+    let options = sumsync_storage::ScanOptions {
+        prune_rules: Some(Arc::new(rules)),
+    };
+    let ScanResult::Full { snapshot, .. } = ep
+        .scan_with_options(None, &options)
+        .await
+        .expect("concurrent scan succeeds")
+    else {
+        panic!("expected Full scan result");
+    };
+
+    let peak = srv.max_concurrent_propfind().await;
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded concurrent PROPFIND peak in 2..=4, got {peak}"
+    );
+    for i in 0..8 {
+        assert!(
+            snapshot
+                .entries
+                .contains_key(&rel(&format!("d{i}/nested/file-{i}.txt")))
+        );
+    }
+    assert!(snapshot.pruned_excluded_dirs.contains(&rel("ignored_dir")));
+    assert!(!snapshot.entries.contains_key(&rel("ignored_dir/skip.txt")));
+    assert!(snapshot.issues.iter().any(|i| matches!(
+        i,
+        ScanIssue::PermissionDenied { path, is_directory: true, .. } if path == &rel("restricted")
+    )));
+    assert!(snapshot.issues.iter().any(|i| matches!(
+        i,
+        ScanIssue::NormalizationCollision { normalized_path, raw_names }
+            if normalized_path == &rel("coll/caf\u{00E9}.txt") && raw_names.len() == 2
+    )));
+
+    // Verify deterministic issue ordering on a second run.
+    let ScanResult::Full {
+        snapshot: snapshot2,
+        ..
+    } = ep
+        .scan_with_options(None, &options)
+        .await
+        .expect("second scan succeeds")
+    else {
+        panic!("expected Full scan result");
+    };
+    assert_eq!(snapshot.entries, snapshot2.entries);
+    assert_eq!(snapshot.issues, snapshot2.issues);
+    assert_eq!(
+        snapshot.pruned_excluded_dirs,
+        snapshot2.pruned_excluded_dirs
+    );
+
+    // Mid-scan vanished (404) subdirectory must still fail closed with Transient.
+    srv.set_propfind_delay_ms(0).await;
+    srv.set_propfind_status("d3/nested", 404).await;
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient on mid-scan 404 subdir, got {err:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ensured_dir_cache_skips_mkcol_invalidates_and_recovers_on_409_404() {
+    // 1. Non-atomic server requiring parent dirs on PUT (409 when missing).
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    srv.set_missing_parent_status(Some(409)).await;
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-dircache",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    ep.probe_root().await.unwrap();
+    srv.reset_method_counts().await;
+
+    // First upload creates `a/` and `a/b/` (2 MKCOL).
+    ep.write_stream(
+        "op-1",
+        &rel("a/b/f1.txt"),
+        3,
+        0,
+        reader_of(b"one"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("first upload succeeds");
+    assert_eq!(srv.method_count("MKCOL").await, 2);
+
+    // Second upload into the same dir skips MKCOL completely (0 MKCOL).
+    srv.reset_method_counts().await;
+    ep.write_stream(
+        "op-2",
+        &rel("a/b/f2.txt"),
+        3,
+        0,
+        reader_of(b"two"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("second upload skips MKCOL");
+    assert_eq!(srv.method_count("MKCOL").await, 0);
+
+    // Sibling subdir `a/c/` reuses cached `a/` (only 1 MKCOL for `a/c/`).
+    srv.reset_method_counts().await;
+    ep.write_stream(
+        "op-3",
+        &rel("a/c/f3.txt"),
+        5,
+        0,
+        reader_of(b"three"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("sibling subdir upload reuses ancestor cache");
+    assert_eq!(srv.method_count("MKCOL").await, 1);
+
+    // Externally remove `a/b` -> stale cache entry hits 409, invalidates, recreates, retries once
+    // without re-running `before_commit`.
+    srv.remove_node("a/b").await;
+    srv.reset_method_counts().await;
+    let hook_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_runs_clone = Arc::clone(&hook_runs);
+    ep.write_stream(
+        "op-4",
+        &rel("a/b/f4.txt"),
+        4,
+        0,
+        reader_of(b"four"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::new(move || {
+            hook_runs_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(None) }
+        }),
+    )
+    .await
+    .expect("409 missing-parent recovery succeeds");
+    assert_eq!(hook_runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        srv.read_file("a/b/f4.txt").await.as_deref(),
+        Some(&b"four"[..])
+    );
+    assert!(srv.method_count("MKCOL").await >= 1);
+
+    // Test 404 missing-parent recovery as well.
+    srv.set_missing_parent_status(Some(404)).await;
+    srv.remove_node("a/b").await;
+    srv.reset_method_counts().await;
+    ep.write_stream(
+        "op-5",
+        &rel("a/b/f5.txt"),
+        4,
+        0,
+        reader_of(b"five"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("404 missing-parent recovery succeeds");
+    assert_eq!(
+        srv.read_file("a/b/f5.txt").await.as_deref(),
+        Some(&b"five"[..])
+    );
+    assert!(srv.method_count("MKCOL").await >= 1);
+
+    // Move & delete invalidate affected directory cache entries.
+    srv.set_missing_parent_status(Some(409)).await;
+    let ac_entry = ep.stat(&rel("a/c")).await.unwrap().unwrap();
+    ep.move_entry_if_unchanged(
+        &rel("a/c"),
+        &rel("a/d"),
+        &ExpectedEntryState::from_entry(&ac_entry),
+        &ExpectedEntryState::absent(),
+    )
+    .await
+    .expect("move dir succeeds");
+    srv.reset_method_counts().await;
+    ep.write_stream(
+        "op-6",
+        &rel("a/c/after-move.txt"),
+        2,
+        0,
+        reader_of(b"ok"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("upload to old dir name recreates it after move invalidation");
+    assert_eq!(srv.method_count("MKCOL").await, 1);
+
+    // Delete empty dir and verify cache invalidated.
+    ep.create_dir_all(&rel("tempdir")).await.unwrap();
+    let td_entry = ep.stat(&rel("tempdir")).await.unwrap().unwrap();
+    ep.delete_entry_if_unchanged(&rel("tempdir"), &ExpectedEntryState::from_entry(&td_entry))
+        .await
+        .expect("delete dir succeeds");
+    srv.reset_method_counts().await;
+    ep.write_stream(
+        "op-7",
+        &rel("tempdir/recreated.txt"),
+        2,
+        0,
+        reader_of(b"hi"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("upload recreates deleted dir");
+    assert_eq!(srv.method_count("MKCOL").await, 1);
+
+    // Pre-populating cache via scan_with_options skips MKCOL on subsequent upload.
+    srv.seed_dir("scanned_dir").await;
+    ep.scan(None).await.unwrap();
+    srv.reset_method_counts().await;
+    ep.write_stream(
+        "op-8",
+        &rel("scanned_dir/item.txt"),
+        3,
+        0,
+        reader_of(b"yes"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("scan-populated cache skips MKCOL");
+    assert_eq!(srv.method_count("MKCOL").await, 0);
+
+    // 2. Atomic server: missing parent on MOVE returns 409 -> invalidates, recreates, retries once.
+    let at_srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    at_srv.set_missing_parent_status(Some(409)).await;
+    let at_ep = make_endpoint(
+        &at_srv,
+        "dav-dircache-atomic",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    at_ep.probe_root().await.unwrap();
+    at_ep.create_dir_all(&rel("atomic_dir")).await.unwrap();
+    at_srv.remove_node("atomic_dir").await;
+    at_srv.reset_method_counts().await;
+    at_ep
+        .write_stream(
+            "op-at-409",
+            &rel("atomic_dir/recovered.txt"),
+            7,
+            0,
+            reader_of(b"wrapped"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("atomic MOVE 409 missing-parent recovery succeeds");
+    assert_eq!(
+        at_srv
+            .read_file("atomic_dir/recovered.txt")
+            .await
+            .as_deref(),
+        Some(&b"wrapped"[..])
+    );
+    assert!(at_srv.method_count("MKCOL").await >= 1);
+    assert_eq!(at_srv.method_count("MOVE").await, 2);
+
+    // 3. Regression: external directory deletion followed by a full re-scan on the reused endpoint
+    //    must replace `ensured_dirs` so `create_dir_all` issues `MKCOL` instead of silently no-oping.
+    srv.seed_dir("ext_deleted").await;
+    ep.scan(None).await.unwrap();
+    srv.remove_node("ext_deleted").await;
+    ep.scan(None).await.unwrap();
+    srv.reset_method_counts().await;
+    ep.create_dir_all(&rel("ext_deleted"))
+        .await
+        .expect("create_dir_all recreates externally deleted dir after re-scan");
+    assert_eq!(srv.method_count("MKCOL").await, 1);
+    assert!(ep.stat(&rel("ext_deleted")).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn probe_gated_stat_elision_and_put_header_reuse_vs_fallbacks() {
+    // 1. Non-atomic server enforcing If-None-Match: * and returning ETag + Last-Modified on PUT:
+    //    expect_absent write into a cached directory takes EXACTLY 1 HTTP request (1 PUT, 0 PROPFIND, 0 MKCOL).
+    let srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    let ep = make_endpoint(
+        &srv,
+        "dav-fast-put",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    ep.probe_root().await.unwrap();
+    assert!(!ep.capabilities().supports_atomic_rename);
+    ep.create_dir_all(&rel("fast")).await.unwrap();
+    srv.reset_method_counts().await;
+
+    let receipt = ep
+        .write_stream(
+            "op-fast",
+            &rel("fast/one-req.txt"),
+            5,
+            0,
+            reader_of(b"hello"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("1-request upload succeeds");
+    assert_eq!(srv.method_count("PROPFIND").await, 0);
+    assert_eq!(srv.method_count("MKCOL").await, 0);
+    assert_eq!(srv.method_count("PUT").await, 1);
+    assert!(receipt.entry.etag.is_some());
+    assert!(receipt.entry.mtime_ms > 0);
+
+    // 2. When PUT omits ETag, MUST fall back to post-write PROPFIND.
+    srv.set_omit_put_etag(true).await;
+    srv.reset_method_counts().await;
+    let r_no_etag = ep
+        .write_stream(
+            "op-no-etag",
+            &rel("fast/no-etag.txt"),
+            5,
+            0,
+            reader_of(b"hello"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(srv.method_count("PROPFIND").await, 1);
+    assert!(r_no_etag.entry.etag.is_some());
+    srv.set_omit_put_etag(false).await;
+
+    // 3. When PUT omits Last-Modified, MUST fall back to post-write PROPFIND.
+    srv.set_omit_put_last_modified(true).await;
+    srv.reset_method_counts().await;
+    let r_no_lm = ep
+        .write_stream(
+            "op-no-lm",
+            &rel("fast/no-lm.txt"),
+            5,
+            0,
+            reader_of(b"hello"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(srv.method_count("PROPFIND").await, 1);
+    assert!(r_no_lm.entry.mtime_ms > 0);
+    srv.set_omit_put_last_modified(false).await;
+
+    // 4. Server ignoring PUT If-None-Match: * MUST retain pre-PUT PROPFIND stat_wire.
+    let no_inm_srv = TestWebDavServer::start(MockWebDavConfig {
+        atomic_move_overwrite: false,
+        case_sensitive: true,
+        etag_mode: MockEtagMode::Strong,
+        ..Default::default()
+    })
+    .await;
+    no_inm_srv.set_ignore_put_if_none_match(true).await;
+    let no_inm_ep = make_endpoint(
+        &no_inm_srv,
+        "dav-no-inm",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    no_inm_ep.probe_root().await.unwrap();
+    no_inm_ep.create_dir_all(&rel("sub")).await.unwrap();
+    no_inm_srv.reset_method_counts().await;
+    no_inm_ep
+        .write_stream(
+            "op-fallback",
+            &rel("sub/file.txt"),
+            5,
+            0,
+            reader_of(b"hello"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        no_inm_srv.method_count("PROPFIND").await,
+        2,
+        "server ignoring If-None-Match: * must keep pre-PUT PROPFIND (plus trailing-slash 404 retry)"
+    );
+    assert_eq!(no_inm_srv.method_count("PUT").await, 1);
+
+    // 5. Atomic server: expect_absent skips pre-PUT PROPFIND (probe verified MOVE Overwrite: F).
+    let atomic_srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let atomic_ep = make_endpoint(
+        &atomic_srv,
+        "dav-atomic-fast",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    atomic_ep.probe_root().await.unwrap();
+    assert!(atomic_ep.capabilities().supports_atomic_rename);
+    atomic_ep.create_dir_all(&rel("at")).await.unwrap();
+    atomic_srv.reset_method_counts().await;
+    atomic_ep
+        .write_stream(
+            "op-atomic-fast",
+            &rel("at/item.txt"),
+            5,
+            0,
+            reader_of(b"hello"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap();
+    // Only 1 post-MOVE PROPFIND (since mock MOVE omits ETag/Last-Modified), 0 pre-PUT PROPFIND, 0 MKCOL.
+    assert_eq!(atomic_srv.method_count("PROPFIND").await, 1);
+    assert_eq!(atomic_srv.method_count("MKCOL").await, 0);
+}
+
+#[tokio::test]
+async fn read_stream_and_compute_hash_use_single_get_and_fail_closed_on_anomalies() {
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let size = 2 * 1024 * 1024 + 13; // > 2 MiB (would have been 33 x 64 KiB ranged GETs!)
+    let payload: Vec<u8> = (0..size)
+        .map(|i| u8::try_from((i * 17 + 3) & 0xff).unwrap())
+        .collect();
+    let expected_hash = compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+    let etag = srv.seed_file("multi-mb.bin", &payload).await.unwrap();
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-stream-get",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+    ep.probe_root().await.unwrap();
+
+    // 1. Full streaming GET executes exactly 1 GET with no Range header and valid If-Match.
+    srv.reset_method_counts().await;
+    let mut rd = ep.read_stream(&rel("multi-mb.bin"), 0).await.unwrap();
+    let mut got = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut rd, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(srv.method_count("GET").await, 1);
+    assert!(
+        !srv.seen_range_headers()
+            .await
+            .iter()
+            .any(|(p, _)| p == "/multi-mb.bin"),
+        "full download at offset 0 must not send a Range header"
+    );
+    assert!(
+        srv.seen_if_match()
+            .await
+            .iter()
+            .any(|(m, v)| m == "GET" && v == &etag)
+    );
+
+    // 2. compute_hash also executes exactly 1 GET.
+    srv.reset_method_counts().await;
+    let hash = ep
+        .compute_hash(&rel("multi-mb.bin"), HashAlgorithm::Blake3)
+        .await
+        .unwrap();
+    assert_eq!(hash, expected_hash);
+    assert_eq!(srv.method_count("GET").await, 1);
+
+    // 3. Offset > 0 sends a single `Range: bytes=<offset>-` GET and returns exact tail bytes.
+    let offset = 123_456usize;
+    srv.reset_method_counts().await;
+    let mut tail_rd = ep
+        .read_stream(&rel("multi-mb.bin"), offset as u64)
+        .await
+        .unwrap();
+    let mut tail = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut tail_rd, &mut tail)
+        .await
+        .unwrap();
+    assert_eq!(tail, &payload[offset..]);
+    assert_eq!(srv.method_count("GET").await, 1);
+    assert!(
+        srv.seen_range_headers()
+            .await
+            .iter()
+            .any(|(p, r)| p == "/multi-mb.bin" && r == &format!("bytes={offset}-"))
+    );
+
+    // 4. Response ETag mismatch fails closed with PreconditionFailed.
+    srv.set_override_get_etag(Some("\"wrong-etag\"".to_owned()))
+        .await;
+    let Err(err) = ep.read_stream(&rel("multi-mb.bin"), 0).await else {
+        panic!("expected ETag mismatch error");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+    srv.set_override_get_etag(None).await;
+
+    // 5. Unexpected 200 OK when offset > 0 fails closed with Transient.
+    srv.set_ignore_get_range(true).await;
+    let Err(err) = ep.read_stream(&rel("multi-mb.bin"), 1024).await else {
+        panic!("expected error when server ignores Range on offset > 0");
+    };
+    assert!(matches!(err, StorageError::Transient(_)));
+    srv.set_ignore_get_range(false).await;
+
+    // 6. Invalid Content-Range when offset > 0 fails closed.
+    srv.set_override_next_get_content_range(Some("bytes 0-10/999999".to_owned()))
+        .await;
+    let Err(err) = ep.read_stream(&rel("multi-mb.bin"), 1024).await else {
+        panic!("expected error on invalid Content-Range");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+
+    // 7. HTTP 412 Precondition Failed on GET fails closed with PreconditionFailed.
+    srv.force_next_get_status(412).await;
+    let Err(err) = ep.read_stream(&rel("multi-mb.bin"), 0).await else {
+        panic!("expected HTTP 412 error on GET");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+
+    // 8. Premature EOF fails closed instead of returning truncated data.
+    srv.truncate_next_get_bytes(1000).await;
+    let mut trunc_rd = ep.read_stream(&rel("multi-mb.bin"), 0).await.unwrap();
+    let mut trunc_out = Vec::new();
+    let err = tokio::io::AsyncReadExt::read_to_end(&mut trunc_rd, &mut trunc_out)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("premature EOF")
+            || err.to_string().contains("EOF")
+            || err.to_string().contains("error decoding response body"),
+        "expected premature EOF / truncated body error, got {err}"
     );
 }

@@ -558,6 +558,16 @@ async fn webdav_atomic_write_stream_move_timeout_cleans_up_staged_temp_i4() {
                         .map(|(_, p)| format!("/{p}"))
                         .unwrap_or(dest_url);
                     let mut map = files_srv.lock().await;
+                    if header("overwrite")
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("F"))
+                        && map.contains_key(&dest_path)
+                    {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        continue;
+                    }
                     if let Some(if_hdr) = header("if")
                         && let Some((_, dst_etag)) = map.get(&dest_path)
                         && !if_hdr.contains(dst_etag)

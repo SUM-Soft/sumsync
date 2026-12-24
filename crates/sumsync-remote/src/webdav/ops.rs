@@ -1,17 +1,19 @@
 //! [`StorageEndpoint`] implementation for [`WebDavEndpoint`] (`docs/specs/remote.md` §8.3,
 //! §8.4.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 use opendal::Operator;
+use secrecy::SecretString;
 use sumsync_model::{
     ContentHash, DirectoryPruneDecision, EndpointSnapshot, EntryKind, ExpectedEntryState,
     FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, VerifyPolicy,
@@ -22,14 +24,17 @@ use sumsync_storage::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use super::http::{HttpRequestOverrides, format_rfc4918_if_header, with_http_context};
 use super::propfind::{
-    HrefMatch, MAX_PROPFIND_XML_BYTES, ParsedDavEntry, classify_propfind_href, parse_multistatus,
+    HrefMatch, MAX_PROPFIND_XML_BYTES, ParsedDavEntry, classify_propfind_href, parse_http_date_ms,
+    parse_multistatus,
 };
 use super::{
-    WEBDAV_STREAM_BUFFER_BYTES, WebDavEndpoint, map_webdav_error, map_webdav_http_status,
-    parse_retry_after_secs, strong_if_match_value, verify_expected_state,
+    WEBDAV_STREAM_BUFFER_BYTES, WebDavEndpoint, etags_match, insert_dir_with_ancestors,
+    map_webdav_http_status, parse_retry_after_secs, percent_encode_url_path,
+    split_url_origin_and_path, strong_if_match_value, verify_expected_state,
 };
 use crate::common::{
     format_http_transport_error, is_system_scan_entry, normalize_sibling_names,
@@ -141,6 +146,341 @@ fn dir_wire_path(path: &str) -> String {
     }
 }
 
+/// Returns the normalized parent directory wire path (e.g. `"a/b/"` for `"a/b/c.txt"`, or
+/// `"/"` for root-level entries).
+fn parent_dir_wire(wire_path: &str) -> String {
+    let trimmed = wire_path.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => format!("{parent}/"),
+        _ => "/".to_owned(),
+    }
+}
+
+/// Returns the ancestor directory chain shallowest-to-deepest (e.g. `["a/", "a/b/", "a/b/c/"]`).
+fn dir_ancestors(dir_wire: &str) -> Vec<String> {
+    let trimmed = dir_wire.trim_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        acc.push_str(seg);
+        acc.push('/');
+        out.push(acc.clone());
+    }
+    out
+}
+
+/// Metadata extracted directly from `PUT` or `MOVE` HTTP response headers.
+#[derive(Debug, Clone, Default)]
+struct DavResponseMeta {
+    etag: Option<String>,
+    last_modified_ms: Option<i64>,
+}
+
+impl DavResponseMeta {
+    fn from_reqwest(resp: &reqwest::Response) -> Self {
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let last_modified_ms = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date_ms);
+        Self {
+            etag,
+            last_modified_ms,
+        }
+    }
+
+    fn into_file_entry(self, path: &RelPath, size: u64) -> Option<FileEntry> {
+        let (Some(etag), Some(mtime_ms)) = (self.etag, self.last_modified_ms) else {
+            return None;
+        };
+        Some(FileEntry {
+            path: path.clone(),
+            kind: EntryKind::File,
+            size,
+            mtime_ms,
+            file_id: None,
+            etag: Some(etag),
+            ctag: None,
+            hash: None,
+            symlink_target: None,
+            unix_mode: None,
+        })
+    }
+}
+
+/// Parses an RFC 9110 §14.4 `Content-Range` header of the form `"bytes <start>-<end>/<total>"`.
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = spec.split_once('/')?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.parse::<u64>().ok()?;
+    let end = end_s.parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Lightweight cloneable snapshot of `WebDavEndpoint` HTTP settings used by concurrent
+/// `PROPFIND` scan tasks (resolves `SecretStore` auth header once per scan).
+#[derive(Clone)]
+struct PropfindSession {
+    client: reqwest::Client,
+    auth: Option<SecretString>,
+    origin: String,
+    normalized_root: String,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl PropfindSession {
+    async fn from_endpoint(endpoint: &WebDavEndpoint) -> Result<Self, StorageError> {
+        let client = endpoint.stream_client().await?.clone();
+        let auth = endpoint.basic_auth_header().await?;
+        let (origin, _) = split_url_origin_and_path(&endpoint.config.endpoint_url);
+        Ok(Self {
+            client,
+            auth,
+            origin,
+            normalized_root: endpoint.normalized_root.clone(),
+            connect_timeout: endpoint.connect_timeout,
+            read_timeout: endpoint.read_timeout,
+            cancel: endpoint.cancel.clone(),
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        !sumsync_storage::is_in_cleanup_scope()
+            && self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    async fn wait_for_cancel(&self) {
+        if sumsync_storage::is_in_cleanup_scope() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        crate::common::wait_for_cancel_watch(self.cancel.as_ref()).await;
+    }
+
+    fn full_url_for_wire(&self, rel_wire: &str) -> String {
+        let root = self.normalized_root.trim_matches('/');
+        let rel = rel_wire.trim_matches('/');
+        let trailing_slash = rel_wire.ends_with('/');
+        let abs = match (root.is_empty(), rel.is_empty()) {
+            (true, true) => "/".to_owned(),
+            (true, false) if trailing_slash => format!("/{rel}/"),
+            (true, false) => format!("/{rel}"),
+            (false, true) => format!("/{root}/"),
+            (false, false) if trailing_slash => format!("/{root}/{rel}/"),
+            (false, false) => format!("/{root}/{rel}"),
+        };
+        format!("{}{}", self.origin, percent_encode_url_path(&abs))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn send_propfind(
+        &self,
+        wire_path: &str,
+        depth: &str,
+        is_root_op: bool,
+    ) -> Result<RawPropfindResult, StorageError> {
+        let url = self.full_url_for_wire(wire_path);
+        let method = reqwest::Method::from_bytes(b"PROPFIND")
+            .map_err(|e| StorageError::Permanent(format!("invalid PROPFIND method: {e}")))?;
+
+        let mut req = self
+            .client
+            .request(method, &url)
+            .header(reqwest::header::CONTENT_TYPE, "application/xml")
+            .header("Depth", depth)
+            .body(PROPFIND_BODY);
+        if let Some(ref auth_val) = self.auth {
+            req = req.header(
+                reqwest::header::AUTHORIZATION,
+                WebDavEndpoint::sensitive_auth_header(auth_val)?,
+            );
+        }
+
+        let op_label = format!("PROPFIND '{wire_path}'");
+        let map_cancel = |msg: &str| {
+            if is_root_op {
+                StorageError::RootUnavailable(msg.to_owned())
+            } else {
+                StorageError::Transient(msg.to_owned())
+            }
+        };
+        let effective_cancel = !sumsync_storage::is_in_cleanup_scope();
+        if effective_cancel && self.is_cancelled() {
+            return Err(map_cancel(&format!("WebDAV {op_label} cancelled")));
+        }
+        let send_res = if effective_cancel {
+            tokio::select! {
+                biased;
+                () = self.wait_for_cancel() => {
+                    return Err(map_cancel(&format!("WebDAV {op_label} cancelled in flight")));
+                }
+                res = req.send() => res,
+            }
+        } else {
+            req.send().await
+        };
+        let resp = send_res.map_err(|err| {
+            let msg = format_http_transport_error(
+                err,
+                &op_label,
+                self.connect_timeout,
+                self.read_timeout,
+            );
+            if is_root_op {
+                StorageError::RootUnavailable(msg)
+            } else {
+                StorageError::Transient(msg)
+            }
+        })?;
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 307 | 308) {
+            return Ok(RawPropfindResult::Redirect);
+        }
+        if status >= 400 {
+            let retry_after_secs = retry_after_from_reqwest(&resp);
+            return Ok(RawPropfindResult::HttpError {
+                status,
+                retry_after_secs,
+                detail: format!("PROPFIND '{wire_path}' returned HTTP {status}"),
+            });
+        }
+
+        if let Some(len) = resp.content_length()
+            && len > MAX_PROPFIND_XML_BYTES as u64
+        {
+            return Err(StorageError::Transient(format!(
+                "PROPFIND '{wire_path}' response exceeds {MAX_PROPFIND_XML_BYTES} bytes"
+            )));
+        }
+        let body_res = if sumsync_storage::is_in_cleanup_scope() {
+            resp.bytes().await
+        } else {
+            tokio::select! {
+                biased;
+                () = self.wait_for_cancel() => {
+                    let msg = format!("WebDAV PROPFIND '{wire_path}' cancelled while reading body");
+                    return Err(if is_root_op {
+                        StorageError::RootUnavailable(msg)
+                    } else {
+                        StorageError::Transient(msg)
+                    });
+                }
+                res = resp.bytes() => res,
+            }
+        };
+        let body = body_res.map_err(|err| {
+            let msg = format_http_transport_error(
+                err,
+                &format!("reading PROPFIND '{wire_path}' body"),
+                self.connect_timeout,
+                self.read_timeout,
+            );
+            if is_root_op {
+                StorageError::RootUnavailable(msg)
+            } else {
+                StorageError::Transient(msg)
+            }
+        })?;
+        let entries = parse_multistatus(&body).map_err(|err| {
+            StorageError::Transient(format!(
+                "invalid PROPFIND XML for '{wire_path}' (fail closed): {err}"
+            ))
+        })?;
+        Ok(RawPropfindResult::Ok(entries))
+    }
+
+    async fn propfind_entries(
+        &self,
+        wire_path: &str,
+        depth: &str,
+        is_root_op: bool,
+        path_for_err: Option<&RelPath>,
+    ) -> Result<Vec<ParsedDavEntry>, StorageError> {
+        match self.send_propfind(wire_path, depth, is_root_op).await? {
+            RawPropfindResult::Ok(entries) => Ok(entries),
+            RawPropfindResult::Redirect => {
+                if wire_path.ends_with('/') {
+                    Err(StorageError::Transient(format!(
+                        "unexpected redirect on WebDAV PROPFIND '{wire_path}'"
+                    )))
+                } else {
+                    let dir_wire = dir_wire_path(wire_path);
+                    match self.send_propfind(&dir_wire, depth, is_root_op).await? {
+                        RawPropfindResult::Ok(entries) => Ok(entries),
+                        RawPropfindResult::Redirect => Err(StorageError::Transient(format!(
+                            "WebDAV PROPFIND redirect loop on '{wire_path}'"
+                        ))),
+                        RawPropfindResult::HttpError {
+                            status,
+                            retry_after_secs,
+                            detail,
+                        } => Err(map_webdav_http_status(
+                            status,
+                            &detail,
+                            path_for_err,
+                            retry_after_secs,
+                            is_root_op,
+                        )),
+                    }
+                }
+            }
+            RawPropfindResult::HttpError {
+                status,
+                retry_after_secs,
+                detail,
+            } => Err(map_webdav_http_status(
+                status,
+                &detail,
+                path_for_err,
+                retry_after_secs,
+                is_root_op,
+            )),
+        }
+    }
+}
+
+fn scan_issue_sort_key(issue: &ScanIssue) -> (u8, &str, String) {
+    match issue {
+        ScanIssue::NormalizationCollision {
+            normalized_path,
+            raw_names,
+        } => (0u8, normalized_path.as_str(), raw_names.join("\0")),
+        ScanIssue::PermissionDenied {
+            path,
+            is_directory,
+            message,
+        } => (1u8, path.as_str(), format!("{is_directory}:{message}")),
+        ScanIssue::InvalidLocalPath { raw_path, reason } => {
+            (2u8, raw_path.as_str(), reason.clone())
+        }
+    }
+}
+
+fn sort_scan_issues(issues: &mut [ScanIssue]) {
+    issues.sort_by(|a, b| scan_issue_sort_key(a).cmp(&scan_issue_sort_key(b)));
+}
+
 fn parsed_entry_to_file_entry(path: &RelPath, parsed: ParsedDavEntry) -> FileEntry {
     FileEntry {
         path: path.clone(),
@@ -223,82 +563,8 @@ async fn send_propfind_raw(
     depth: &str,
     is_root_op: bool,
 ) -> Result<RawPropfindResult, StorageError> {
-    let client = endpoint.stream_client().await?;
-    let auth = endpoint.basic_auth_header().await?;
-    let url = endpoint.full_url_for_wire(wire_path);
-    let method = reqwest::Method::from_bytes(b"PROPFIND")
-        .map_err(|e| StorageError::Permanent(format!("invalid PROPFIND method: {e}")))?;
-
-    let mut req = client
-        .request(method, &url)
-        .header(reqwest::header::CONTENT_TYPE, "application/xml")
-        .header("Depth", depth)
-        .body(PROPFIND_BODY);
-    if let Some(auth_val) = auth {
-        req = req.header(
-            reqwest::header::AUTHORIZATION,
-            WebDavEndpoint::sensitive_auth_header(&auth_val)?,
-        );
-    }
-
-    let op_label = format!("PROPFIND '{wire_path}'");
-    let resp = send_dav_request(endpoint, req, &op_label, is_root_op, true).await?;
-    let status = resp.status().as_u16();
-    if matches!(status, 301 | 302 | 307 | 308) {
-        return Ok(RawPropfindResult::Redirect);
-    }
-    if status >= 400 {
-        let retry_after_secs = retry_after_from_reqwest(&resp);
-        return Ok(RawPropfindResult::HttpError {
-            status,
-            retry_after_secs,
-            detail: format!("PROPFIND '{wire_path}' returned HTTP {status}"),
-        });
-    }
-
-    // Enforce bounded PROPFIND XML response size before allocating the whole body.
-    if let Some(len) = resp.content_length()
-        && len > MAX_PROPFIND_XML_BYTES as u64
-    {
-        return Err(StorageError::Transient(format!(
-            "PROPFIND '{wire_path}' response exceeds {MAX_PROPFIND_XML_BYTES} bytes"
-        )));
-    }
-    let body_res = if sumsync_storage::is_in_cleanup_scope() {
-        resp.bytes().await
-    } else {
-        tokio::select! {
-            biased;
-            () = endpoint.wait_for_cancel() => {
-                let msg = format!("WebDAV PROPFIND '{wire_path}' cancelled while reading body");
-                return Err(if is_root_op {
-                    StorageError::RootUnavailable(msg)
-                } else {
-                    StorageError::Transient(msg)
-                });
-            }
-            res = resp.bytes() => res,
-        }
-    };
-    let body = body_res.map_err(|err| {
-        let msg = format_http_transport_error(
-            err,
-            &format!("reading PROPFIND '{wire_path}' body"),
-            endpoint.connect_timeout,
-            endpoint.read_timeout,
-        );
-        if is_root_op {
-            StorageError::RootUnavailable(msg)
-        } else {
-            StorageError::Transient(msg)
-        }
-    })?;
-    let entries = parse_multistatus(&body).map_err(|err| {
-        StorageError::Transient(format!(
-            "invalid PROPFIND XML for '{wire_path}' (fail closed): {err}"
-        ))
-    })?;
-    Ok(RawPropfindResult::Ok(entries))
+    let session = PropfindSession::from_endpoint(endpoint).await?;
+    session.send_propfind(wire_path, depth, is_root_op).await
 }
 
 async fn webdav_propfind_entries(
@@ -308,46 +574,10 @@ async fn webdav_propfind_entries(
     is_root_op: bool,
     path_for_err: Option<&RelPath>,
 ) -> Result<Vec<ParsedDavEntry>, StorageError> {
-    match send_propfind_raw(endpoint, wire_path, depth, is_root_op).await? {
-        RawPropfindResult::Ok(entries) => Ok(entries),
-        RawPropfindResult::Redirect => {
-            if wire_path.ends_with('/') {
-                Err(StorageError::Transient(format!(
-                    "unexpected redirect on WebDAV PROPFIND '{wire_path}'"
-                )))
-            } else {
-                let dir_wire = dir_wire_path(wire_path);
-                match send_propfind_raw(endpoint, &dir_wire, depth, is_root_op).await? {
-                    RawPropfindResult::Ok(entries) => Ok(entries),
-                    RawPropfindResult::Redirect => Err(StorageError::Transient(format!(
-                        "WebDAV PROPFIND redirect loop on '{wire_path}'"
-                    ))),
-                    RawPropfindResult::HttpError {
-                        status,
-                        retry_after_secs,
-                        detail,
-                    } => Err(map_webdav_http_status(
-                        status,
-                        &detail,
-                        path_for_err,
-                        retry_after_secs,
-                        is_root_op,
-                    )),
-                }
-            }
-        }
-        RawPropfindResult::HttpError {
-            status,
-            retry_after_secs,
-            detail,
-        } => Err(map_webdav_http_status(
-            status,
-            &detail,
-            path_for_err,
-            retry_after_secs,
-            is_root_op,
-        )),
-    }
+    let session = PropfindSession::from_endpoint(endpoint).await?;
+    session
+        .propfind_entries(wire_path, depth, is_root_op, path_for_err)
+        .await
 }
 
 /// Checks resource metadata using our panic-free RFC 4918 `PROPFIND Depth: 0` parser.
@@ -420,6 +650,7 @@ pub(super) async fn stat_wire(
 struct MoveRawResponse {
     status: u16,
     retry_after_secs: Option<u64>,
+    meta: DavResponseMeta,
 }
 
 async fn send_move_raw(
@@ -457,9 +688,11 @@ async fn send_move_raw(
 
     let op_label = format!("MOVE '{from_wire}' -> '{to_wire}'");
     let resp = send_dav_request(endpoint, req, &op_label, false, true).await?;
+    let meta = DavResponseMeta::from_reqwest(&resp);
     Ok(MoveRawResponse {
         status: resp.status().as_u16(),
         retry_after_secs: retry_after_from_reqwest(&resp),
+        meta,
     })
 }
 
@@ -503,7 +736,7 @@ async fn stream_put_with_hash(
     if_match: Option<&str>,
     if_none_match: Option<&'static str>,
     before_commit: Option<PreCommitHook>,
-) -> Result<(u64, ContentHash, Option<ContentHash>, Option<String>), StorageError> {
+) -> Result<(u64, ContentHash, Option<ContentHash>, DavResponseMeta), StorageError> {
     let client = endpoint.stream_client().await?;
     let auth = endpoint.basic_auth_header().await?;
     let url = endpoint.full_url_for_wire(wire_path);
@@ -566,13 +799,9 @@ async fn stream_put_with_hash(
             Some(path_for_err),
             retry_after_from_reqwest(&resp),
         )?;
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let meta = DavResponseMeta::from_reqwest(&resp);
         let hasher = ContentHasher::new(HashAlgorithm::Blake3);
-        return Ok((0, hasher.finalize(), hook_hash, etag));
+        return Ok((0, hasher.finalize(), hook_hash, meta));
     }
 
     if endpoint.is_cancelled() {
@@ -738,12 +967,8 @@ async fn stream_put_with_hash(
                     ),
                 });
             }
-            let etag = resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            Ok((bytes_written, hash, hook_hash, etag))
+            let meta = DavResponseMeta::from_reqwest(&resp);
+            Ok((bytes_written, hash, hook_hash, meta))
         }
         Err(err) => Err(StorageError::Transient(format_http_transport_error(
             err,
@@ -811,14 +1036,19 @@ async fn read_bounded_with_hash(
     Ok((collected.freeze(), hasher.finalize()))
 }
 
-async fn send_put_bytes(
+struct PutRawResponse {
+    status: u16,
+    retry_after_secs: Option<u64>,
+    meta: DavResponseMeta,
+}
+
+async fn send_put_raw(
     endpoint: &WebDavEndpoint,
     wire_path: &str,
-    path_for_err: &RelPath,
     payload: Bytes,
     if_match: Option<&str>,
     if_none_match: Option<&'static str>,
-) -> Result<Option<String>, StorageError> {
+) -> Result<PutRawResponse, StorageError> {
     let client = endpoint.stream_client().await?;
     let auth = endpoint.basic_auth_header().await?;
     let url = endpoint.full_url_for_wire(wire_path);
@@ -840,19 +1070,62 @@ async fn send_put_bytes(
 
     let op_label = format!("PUT '{wire_path}'");
     let resp = send_dav_request(endpoint, req.body(payload), &op_label, false, true).await?;
-    let status = resp.status().as_u16();
+    let meta = DavResponseMeta::from_reqwest(&resp);
+    Ok(PutRawResponse {
+        status: resp.status().as_u16(),
+        retry_after_secs: retry_after_from_reqwest(&resp),
+        meta,
+    })
+}
+
+async fn send_put_bytes(
+    endpoint: &WebDavEndpoint,
+    wire_path: &str,
+    path_for_err: &RelPath,
+    payload: Bytes,
+    if_match: Option<&str>,
+    if_none_match: Option<&'static str>,
+) -> Result<DavResponseMeta, StorageError> {
+    let resp = send_put_raw(endpoint, wire_path, payload, if_match, if_none_match).await?;
     check_dav_2xx_status(
         "PUT",
-        status,
+        resp.status,
         wire_path,
         Some(path_for_err),
-        retry_after_from_reqwest(&resp),
+        resp.retry_after_secs,
     )?;
-    Ok(resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned))
+    Ok(resp.meta)
+}
+
+struct MkcolRawResponse {
+    status: u16,
+    retry_after_secs: Option<u64>,
+}
+
+async fn send_mkcol_raw(
+    endpoint: &WebDavEndpoint,
+    dir_wire: &str,
+) -> Result<MkcolRawResponse, StorageError> {
+    let client = endpoint.stream_client().await?;
+    let auth = endpoint.basic_auth_header().await?;
+    let url = endpoint.full_url_for_wire(dir_wire);
+    let method = reqwest::Method::from_bytes(b"MKCOL")
+        .map_err(|e| StorageError::Permanent(format!("invalid MKCOL method: {e}")))?;
+
+    let mut req = client.request(method, &url);
+    if let Some(auth_val) = auth {
+        req = req.header(
+            reqwest::header::AUTHORIZATION,
+            WebDavEndpoint::sensitive_auth_header(&auth_val)?,
+        );
+    }
+
+    let op_label = format!("MKCOL '{dir_wire}'");
+    let resp = send_dav_request(endpoint, req, &op_label, false, true).await?;
+    Ok(MkcolRawResponse {
+        status: resp.status().as_u16(),
+        retry_after_secs: retry_after_from_reqwest(&resp),
+    })
 }
 
 struct DeleteRawResponse {
@@ -887,15 +1160,19 @@ async fn send_delete_raw(
     })
 }
 
-/// Dynamically probes atomic `PUT` temp + `MOVE Overwrite: T` + RFC 4918 §10.4 conditional `If:`
-/// enforcement (§8.3.2) using a per-call 16-byte CSPRNG nonce and exclusive `If-None-Match: *`
-/// creation so concurrent `probe_root()` calls never collide.
+/// Dynamically probes:
+/// 1. `PUT If-None-Match: *` enforcement (`412 Precondition Failed` on an existing target),
+/// 2. `MOVE Overwrite: F` no-clobber rejection (`412 Precondition Failed`), and
+/// 3. atomic `PUT` temp + `MOVE Overwrite: T` + RFC 4918 §10.4 conditional `If:` enforcement
+///    (§8.3.2),
 ///
-/// Always cleans up both probe files in a finally-style cleanup step before returning.
-async fn probe_atomic_move_overwrite(endpoint: &WebDavEndpoint, op: &Operator) -> bool {
+/// reusing the single pair of CSPRNG nonce-scoped temp probe files with guaranteed cleanup.
+///
+/// Returns `(atomic_move_ok, supports_if_none_match)`.
+async fn probe_atomic_and_inm(endpoint: &WebDavEndpoint, op: &Operator) -> (bool, bool) {
     let mut nonce_bytes = [0u8; 16];
     if getrandom::fill(&mut nonce_bytes).is_err() {
-        return false;
+        return (false, false);
     }
     let mut nonce = String::with_capacity(32);
     for b in nonce_bytes {
@@ -912,23 +1189,23 @@ async fn probe_atomic_move_overwrite(endpoint: &WebDavEndpoint, op: &Operator) -
             &format!("atomprobe-{nonce}-dst"),
         )),
     ) else {
-        return false;
+        return (false, false);
     };
     let bogus_etag = format!("\"sumsync-atomic-probe-bogus-{nonce}\"");
 
     let src_wire = src.as_str().to_owned();
     let dst_wire = dst.as_str().to_owned();
 
-    let verified =
-        run_atomic_move_probe(endpoint, op, &src, &dst, &src_wire, &dst_wire, &bogus_etag).await;
+    let result =
+        run_atomic_and_inm_probe(endpoint, op, &src, &dst, &src_wire, &dst_wire, &bogus_etag).await;
 
     // Guaranteed cleanup regardless of probe outcome.
     let _ = send_delete_raw(endpoint, &src_wire, None, false).await;
     let _ = send_delete_raw(endpoint, &dst_wire, None, false).await;
-    verified
+    result
 }
 
-async fn run_atomic_move_probe(
+async fn run_atomic_and_inm_probe(
     endpoint: &WebDavEndpoint,
     op: &Operator,
     src_rel: &RelPath,
@@ -936,7 +1213,8 @@ async fn run_atomic_move_probe(
     src_wire: &str,
     dst_wire: &str,
     bogus_etag: &str,
-) -> bool {
+) -> (bool, bool) {
+    // 1. Create `src_wire` exclusively.
     if send_put_bytes(
         endpoint,
         src_wire,
@@ -948,10 +1226,24 @@ async fn run_atomic_move_probe(
     .await
     .is_err()
     {
-        return false;
+        return (false, false);
     }
 
-    let Ok(dst_put_etag) = send_put_bytes(
+    // 2. Verify whether `PUT If-None-Match: *` strictly rejects an existing target with 412.
+    //    Reuses `src_wire` with the same marker bytes so even if the server ignores
+    //    `If-None-Match: *`, `src_wire` remains intact for the atomic MOVE probe below.
+    let supports_inm = send_put_raw(
+        endpoint,
+        src_wire,
+        Bytes::from_static(ATOMIC_PROBE_SRC_MARKER),
+        None,
+        Some("*"),
+    )
+    .await
+    .is_ok_and(|resp| resp.status == 412);
+
+    // 3. Create `dst_wire` exclusively.
+    let Ok(dst_put_meta) = send_put_bytes(
         endpoint,
         dst_wire,
         dst_rel,
@@ -961,11 +1253,20 @@ async fn run_atomic_move_probe(
     )
     .await
     else {
-        return false;
+        return (false, supports_inm);
     };
 
+    // 4. Verify `MOVE Overwrite: F` refuses to clobber an existing destination (412).
+    let Ok(no_clobber_mv) = send_move_raw(endpoint, src_wire, dst_wire, "F", None, None).await
+    else {
+        return (false, supports_inm);
+    };
+    if no_clobber_mv.status != 412 {
+        return (false, supports_inm);
+    }
+
     // Resolve strong ETag for destination if PUT omitted it.
-    let dst_strong_etag = match strong_if_match_value(dst_put_etag.as_deref()) {
+    let dst_strong_etag = match strong_if_match_value(dst_put_meta.etag.as_deref()) {
         Some(etag) => Some(etag),
         None => stat_wire(endpoint, dst_rel, dst_wire, false)
             .await
@@ -980,10 +1281,10 @@ async fn run_atomic_move_probe(
         let Ok(bogus_mv) =
             send_move_raw(endpoint, src_wire, dst_wire, "T", None, Some(bogus_etag)).await
         else {
-            return false;
+            return (false, supports_inm);
         };
         if bogus_mv.status != 412 {
-            return false;
+            return (false, supports_inm);
         }
     }
 
@@ -998,48 +1299,95 @@ async fn run_atomic_move_probe(
     )
     .await
     else {
-        return false;
+        return (false, supports_inm);
     };
     if !matches!(mv.status, 201 | 204) {
-        return false;
+        return (false, supports_inm);
     }
 
     // Destination MUST contain the source marker bytes.
     let (read_res, _) = with_http_context(HttpRequestOverrides::default(), op.read(dst_wire)).await;
     let Ok(buf) = read_res else {
-        return false;
+        return (false, supports_inm);
     };
     if buf.to_bytes().as_ref() != ATOMIC_PROBE_SRC_MARKER {
-        return false;
+        return (false, supports_inm);
     }
 
     // Source MUST no longer exist.
-    matches!(
+    let src_gone = matches!(
         stat_wire(endpoint, src_rel, src_wire, false).await,
         Ok(None)
-    )
+    );
+    (src_gone, supports_inm)
+}
+
+/// Ensures `dir_wire` (and all missing ancestor collections) exist, skipping cached entries
+/// unless `bypass_cache` is `true`. Returns `true` if any `MKCOL` was elided via the cache.
+async fn ensure_dir_cached(
+    endpoint: &WebDavEndpoint,
+    dir_wire: &str,
+    rel: &RelPath,
+    bypass_cache: bool,
+) -> Result<bool, StorageError> {
+    let target = dir_wire_path(dir_wire);
+    if target == "/" {
+        return Ok(false);
+    }
+    if !bypass_cache && endpoint.is_dir_ensured(&target) {
+        return Ok(true);
+    }
+
+    let ancestors = dir_ancestors(&target);
+    let mut skip_cache = bypass_cache;
+    let mut skipped_any = false;
+    let mut retried_after_409 = false;
+    let mut idx = 0;
+
+    while idx < ancestors.len() {
+        let seg = &ancestors[idx];
+        if !skip_cache && endpoint.is_dir_ensured(seg) {
+            skipped_any = true;
+            idx += 1;
+            continue;
+        }
+        let resp = send_mkcol_raw(endpoint, seg).await?;
+        if (200..300).contains(&resp.status) || resp.status == 405 {
+            endpoint.mark_dir_ensured(seg);
+            idx += 1;
+            continue;
+        }
+        if resp.status == 409 && skipped_any && !retried_after_409 {
+            // A cached ancestor collection was removed externally; invalidate and retry once.
+            endpoint.invalidate_dir_cache(&ancestors[0]);
+            retried_after_409 = true;
+            skip_cache = true;
+            idx = 0;
+            continue;
+        }
+        return Err(map_webdav_http_status(
+            resp.status,
+            &format!("MKCOL '{seg}' returned HTTP {}", resp.status),
+            Some(rel),
+            resp.retry_after_secs,
+            false,
+        ));
+    }
+
+    Ok(skipped_any && !retried_after_409)
 }
 
 async fn ensure_parent_dirs(
-    op: &Operator,
+    endpoint: &WebDavEndpoint,
     wire_path: &str,
     rel: &RelPath,
-) -> Result<(), StorageError> {
-    if let Some((parent, _)) = wire_path.rsplit_once('/') {
-        let dir = dir_wire_path(parent);
-        if dir != "/" {
-            let (res, cap) =
-                with_http_context(HttpRequestOverrides::default(), op.create_dir(&dir)).await;
-            if let Err(err) = res {
-                let mapped = map_webdav_error(&err, &cap, Some(rel), false);
-                // Ignore already-exists / 405 Method Not Allowed on MKCOL for existing collections.
-                if !matches!(cap.last_status, Some(405)) {
-                    return Err(mapped);
-                }
-            }
-        }
+    bypass_cache: bool,
+) -> Result<bool, StorageError> {
+    let parent = parent_dir_wire(wire_path);
+    if parent == "/" {
+        return Ok(false);
     }
-    Ok(())
+    ensure_dir_cached(endpoint, &parent, rel, bypass_cache).await
 }
 
 // ============================================================================
@@ -1076,9 +1424,11 @@ impl StorageEndpoint for WebDavEndpoint {
         let case_mode = probe_case_sensitivity(self, &self.job_id).await;
         self.set_case_folding(case_mode);
 
-        // 3. Dynamic atomic `PUT` temp + `MOVE Overwrite: T` + RFC 4918 `If:` probe (§8.3.2).
-        let atomic_ok = probe_atomic_move_overwrite(self, op).await;
+        // 3. Dynamic atomic `PUT` temp + `MOVE Overwrite: F/T` + RFC 4918 `If:` + `PUT
+        //    If-None-Match: *` probe (§8.3.2).
+        let (atomic_ok, inm_ok) = probe_atomic_and_inm(self, op).await;
         self.set_atomic_rename(atomic_ok);
+        self.set_supports_if_none_match(inm_ok);
 
         let fingerprint = format!(
             "webdav:{}:{}",
@@ -1107,134 +1457,193 @@ impl StorageEndpoint for WebDavEndpoint {
         let mut issues: Vec<ScanIssue> = Vec::new();
         let mut pruned_excluded_dirs: BTreeSet<RelPath> = BTreeSet::new();
         let mut new_raw_rel = std::collections::HashMap::new();
+        let mut discovered_dirs: Vec<String> = Vec::new();
 
         let root_abs = self.rooted_abs_path("/");
+        let session = PropfindSession::from_endpoint(self).await?;
+        let max_concurrency = self.max_concurrency.max(1);
 
-        // BFS stack of `(nfc_parent, raw_wire_parent)`.
-        let mut stack: Vec<(Option<RelPath>, String)> = vec![(None, "/".to_owned())];
+        // Fetch root first so root 404 / 403 / RootUnavailable fail immediately without spawning.
+        let root_entries = session.propfind_entries("/", "1", true, None).await?;
 
-        while let Some((nfc_parent, raw_parent_wire)) = stack.pop() {
-            let prop_res = webdav_propfind_entries(
-                self,
-                &raw_parent_wire,
-                "1",
-                nfc_parent.is_none(),
-                nfc_parent.as_ref(),
-            )
-            .await;
+        let mut queue: VecDeque<(Option<RelPath>, String)> = VecDeque::new();
+        let mut join_set: JoinSet<(
+            Option<RelPath>,
+            String,
+            Result<Vec<ParsedDavEntry>, StorageError>,
+        )> = JoinSet::new();
 
-            let raw_entries = match prop_res {
-                Ok(list) => list,
-                Err(StorageError::PermissionDenied(reason)) => {
-                    if let Some(parent_rel) = nfc_parent.as_ref() {
-                        // **I10**: unreadable subtree barrier — record and continue siblings.
-                        issues.push(ScanIssue::PermissionDenied {
-                            path: parent_rel.clone(),
-                            is_directory: true,
-                            message: reason,
-                        });
-                        continue;
-                    }
-                    return Err(StorageError::PermissionDenied(reason));
-                }
-                // Subdirectory 404 (Transient), XML parse errors, and all other errors fail closed!
-                Err(err) => return Err(err),
-            };
+        let mut pending_results: VecDeque<(
+            Option<RelPath>,
+            String,
+            Result<Vec<ParsedDavEntry>, StorageError>,
+        )> = VecDeque::new();
+        pending_results.push_back((None, "/".to_owned(), Ok(root_entries)));
 
-            let parent_abs = self.rooted_abs_path(&raw_parent_wire);
-            let mut by_raw_name: BTreeMap<String, ParsedDavEntry> = BTreeMap::new();
-            for item in raw_entries {
-                let classified = classify_propfind_href(&item.href_path, &root_abs, &parent_abs)
-                    .map_err(|err| {
-                        StorageError::Transient(format!(
-                            "WebDAV PROPFIND for '{raw_parent_wire}' returned invalid/out-of-root entry (fail closed): {err}"
-                        ))
-                    })?;
-                let HrefMatch::Child(raw_seg) = classified else {
-                    // Exact self-entry match only.
-                    continue;
-                };
-                if is_system_scan_entry(&raw_seg, &self.version_folder) {
-                    continue;
-                }
-                by_raw_name.insert(raw_seg, item);
-            }
-
-            let normalized = normalize_sibling_names(by_raw_name.keys());
-            for issue in normalized.issues {
-                let prefixed = match (&nfc_parent, issue) {
-                    (
-                        Some(parent),
-                        ScanIssue::NormalizationCollision {
-                            normalized_path,
-                            raw_names,
-                        },
-                    ) => {
-                        let full_norm = parent.join(&normalized_path).unwrap_or(normalized_path);
-                        ScanIssue::NormalizationCollision {
-                            normalized_path: full_norm,
-                            raw_names,
-                        }
-                    }
-                    (Some(parent), ScanIssue::InvalidLocalPath { raw_path, reason }) => {
-                        ScanIssue::InvalidLocalPath {
-                            raw_path: format!("{}/{raw_path}", parent.as_str()),
-                            reason,
-                        }
-                    }
-                    (_, other) => other,
-                };
-                issues.push(prefixed);
-            }
-
-            for (nfc_seg, raw_seg) in normalized.unique {
-                let Some(item) = by_raw_name.remove(&raw_seg) else {
-                    continue;
-                };
-                let rel_path = match &nfc_parent {
-                    Some(parent) => match parent.join(&nfc_seg) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            issues.push(ScanIssue::InvalidLocalPath {
-                                raw_path: format!("{}/{raw_seg}", parent.as_str()),
-                                reason: err.to_string(),
+        loop {
+            while let Some((nfc_parent, raw_parent_wire, prop_res)) = pending_results.pop_front() {
+                let raw_entries = match prop_res {
+                    Ok(list) => list,
+                    Err(StorageError::PermissionDenied(reason)) => {
+                        if let Some(parent_rel) = nfc_parent {
+                            // **I10**: unreadable subtree barrier — record and continue siblings.
+                            issues.push(ScanIssue::PermissionDenied {
+                                path: parent_rel,
+                                is_directory: true,
+                                message: reason,
                             });
                             continue;
                         }
-                    },
-                    None => nfc_seg.clone(),
+                        join_set.abort_all();
+                        return Err(StorageError::PermissionDenied(reason));
+                    }
+                    // Subdirectory 404 (Transient), XML parse errors, and all other errors fail closed!
+                    Err(err) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
                 };
 
-                let raw_rel_str = if raw_parent_wire == "/" {
-                    raw_seg.clone()
-                } else {
-                    format!("{}/{}", raw_parent_wire.trim_matches('/'), raw_seg)
-                };
-                if raw_rel_str != rel_path.as_str() {
-                    new_raw_rel.insert(rel_path.clone(), raw_rel_str.clone());
+                if raw_parent_wire != "/" {
+                    discovered_dirs.push(raw_parent_wire.clone());
                 }
 
-                let entry = parsed_entry_to_file_entry(&rel_path, item);
-                let is_dir = entry.kind == EntryKind::Directory;
-                entries.insert(rel_path.clone(), entry);
+                let parent_abs = self.rooted_abs_path(&raw_parent_wire);
+                let mut by_raw_name: BTreeMap<String, ParsedDavEntry> = BTreeMap::new();
+                for item in raw_entries {
+                    let classified =
+                        classify_propfind_href(&item.href_path, &root_abs, &parent_abs).map_err(
+                            |err| {
+                                join_set.abort_all();
+                                StorageError::Transient(format!(
+                                    "WebDAV PROPFIND for '{raw_parent_wire}' returned invalid/out-of-root entry (fail closed): {err}"
+                                ))
+                            },
+                        )?;
+                    let HrefMatch::Child(raw_seg) = classified else {
+                        // Exact self-entry match only.
+                        continue;
+                    };
+                    if is_system_scan_entry(&raw_seg, &self.version_folder) {
+                        continue;
+                    }
+                    by_raw_name.insert(raw_seg, item);
+                }
 
-                if is_dir {
-                    if let Some(rules) = options.prune_rules.as_ref() {
-                        match rules.classify_directory_prune(&rel_path) {
-                            DirectoryPruneDecision::Traverse => {}
-                            DirectoryPruneDecision::PruneSystemExcluded => continue,
-                            DirectoryPruneDecision::PruneUserExcluded => {
-                                pruned_excluded_dirs.insert(rel_path);
-                                continue;
+                let normalized = normalize_sibling_names(by_raw_name.keys());
+                for issue in normalized.issues {
+                    let prefixed = match (&nfc_parent, issue) {
+                        (
+                            Some(parent),
+                            ScanIssue::NormalizationCollision {
+                                normalized_path,
+                                raw_names,
+                            },
+                        ) => {
+                            let full_norm =
+                                parent.join(&normalized_path).unwrap_or(normalized_path);
+                            ScanIssue::NormalizationCollision {
+                                normalized_path: full_norm,
+                                raw_names,
                             }
                         }
+                        (Some(parent), ScanIssue::InvalidLocalPath { raw_path, reason }) => {
+                            ScanIssue::InvalidLocalPath {
+                                raw_path: format!("{}/{raw_path}", parent.as_str()),
+                                reason,
+                            }
+                        }
+                        (_, other) => other,
+                    };
+                    issues.push(prefixed);
+                }
+
+                for (nfc_seg, raw_seg) in normalized.unique {
+                    let Some(item) = by_raw_name.remove(&raw_seg) else {
+                        continue;
+                    };
+                    let rel_path = match &nfc_parent {
+                        Some(parent) => match parent.join(&nfc_seg) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                issues.push(ScanIssue::InvalidLocalPath {
+                                    raw_path: format!("{}/{raw_seg}", parent.as_str()),
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        },
+                        None => nfc_seg.clone(),
+                    };
+
+                    let raw_rel_str = if raw_parent_wire == "/" {
+                        raw_seg.clone()
+                    } else {
+                        format!("{}/{}", raw_parent_wire.trim_matches('/'), raw_seg)
+                    };
+                    if raw_rel_str != rel_path.as_str() {
+                        new_raw_rel.insert(rel_path.clone(), raw_rel_str.clone());
                     }
-                    stack.push((Some(rel_path), dir_wire_path(&raw_rel_str)));
+
+                    let entry = parsed_entry_to_file_entry(&rel_path, item);
+                    let is_dir = entry.kind == EntryKind::Directory;
+                    entries.insert(rel_path.clone(), entry);
+
+                    if is_dir {
+                        if let Some(rules) = options.prune_rules.as_ref() {
+                            match rules.classify_directory_prune(&rel_path) {
+                                DirectoryPruneDecision::Traverse => {}
+                                DirectoryPruneDecision::PruneSystemExcluded => continue,
+                                DirectoryPruneDecision::PruneUserExcluded => {
+                                    pruned_excluded_dirs.insert(rel_path);
+                                    continue;
+                                }
+                            }
+                        }
+                        queue.push_back((Some(rel_path), dir_wire_path(&raw_rel_str)));
+                    }
+                }
+            }
+
+            // Fill in-flight PROPFIND fan-out up to `max_concurrency`.
+            while join_set.len() < max_concurrency
+                && let Some((nfc_parent, raw_parent_wire)) = queue.pop_front()
+            {
+                let sess = session.clone();
+                join_set.spawn(async move {
+                    let res = sess
+                        .propfind_entries(&raw_parent_wire, "1", false, nfc_parent.as_ref())
+                        .await;
+                    (nfc_parent, raw_parent_wire, res)
+                });
+            }
+
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok(item) => pending_results.push_back(item),
+                Err(err) => {
+                    join_set.abort_all();
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV concurrent PROPFIND task failed: {err}"
+                    )));
                 }
             }
         }
 
-        self.write_state().raw_rel = new_raw_rel;
+        sort_scan_issues(&mut issues);
+
+        let mut new_ensured_dirs = std::collections::HashSet::new();
+        for dir in discovered_dirs {
+            insert_dir_with_ancestors(&mut new_ensured_dirs, &dir);
+        }
+
+        {
+            let mut st = self.write_state();
+            st.raw_rel = new_raw_rel;
+            st.ensured_dirs = new_ensured_dirs;
+        }
 
         Ok(ScanResult::Full {
             snapshot: EndpointSnapshot {
@@ -1252,63 +1661,245 @@ impl StorageEndpoint for WebDavEndpoint {
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
-        let op = self.operator().await?;
         let wire = self.wire_path(path);
 
-        // Fetch authoritative size & strong ETag before issuing ranged GETs.
+        // Fetch authoritative size & strong ETag before issuing the streaming GET.
         let entry = stat_wire(self, path, &wire, false).await?.ok_or_else(|| {
             StorageError::Transient(format!("WebDAV resource '{path}' not found"))
         })?;
         let total_size = entry.size;
-        let strong_etag = strong_if_match_value(entry.etag.as_deref());
+        if offset > total_size {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("requested offset {offset} exceeds remote file size {total_size}"),
+            });
+        }
+        if offset == total_size {
+            return Ok(Box::pin(WebDavStreamReader {
+                rx: mpsc::channel(1).1,
+                buf: Bytes::new(),
+                pos: 0,
+                done: true,
+            }));
+        }
 
-        let (reader_res, cap) =
-            with_http_context(HttpRequestOverrides::default(), op.reader(&wire)).await;
-        let reader = reader_res.map_err(|err| map_webdav_error(&err, &cap, Some(path), false))?;
+        let strong_etag = strong_if_match_value(entry.etag.as_deref());
+        let expected_len = total_size - offset;
+
+        let client = self.stream_client().await?;
+        let auth = self.basic_auth_header().await?;
+        let url = self.full_url_for_wire(&wire);
+
+        let mut req = client.get(&url);
+        if let Some(auth_val) = auth {
+            req = req.header(
+                reqwest::header::AUTHORIZATION,
+                WebDavEndpoint::sensitive_auth_header(&auth_val)?,
+            );
+        }
+        if let Some(ref etag) = strong_etag {
+            req = req.header(reqwest::header::IF_MATCH, etag);
+        }
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+
+        let op_label = format!("GET '{wire}'");
+        let mut resp = send_dav_request(self, req, &op_label, false, true).await?;
+        let status = resp.status().as_u16();
+        let retry_after_secs = retry_after_from_reqwest(&resp);
+
+        if status == 416 {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "HTTP 416 Range Not Satisfiable at offset {offset}/{total_size} (remote file shrank or mutated)"
+                ),
+            });
+        }
+        if status == 412 {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("HTTP 412 Precondition Failed on GET '{path}' (ETag changed)"),
+            });
+        }
+        if status >= 400 {
+            return Err(map_webdav_http_status(
+                status,
+                &format!("GET '{wire}' returned HTTP {status}"),
+                Some(path),
+                retry_after_secs,
+                false,
+            ));
+        }
+
+        // Reject response ETag mismatch whenever a strong ETag was expected and echoed.
+        if let Some(ref expected_etag) = strong_etag
+            && let Some(actual_etag) = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+            && !etags_match(expected_etag, actual_etag)
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "ETag mismatch on GET (expected {expected_etag}, found {actual_etag})"
+                ),
+            });
+        }
+
+        // Strictly validate HTTP status & Content-Range for ranged (`offset > 0`) and `206` reads.
+        if offset > 0 {
+            if status != 206 {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV GET '{path}' with Range bytes={offset}- returned HTTP {status} instead of 206"
+                )));
+            }
+            let Some(cr_raw) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV GET '{path}' returned 206 without valid Content-Range header"
+                )));
+            };
+            let Some((start, end, cr_total)) = parse_content_range(cr_raw) else {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV GET '{path}' returned invalid Content-Range '{cr_raw}'"
+                )));
+            };
+            if cr_total != total_size {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!(
+                        "remote file size changed during GET (expected {total_size}, Content-Range total {cr_total})"
+                    ),
+                });
+            }
+            if start != offset || end != total_size - 1 {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV GET '{path}' returned unexpected Content-Range '{cr_raw}' (expected bytes {offset}-{}/{total_size})",
+                    total_size - 1
+                )));
+            }
+        } else {
+            if !matches!(status, 200 | 206) {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV GET '{path}' returned unexpected HTTP {status}"
+                )));
+            }
+            if status == 206 {
+                let Some(cr_raw) = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV GET '{path}' returned 206 without valid Content-Range header"
+                    )));
+                };
+                let Some((start, end, cr_total)) = parse_content_range(cr_raw) else {
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV GET '{path}' returned invalid Content-Range '{cr_raw}'"
+                    )));
+                };
+                if start != 0 || cr_total != total_size || end != total_size - 1 {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "WebDAV GET '{path}' returned mismatched Content-Range '{cr_raw}' (expected bytes 0-{}/{total_size})",
+                            total_size - 1
+                        ),
+                    });
+                }
+            }
+            if let Some(len) = resp.content_length()
+                && len != total_size
+            {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!(
+                        "remote file size changed on GET (expected {total_size}, Content-Length {len})"
+                    ),
+                });
+            }
+        }
 
         let (tx, rx) = mpsc::channel::<Result<Bytes, StorageError>>(READER_CAPACITY);
         let path_owned = path.clone();
+        let connect_timeout = self.connect_timeout;
+        let read_timeout = self.read_timeout;
+        let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
-            let mut pos = offset;
-            while pos < total_size {
-                let end = pos.saturating_add(STREAM_CHUNK_SIZE as u64).min(total_size);
-                let overrides = HttpRequestOverrides {
-                    if_match: strong_etag.clone(),
-                    ..HttpRequestOverrides::default()
-                };
-                let (res, cap) = with_http_context(overrides, reader.read(pos..end)).await;
-                match res {
-                    Ok(buf) => {
-                        let bytes = buf.to_bytes();
-                        if bytes.is_empty() {
+            let mut bytes_read: u64 = 0;
+            loop {
+                let chunk_res = if sumsync_storage::is_in_cleanup_scope() {
+                    resp.chunk().await
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = crate::common::wait_for_cancel_watch(cancel.as_ref()) => {
                             let _ = tx
                                 .send(Err(StorageError::Transient(format!(
-                                    "premature empty read on WebDAV file '{path_owned}' at offset {pos}/{total_size}"
+                                    "WebDAV GET '{path_owned}' cancelled in flight"
                                 ))))
                                 .await;
-                            break;
+                            return;
                         }
-                        pos = pos.saturating_add(bytes.len() as u64);
-                        if tx.send(Ok(bytes)).await.is_err() {
-                            break;
-                        }
+                        res = resp.chunk() => res,
                     }
-                    Err(err) => {
-                        // Never treat HTTP 416 mid-stream as clean EOF (concurrent truncation!).
-                        if cap.last_status == Some(416) {
+                };
+                match chunk_res {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let next_total = bytes_read.saturating_add(chunk.len() as u64);
+                        if next_total > expected_len {
                             let _ = tx
                                 .send(Err(StorageError::PreconditionFailed {
                                     path: path_owned,
                                     reason: format!(
-                                        "HTTP 416 Range Not Satisfiable at offset {pos}/{total_size} (remote file shrank or mutated)"
+                                        "WebDAV GET exceeded expected length ({next_total} > {expected_len} bytes)"
                                     ),
                                 }))
                                 .await;
-                            break;
+                            return;
                         }
+                        bytes_read = next_total;
+
+                        // Bound channel item sizes to `STREAM_CHUNK_SIZE` (zero-copy `Bytes::slice`)
+                        // so buffered memory remains strictly <= 10 MiB per worker (`SPEC.md` §13).
+                        let mut pos = 0;
+                        while pos < chunk.len() {
+                            let end = (pos + STREAM_CHUNK_SIZE).min(chunk.len());
+                            if tx.send(Ok(chunk.slice(pos..end))).await.is_err() {
+                                return;
+                            }
+                            pos = end;
+                        }
+                    }
+                    Ok(None) => {
+                        if bytes_read < expected_len {
+                            let _ = tx
+                                .send(Err(StorageError::Transient(format!(
+                                    "premature EOF on WebDAV file '{path_owned}': read {bytes_read}/{expected_len} bytes"
+                                ))))
+                                .await;
+                        }
+                        break;
+                    }
+                    Err(err) => {
                         let _ = tx
-                            .send(Err(map_webdav_error(&err, &cap, Some(&path_owned), false)))
+                            .send(Err(StorageError::Transient(format_http_transport_error(
+                                err,
+                                &format!("GET '{wire}'"),
+                                connect_timeout,
+                                read_timeout,
+                            ))))
                             .await;
                         break;
                     }
@@ -1337,16 +1928,27 @@ impl StorageEndpoint for WebDavEndpoint {
         _on_checkpoint: CheckpointCallback,
         before_commit: PreCommitHook,
     ) -> Result<WriteReceipt, StorageError> {
-        let op = self.operator().await?;
         let caps = self.capabilities_snapshot();
         let target_wire = self.wire_path(path);
         let temp_rel = self.temp_rel_path(op_id)?;
         let temp_wire = temp_rel.as_str().to_owned();
+        let parent_dir = parent_dir_wire(&target_wire);
 
         // 1. Pre-check expected_target if provided.
+        //    When `expect_absent` and `probe_root()` verified atomic no-clobber enforcement
+        //    (`MOVE Overwrite: F` on atomic servers, or `PUT If-None-Match: *` on non-atomic
+        //    servers), skip the redundant pre-PUT `PROPFIND` while failing closed on `412`.
         let mut target_strong_etag: Option<String> = None;
         let expect_absent = expected_target.is_some_and(|e| !e.exists);
-        if let Some(expected) = expected_target {
+        let skip_pre_stat = expect_absent
+            && if caps.supports_atomic_rename {
+                true
+            } else {
+                self.supports_if_none_match()
+            };
+        if let Some(expected) = expected_target
+            && !skip_pre_stat
+        {
             let actual = stat_wire(self, path, &target_wire, false).await?;
             verify_expected_state(path, expected, actual.as_ref(), &caps)?;
             target_strong_etag = strong_if_match_value(
@@ -1358,11 +1960,15 @@ impl StorageEndpoint for WebDavEndpoint {
         }
 
         // 2. Ensure parent collection exists before staging / commit.
-        ensure_parent_dirs(op, &target_wire, path).await?;
+        //    Bypass the cache only for unreplayable large (`> 8 MiB`) non-atomic streaming PUTs
+        //    so a stale cache entry can never waste a multi-MiB upload.
+        let bypass_dir_cache =
+            !caps.supports_atomic_rename && total_size > WEBDAV_STREAM_BUFFER_BYTES as u64;
+        let used_dir_cache = ensure_parent_dirs(self, &target_wire, path, bypass_dir_cache).await?;
 
-        let (bytes_written, stream_hash) = if caps.supports_atomic_rename {
+        let (bytes_written, stream_hash, commit_meta) = if caps.supports_atomic_rename {
             // --- Atomic path: exclusive stream PUT temp (<= 256 KiB in flight) -> before_commit -> MOVE ---
-            let (bytes_written, stream_hash, _hook_hash, _temp_etag) = match stream_put_with_hash(
+            let (bytes_written, stream_hash, _hook_hash, _temp_meta) = match stream_put_with_hash(
                 self,
                 &temp_wire,
                 path,
@@ -1435,7 +2041,7 @@ impl StorageEndpoint for WebDavEndpoint {
                     return Err(err);
                 }
             }
-            let mv = match send_move_raw(
+            let mut mv = match send_move_raw(
                 self,
                 &temp_wire,
                 &target_wire,
@@ -1451,6 +2057,30 @@ impl StorageEndpoint for WebDavEndpoint {
                     return Err(err);
                 }
             };
+            if used_dir_cache && matches!(mv.status, 404 | 409) && parent_dir != "/" {
+                // Cached parent dir may have been removed externally; recreate and retry MOVE once.
+                self.invalidate_dir_cache(&parent_dir);
+                if let Err(err) = ensure_parent_dirs(self, &target_wire, path, true).await {
+                    let _ = send_delete_raw(self, &temp_wire, None, false).await;
+                    return Err(err);
+                }
+                mv = match send_move_raw(
+                    self,
+                    &temp_wire,
+                    &target_wire,
+                    overwrite,
+                    None,
+                    dest_if_etag,
+                )
+                .await
+                {
+                    Ok(mv) => mv,
+                    Err(err) => {
+                        let _ = send_delete_raw(self, &temp_wire, None, false).await;
+                        return Err(err);
+                    }
+                };
+            }
             if let Err(err) = check_dav_2xx_status(
                 "MOVE",
                 mv.status,
@@ -1461,7 +2091,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 let _ = send_delete_raw(self, &temp_wire, None, false).await;
                 return Err(err);
             }
-            (bytes_written, stream_hash)
+            (bytes_written, stream_hash, mv.meta)
         } else {
             // --- Non-atomic path: conditional PUT (`If-None-Match: *` on create, `If-Match` on overwrite) ---
             let if_none_match = if expect_absent { Some("*") } else { None };
@@ -1471,45 +2101,59 @@ impl StorageEndpoint for WebDavEndpoint {
                 target_strong_etag.as_deref()
             };
 
-            let (bytes_written, stream_hash, source_hash) =
-                if total_size <= WEBDAV_STREAM_BUFFER_BYTES as u64 {
-                    // Small non-atomic writes (`<= 8 MiB`): buffer bounded payload so
-                    // `before_commit` runs strictly BEFORE sending PUT (**I12**).
-                    let (payload, stream_hash) =
-                        read_bounded_with_hash(self, stream, path, total_size).await?;
-                    let bytes_written = payload.len() as u64;
-                    let source_hash = before_commit
-                        .run()
-                        .await?
-                        .unwrap_or_else(|| stream_hash.clone());
-                    sumsync_storage::with_uncancellable_cleanup(send_put_bytes(
-                        self,
-                        &target_wire,
-                        path,
-                        payload,
-                        if_match,
-                        if_none_match,
-                    ))
-                    .await?;
-                    (bytes_written, stream_hash, source_hash)
-                } else {
-                    // Large non-atomic writes (`> 8 MiB`): stream directly in bounded `64 KiB`
-                    // chunks (`<= 256 KiB` in flight) while withholding the final chunk until
-                    // `before_commit` succeeds (**SPEC §13**, **I12**).
-                    let (bytes_written, stream_hash, hook_hash, _etag) = stream_put_with_hash(
-                        self,
-                        &target_wire,
-                        path,
-                        total_size,
-                        stream,
-                        if_match,
-                        if_none_match,
-                        Some(before_commit),
-                    )
-                    .await?;
-                    let source_hash = hook_hash.unwrap_or_else(|| stream_hash.clone());
-                    (bytes_written, stream_hash, source_hash)
-                };
+            let (bytes_written, stream_hash, source_hash, put_meta) = if total_size
+                <= WEBDAV_STREAM_BUFFER_BYTES as u64
+            {
+                // Small non-atomic writes (`<= 8 MiB`): buffer bounded payload so
+                // `before_commit` runs strictly BEFORE sending PUT (**I12**).
+                let (payload, stream_hash) =
+                    read_bounded_with_hash(self, stream, path, total_size).await?;
+                let bytes_written = payload.len() as u64;
+                let source_hash = before_commit
+                    .run()
+                    .await?
+                    .unwrap_or_else(|| stream_hash.clone());
+                let put_resp = sumsync_storage::with_uncancellable_cleanup(async {
+                    let first =
+                        send_put_raw(self, &target_wire, payload.clone(), if_match, if_none_match)
+                            .await?;
+                    if used_dir_cache && matches!(first.status, 404 | 409) && parent_dir != "/" {
+                        // Cached parent dir was removed concurrently; invalidate, recreate,
+                        // and replay the buffered PUT once without re-running `before_commit`.
+                        self.invalidate_dir_cache(&parent_dir);
+                        ensure_parent_dirs(self, &target_wire, path, true).await?;
+                        send_put_raw(self, &target_wire, payload, if_match, if_none_match).await
+                    } else {
+                        Ok(first)
+                    }
+                })
+                .await?;
+                check_dav_2xx_status(
+                    "PUT",
+                    put_resp.status,
+                    &target_wire,
+                    Some(path),
+                    put_resp.retry_after_secs,
+                )?;
+                (bytes_written, stream_hash, source_hash, put_resp.meta)
+            } else {
+                // Large non-atomic writes (`> 8 MiB`): stream directly in bounded `64 KiB`
+                // chunks (`<= 256 KiB` in flight) while withholding the final chunk until
+                // `before_commit` succeeds (**SPEC §13**, **I12**).
+                let (bytes_written, stream_hash, hook_hash, put_meta) = stream_put_with_hash(
+                    self,
+                    &target_wire,
+                    path,
+                    total_size,
+                    stream,
+                    if_match,
+                    if_none_match,
+                    Some(before_commit),
+                )
+                .await?;
+                let source_hash = hook_hash.unwrap_or_else(|| stream_hash.clone());
+                (bytes_written, stream_hash, source_hash, put_meta)
+            };
 
             if verify == VerifyPolicy::VerifyReadBack {
                 let actual_hash = self.compute_hash(path, source_hash.alg).await?;
@@ -1521,18 +2165,22 @@ impl StorageEndpoint for WebDavEndpoint {
                     });
                 }
             }
-            (bytes_written, stream_hash)
+            (bytes_written, stream_hash, put_meta)
         };
 
-        // Capture fresh post-write server Last-Modified and ETag so preserves_mtime = false
+        // Reuse `ETag` and `Last-Modified` from the commit response headers when BOTH are present
+        // and valid; otherwise fall back to post-write `stat_wire` so `preserves_mtime = false`
         // converges with 0 actions on immediate re-plan (**I1**).
-        let entry = stat_wire(self, path, &target_wire, false)
-            .await?
-            .ok_or_else(|| {
-                StorageError::Transient(format!(
-                    "WebDAV file '{path}' vanished immediately after write"
-                ))
-            })?;
+        let entry = match commit_meta.into_file_entry(path, bytes_written) {
+            Some(entry) => entry,
+            None => stat_wire(self, path, &target_wire, false)
+                .await?
+                .ok_or_else(|| {
+                    StorageError::Transient(format!(
+                        "WebDAV file '{path}' vanished immediately after write"
+                    ))
+                })?,
+        };
 
         let verified_hash = match verify {
             VerifyPolicy::SizeOnly => None,
@@ -1547,16 +2195,8 @@ impl StorageEndpoint for WebDavEndpoint {
     }
 
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
-        let op = self.operator().await?;
         let dir_wire = dir_wire_path(&self.wire_path(path));
-        let (res, cap) =
-            with_http_context(HttpRequestOverrides::default(), op.create_dir(&dir_wire)).await;
-        if let Err(err) = res {
-            if matches!(cap.last_status, Some(405)) {
-                return Ok(());
-            }
-            return Err(map_webdav_error(&err, &cap, Some(path), false));
-        }
+        ensure_dir_cached(self, &dir_wire, path, false).await?;
         Ok(())
     }
 
@@ -1579,10 +2219,10 @@ impl StorageEndpoint for WebDavEndpoint {
         expected_source: &ExpectedEntryState,
         expected_target: &ExpectedEntryState,
     ) -> Result<FileEntry, StorageError> {
-        let op = self.operator().await?;
         let caps = self.capabilities_snapshot();
         let from_wire = self.wire_path(from);
         let to_wire = self.wire_path(to);
+        let to_parent = parent_dir_wire(&to_wire);
 
         let src_actual = stat_wire(self, from, &from_wire, false).await?;
         verify_expected_state(from, expected_source, src_actual.as_ref(), &caps)?;
@@ -1596,7 +2236,7 @@ impl StorageEndpoint for WebDavEndpoint {
         let move_from = from_wire.trim_end_matches('/').to_owned();
         let move_to = to_wire.trim_end_matches('/').to_owned();
 
-        ensure_parent_dirs(op, &to_wire, to).await?;
+        let used_dir_cache = ensure_parent_dirs(self, &to_wire, to, false).await?;
 
         // Never send `If-Match` for collections: servers rotate directory ETags on child edits.
         let src_if_match = if is_dir {
@@ -1621,7 +2261,7 @@ impl StorageEndpoint for WebDavEndpoint {
             None
         };
 
-        let mv = send_move_raw(
+        let mut mv = send_move_raw(
             self,
             &move_from,
             &move_to,
@@ -1630,9 +2270,27 @@ impl StorageEndpoint for WebDavEndpoint {
             dst_if_etag.as_deref(),
         )
         .await?;
+        if used_dir_cache && matches!(mv.status, 404 | 409) && to_parent != "/" {
+            self.invalidate_dir_cache(&to_parent);
+            ensure_parent_dirs(self, &to_wire, to, true).await?;
+            mv = send_move_raw(
+                self,
+                &move_from,
+                &move_to,
+                overwrite,
+                src_if_match.as_deref(),
+                dst_if_etag.as_deref(),
+            )
+            .await?;
+        }
         check_dav_2xx_status("MOVE", mv.status, &move_to, Some(to), mv.retry_after_secs)?;
 
         self.forget_raw_rel(from);
+        if is_dir {
+            self.invalidate_dir_cache(&from_wire);
+            self.invalidate_dir_cache(&to_wire);
+            self.mark_dir_ensured(&to_wire);
+        }
 
         let stat_target = if is_dir {
             dir_wire_path(&to_wire)
@@ -1661,10 +2319,12 @@ impl StorageEndpoint for WebDavEndpoint {
 
         let Some(entry) = actual else {
             self.forget_raw_rel(path);
+            self.invalidate_dir_cache(&wire);
             return Ok(());
         };
 
-        let delete_wire = if entry.kind == EntryKind::Directory {
+        let is_dir = entry.kind == EntryKind::Directory;
+        let delete_wire = if is_dir {
             let dir_wire = dir_wire_path(&wire);
             // RFC 4918 §9.6.1 collection DELETE is `Depth: infinity`: verify the directory is
             // empty first using our panic-free PROPFIND parser so we never delete descendants.
@@ -1694,9 +2354,9 @@ impl StorageEndpoint for WebDavEndpoint {
             }
             dir_wire
         } else {
-            wire
+            wire.clone()
         };
-        let if_match = if entry.kind == EntryKind::Directory {
+        let if_match = if is_dir {
             None
         } else {
             strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()))
@@ -1705,6 +2365,9 @@ impl StorageEndpoint for WebDavEndpoint {
         let del = send_delete_raw(self, &delete_wire, if_match.as_deref(), true).await?;
         if del.status == 404 || (200..300).contains(&del.status) {
             self.forget_raw_rel(path);
+            if is_dir {
+                self.invalidate_dir_cache(&wire);
+            }
             Ok(())
         } else {
             check_dav_2xx_status(
