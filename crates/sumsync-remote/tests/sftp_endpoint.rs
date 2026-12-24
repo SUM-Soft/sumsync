@@ -2582,3 +2582,233 @@ async fn sftp_idempotent_stat_and_read_stream_reconnect_transparently_on_transpo
 
     env.server.shutdown();
 }
+
+#[tokio::test]
+async fn case_insensitive_sftp_upload_120_files_is_o_n_without_per_file_readdir_scans() {
+    let env = TestEnv::new(true).await;
+    env.server.set_case_insensitive(true);
+    env.seed_local("pkg/se-FI.d.ts", b"seed");
+    env.seed_local("pkg/st.js", b"seed");
+    env.seed_local("pkg/sv.js.map", b"seed");
+    env.seed_local("pkg/th.d.ts", b"seed");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe_root succeeds");
+    assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+
+    // 1. Cold directory (no prior scan): uploading 120 new files must `opendir`/`readdir` `pkg/` ONCE.
+    env.server.reset_dir_counts();
+    for i in 0..120 {
+        let name = format!("pkg/locale_{i:03}_sk.js");
+        let payload = format!("export const id = {i};");
+        ep.write_stream(
+            &format!("op-cold-{i}"),
+            &rel(&name),
+            payload.len() as u64,
+            1_700_001_000,
+            stream_of(payload.into_bytes()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("cold SFTP upload succeeds");
+    }
+    assert_eq!(
+        env.server.opendir_count(),
+        1,
+        "cold upload of 120 files into one case-insensitive SFTP dir must perform 1 opendir, not O(N)"
+    );
+
+    // 2. Warm directory (after scan): uploading 120 more files must perform ZERO extra opendir/readdir calls.
+    let _ = ep.scan(None).await.expect("scan succeeds");
+    env.server.reset_dir_counts();
+    for i in 120..240 {
+        let name = format!("pkg/locale_{i:03}_sk.js.map");
+        let payload = format!("{{\"i\":{i}}}");
+        ep.write_stream(
+            &format!("op-warm-{i}"),
+            &rel(&name),
+            payload.len() as u64,
+            1_700_002_000,
+            stream_of(payload.into_bytes()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("warm SFTP upload succeeds");
+    }
+    assert_eq!(
+        env.server.opendir_count(),
+        0,
+        "warm upload of 120 files after scan() must perform 0 extra opendir calls"
+    );
+    assert_eq!(
+        env.server.readdir_count(),
+        0,
+        "warm upload of 120 files after scan() must perform 0 extra readdir calls"
+    );
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn case_insensitive_sftp_rejects_ascii_non_ascii_and_unicode_full_folding_collisions() {
+    let env = TestEnv::new(true).await;
+    env.server.set_case_insensitive(true);
+    env.seed_local("docs/Readme.md", b"orig-readme");
+    env.seed_local("docs/Caf\u{00E9}.txt", b"orig-cafe");
+    env.seed_local("docs/Stra\u{00DF}e.txt", b"orig-strasse");
+    env.seed_local("docs/\u{0130}.txt", b"orig-dotted-i");
+    env.seed_local("docs/\u{017F}treet.txt", b"orig-long-s");
+    env.seed_local("docs/\u{FB01}.txt", b"orig-fi");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe succeeds");
+    let _ = ep.scan(None).await.expect("scan warms cache");
+    env.server.reset_dir_counts();
+
+    let colliding_targets = [
+        "docs/readme.md",
+        "docs/CAF\u{00C9}.txt",
+        "docs/STRASSE.txt",
+        "docs/i\u{0307}.txt",
+        "docs/street.txt",
+        "docs/fi.txt",
+    ];
+    for (idx, target) in colliding_targets.iter().enumerate() {
+        let err = ep
+            .write_stream(
+                &format!("op-col-{idx}"),
+                &rel(target),
+                3,
+                1_700_001_000,
+                stream_of(b"bad".to_vec()),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .expect_err("case-colliding SFTP write must fail closed");
+        assert!(
+            matches!(err, StorageError::PreconditionFailed { .. }),
+            "expected PreconditionFailed for '{target}', got: {err:?}"
+        );
+    }
+
+    // All collision rejections above used the warm cache with zero extra opendir/readdir calls.
+    assert_eq!(env.server.opendir_count(), 0);
+    assert_eq!(env.server.readdir_count(), 0);
+
+    // Originals remain untouched.
+    assert_eq!(
+        env.read_local("docs/Readme.md").as_deref(),
+        Some(&b"orig-readme"[..])
+    );
+    assert_eq!(
+        env.read_local("docs/Stra\u{00DF}e.txt").as_deref(),
+        Some(&b"orig-strasse"[..])
+    );
+    assert_eq!(
+        env.read_local("docs/\u{0130}.txt").as_deref(),
+        Some(&b"orig-dotted-i"[..])
+    );
+
+    // create_symlink onto a UnicodeFull case-colliding name fails closed with PreconditionFailed.
+    let sym_err = ep
+        .create_symlink(
+            &rel("docs/STRASSE.txt"),
+            "Readme.md",
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect_err("colliding symlink create must fail closed");
+    assert!(matches!(sym_err, StorageError::PreconditionFailed { .. }));
+
+    // move_entry_if_unchanged onto a UnicodeFull case-colliding name fails closed with PreconditionFailed.
+    env.seed_local("docs/other.txt", b"other");
+    let _ = ep.scan(None).await.expect("rescan");
+    let other_entry = ep.stat(&rel("docs/other.txt")).await.unwrap().unwrap();
+    let move_err = ep
+        .move_entry_if_unchanged(
+            &rel("docs/other.txt"),
+            &rel("docs/STRASSE.txt"),
+            &ExpectedEntryState::from_entry(&other_entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect_err("move onto UnicodeFull colliding sibling must fail closed");
+    assert!(matches!(move_err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(
+        env.read_local("docs/other.txt").as_deref(),
+        Some(&b"other"[..])
+    );
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn case_insensitive_sftp_lost_ack_after_rename_invalidates_case_cache() {
+    let env = TestEnv::new(true).await;
+    env.server.set_case_insensitive(true);
+    env.seed_local("dir/keep.txt", b"keep");
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe succeeds");
+    let _ = ep.scan(None).await.expect("scan warms dir/ cache");
+
+    // Arm a lost-ACK crash: server commits `dir/Straße.txt` on disk, then drops the session
+    // before sending OK back to the client.
+    env.server.faults().arm_drop_after_rename_commit();
+    let err = ep
+        .write_stream(
+            "op-lost-ack",
+            &rel("dir/Stra\u{00DF}e.txt"),
+            7,
+            1_700_001_000,
+            stream_of(b"strasse".to_vec()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect_err("lost-ACK write must return Transient");
+    assert!(matches!(err, StorageError::Transient(_)));
+    assert_eq!(
+        env.read_local("dir/Stra\u{00DF}e.txt").as_deref(),
+        Some(&b"strasse"[..])
+    );
+
+    // Because the failed commit unconditionally invalidated `dir/`, a subsequent non-native
+    // `dir/STRASSE.txt` write must re-list `dir/`, see `Straße.txt`, and fail closed (**I6**).
+    let collide_err = ep
+        .write_stream(
+            "op-after-lost-ack",
+            &rel("dir/STRASSE.txt"),
+            3,
+            1_700_002_000,
+            stream_of(b"bad".to_vec()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect_err("STRASSE.txt must fail closed after lost-ACK commit of Straße.txt");
+    assert!(
+        matches!(collide_err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed, got {collide_err:?}"
+    );
+
+    env.server.shutdown();
+}

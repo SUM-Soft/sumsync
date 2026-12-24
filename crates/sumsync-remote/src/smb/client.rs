@@ -331,8 +331,10 @@ impl SmbSessionFactory for LiveSmbSessionFactory {
             .await
             .map_err(|err| map_smb_error(&err, None))?;
 
+        let conn = client.connection().clone();
         Ok(Arc::new(LiveSmbSession {
-            inner: Mutex::new(client),
+            _client: Mutex::new(client),
+            conn,
             tree: Arc::new(tree),
         }))
     }
@@ -449,14 +451,20 @@ fn enforce_security_policy(
 }
 
 /// Connected live `smb2 0.35` share session.
+///
+/// `auto_reconnect` and `dfs_enabled` are disabled in [`LiveSmbSessionFactory::connect`], so
+/// cloned `Connection` handles (`Arc<Inner>`) multiplex concurrently over the same SMB2/3
+/// session without serializing metadata RPCs behind a `Mutex<SmbClient>`.
 struct LiveSmbSession {
-    inner: Mutex<SmbClient>,
+    /// Kept alive solely to own the underlying session/connection lifetime; never locked on I/O.
+    _client: Mutex<SmbClient>,
+    conn: Connection,
     tree: Arc<Tree>,
 }
 
 impl LiveSmbSession {
-    async fn clone_connection(&self) -> Connection {
-        self.inner.lock().await.connection().clone()
+    fn clone_connection(&self) -> Connection {
+        self.conn.clone()
     }
 }
 
@@ -467,8 +475,8 @@ impl SmbSessionOps for LiveSmbSession {
         path: &str,
         logical_path: Option<&RelPath>,
     ) -> Result<Option<SmbMeta>, StorageError> {
-        let mut client = self.inner.lock().await;
-        match self.tree.stat(client.connection_mut(), path).await {
+        let mut conn = self.clone_connection();
+        match self.tree.stat(&mut conn, path).await {
             Ok(info) => Ok(Some(SmbMeta {
                 is_directory: info.is_directory,
                 is_link: info.is_link(),
@@ -490,8 +498,7 @@ impl SmbSessionOps for LiveSmbSession {
         dir_path: &str,
         options: &ScanOptions,
     ) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
-        let mut client = self.inner.lock().await;
-        let conn = client.connection_mut().clone();
+        let conn = self.clone_connection();
         let mut reader = match self.tree.open_directory_reader(conn, dir_path).await {
             Ok(reader) => reader,
             Err(err) if is_not_found_error(&err) => return Ok(None),
@@ -528,7 +535,7 @@ impl SmbSessionOps for LiveSmbSession {
         offset: u64,
         logical_path: &RelPath,
     ) -> Result<BoxAsyncRead, StorageError> {
-        let conn = self.clone_connection().await;
+        let conn = self.clone_connection();
         let read_chunk_size = negotiated_chunk_size(conn.params().map(|p| p.max_read_size));
         let reader = open_file_reader(Arc::clone(&self.tree), conn, path)
             .await
@@ -580,7 +587,7 @@ impl SmbSessionOps for LiveSmbSession {
 
     #[allow(clippy::too_many_lines)]
     async fn read_bounded(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, StorageError> {
-        let conn = self.clone_connection().await;
+        let conn = self.clone_connection();
         let wire_name = path.trim_matches('/').replace('/', "\\");
         let create_req = CreateRequest {
             requested_oplock_level: OplockLevel::None,
@@ -704,7 +711,7 @@ impl SmbSessionOps for LiveSmbSession {
     }
 
     async fn write_direct(&self, path: &str, data: &[u8]) -> Result<(), StorageError> {
-        let conn = self.clone_connection().await;
+        let conn = self.clone_connection();
         let wire_name = path.trim_matches('/').replace('/', "\\");
         let create_req = CreateRequest {
             requested_oplock_level: OplockLevel::None,
@@ -795,8 +802,8 @@ impl SmbSessionOps for LiveSmbSession {
         close_smb_handle(&conn, self.tree.tree_id, file_id).await;
         if let Some(err) = write_err {
             // Best-effort cleanup of the partial probe file we exclusively created.
-            let mut client = self.inner.lock().await;
-            let _ = self.tree.delete_file(client.connection_mut(), path).await;
+            let mut cleanup_conn = self.clone_connection();
+            let _ = self.tree.delete_file(&mut cleanup_conn, path).await;
             return Err(err);
         }
         Ok(())
@@ -811,7 +818,7 @@ impl SmbSessionOps for LiveSmbSession {
         streaming_alg: Option<HashAlgorithm>,
         logical_path: &RelPath,
     ) -> Result<(u64, Option<ContentHash>), StorageError> {
-        let conn = self.clone_connection().await;
+        let conn = self.clone_connection();
         let write_chunk_size = negotiated_chunk_size(conn.params().map(|p| p.max_write_size));
         let write_chunk_size_u32 = u32::try_from(write_chunk_size).unwrap_or(u32::MAX);
         // `smb2::FileWriter` defaults to `UPLOAD_CHUNK_SIZE` (`512 KiB`); raise it explicitly to
@@ -867,19 +874,16 @@ impl SmbSessionOps for LiveSmbSession {
         .await;
 
         if result.is_err() {
-            let mut client = self.inner.lock().await;
-            let _ = self
-                .tree
-                .delete_file(client.connection_mut(), temp_path)
-                .await;
+            let mut cleanup_conn = self.clone_connection();
+            let _ = self.tree.delete_file(&mut cleanup_conn, temp_path).await;
         }
         result
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), StorageError> {
-        let mut client = self.inner.lock().await;
-        client
-            .create_directory(&self.tree, path)
+        let mut conn = self.clone_connection();
+        self.tree
+            .create_directory(&mut conn, path)
             .await
             .map_err(|err| map_smb_error(&err, None))
     }
@@ -891,10 +895,10 @@ impl SmbSessionOps for LiveSmbSession {
         replace_if_exists: bool,
         logical_path: Option<&RelPath>,
     ) -> Result<(), StorageError> {
-        let mut client = self.inner.lock().await;
+        let mut conn = self.clone_connection();
         let opts = RenameOptions::new().replace_if_exists(replace_if_exists);
-        client
-            .rename_with(&self.tree, from, to, opts)
+        self.tree
+            .rename_with(&mut conn, from, to, opts)
             .await
             .map_err(|err| map_smb_error(&err, logical_path))
     }
@@ -904,9 +908,9 @@ impl SmbSessionOps for LiveSmbSession {
         path: &str,
         logical_path: Option<&RelPath>,
     ) -> Result<(), StorageError> {
-        let mut client = self.inner.lock().await;
-        client
-            .delete_file(&self.tree, path)
+        let mut conn = self.clone_connection();
+        self.tree
+            .delete_file(&mut conn, path)
             .await
             .map_err(|err| map_smb_error(&err, logical_path))
     }
@@ -916,9 +920,9 @@ impl SmbSessionOps for LiveSmbSession {
         path: &str,
         logical_path: Option<&RelPath>,
     ) -> Result<(), StorageError> {
-        let mut client = self.inner.lock().await;
-        client
-            .delete_directory(&self.tree, path)
+        let mut conn = self.clone_connection();
+        self.tree
+            .delete_directory(&mut conn, path)
             .await
             .map_err(|err| map_smb_error(&err, logical_path))
     }
@@ -929,7 +933,7 @@ impl SmbSessionOps for LiveSmbSession {
         alg: HashAlgorithm,
         logical_path: &RelPath,
     ) -> Result<ContentHash, StorageError> {
-        let conn = self.clone_connection().await;
+        let conn = self.clone_connection();
         let read_chunk_size = negotiated_chunk_size(conn.params().map(|p| p.max_read_size));
         let reader = open_file_reader(Arc::clone(&self.tree), conn, path)
             .await

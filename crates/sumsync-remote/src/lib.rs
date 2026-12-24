@@ -30,6 +30,7 @@
 //! `sumsync-onedrive` — and MUST stay free of OpenSSL / `native-tls` / `aws-lc-sys` /
 //! `libssh2-sys` / `pavao` C dependencies (enforced by `.github/scripts/check-dag.sh`).
 
+pub(crate) mod case_cache;
 pub mod common;
 pub mod mock;
 pub mod s3;

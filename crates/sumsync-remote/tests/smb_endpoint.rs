@@ -864,3 +864,503 @@ async fn smb_retries_transient_connect_and_idempotent_ops_after_session_eviction
     assert!(snapshot.entries.contains_key(&rel("alpha.txt")));
     assert!(backend.connect_calls() > before_scan);
 }
+
+#[tokio::test]
+async fn case_insensitive_upload_120_files_is_o_n_without_per_file_list_dir_scans() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: false,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    // Pre-seed a realistic node_modules-style directory including ASCII `'s'` / `'k'` names.
+    backend.seed_file("pkg/se-FI.d.ts", b"seed".to_vec(), 1_700_000_000);
+    backend.seed_file("pkg/st.js", b"seed".to_vec(), 1_700_000_000);
+    backend.seed_file("pkg/sv.js.map", b"seed".to_vec(), 1_700_000_000);
+    backend.seed_file("pkg/th.d.ts", b"seed".to_vec(), 1_700_000_000);
+
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None).await;
+    ep.probe_root().await.expect("probe_root succeeds");
+    assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+
+    // 1. Cold directory (no prior scan): uploading 120 new files must list `pkg/` at most ONCE.
+    backend.reset_rpc_counters();
+    for i in 0..120 {
+        let name = format!("pkg/locale_{i:03}_sk.js");
+        let payload = format!("export const id = {i};");
+        ep.write_stream(
+            &format!("op-cold-{i}"),
+            &rel(&name),
+            payload.len() as u64,
+            1_700_001_000,
+            reader_of(payload.as_bytes()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("cold upload succeeds");
+    }
+    assert_eq!(
+        backend.list_dir_calls(),
+        1,
+        "cold upload of 120 files into one case-insensitive SMB dir must perform exactly 1 list_dir, not O(N)"
+    );
+    assert_eq!(backend.rename_calls(), 120);
+
+    // 2. Warm directory (after scan): uploading 120 more files must perform ZERO extra list_dir calls.
+    let _ = ep.scan(None).await.expect("scan succeeds");
+    backend.reset_rpc_counters();
+    for i in 120..240 {
+        let name = format!("pkg/locale_{i:03}_sk.js.map");
+        let payload = format!("{{\"i\":{i}}}");
+        ep.write_stream(
+            &format!("op-warm-{i}"),
+            &rel(&name),
+            payload.len() as u64,
+            1_700_002_000,
+            reader_of(payload.as_bytes()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("warm upload succeeds");
+    }
+    assert_eq!(
+        backend.list_dir_calls(),
+        0,
+        "warm upload of 120 files after scan() must perform 0 extra list_dir calls"
+    );
+    assert_eq!(backend.rename_calls(), 120);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn case_insensitive_smb_rejects_ascii_non_ascii_and_unicode_full_folding_collisions() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: false,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    backend.seed_file("docs/Readme.md", b"orig-readme".to_vec(), 1_700_000_000);
+    backend.seed_file("docs/Caf\u{00E9}.txt", b"orig-cafe".to_vec(), 1_700_000_000);
+    backend.seed_file(
+        "docs/Stra\u{00DF}e.txt",
+        b"orig-strasse".to_vec(),
+        1_700_000_000,
+    );
+    backend.seed_file(
+        "docs/\u{0130}.txt",
+        b"orig-dotted-i".to_vec(),
+        1_700_000_000,
+    );
+    backend.seed_file(
+        "docs/\u{017F}treet.txt",
+        b"orig-long-s".to_vec(),
+        1_700_000_000,
+    );
+    backend.seed_file("docs/\u{FB01}.txt", b"orig-fi".to_vec(), 1_700_000_000);
+
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None).await;
+    ep.probe_root().await.expect("probe succeeds");
+    let _ = ep.scan(None).await.expect("scan warms cache");
+    backend.reset_rpc_counters();
+
+    let colliding_targets = [
+        "docs/readme.md",
+        "docs/CAF\u{00C9}.txt",
+        "docs/STRASSE.txt",
+        "docs/i\u{0307}.txt",
+        "docs/street.txt",
+        "docs/fi.txt",
+    ];
+    for (idx, target) in colliding_targets.iter().enumerate() {
+        let err = ep
+            .write_stream(
+                &format!("op-col-{idx}"),
+                &rel(target),
+                3,
+                1_700_001_000,
+                reader_of(b"bad"),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .expect_err("case-colliding write must fail closed");
+        assert!(
+            matches!(err, StorageError::PreconditionFailed { .. }),
+            "expected PreconditionFailed for '{target}', got: {err:?}"
+        );
+    }
+
+    // All collision rejections above succeeded with zero extra list_dir scans.
+    assert_eq!(backend.list_dir_calls(), 0);
+
+    // Originals remain untouched.
+    assert_eq!(
+        backend.get_file("docs/Readme.md").as_deref(),
+        Some(&b"orig-readme"[..])
+    );
+    assert_eq!(
+        backend.get_file("docs/Stra\u{00DF}e.txt").as_deref(),
+        Some(&b"orig-strasse"[..])
+    );
+    assert_eq!(
+        backend.get_file("docs/\u{0130}.txt").as_deref(),
+        Some(&b"orig-dotted-i"[..])
+    );
+
+    // Explicit overwrite with `expected_target.exists == true` still succeeds cleanly.
+    let existing = ep.stat(&rel("docs/Readme.md")).await.unwrap().unwrap();
+    ep.write_stream(
+        "op-overwrite",
+        &rel("docs/Readme.md"),
+        10,
+        1_700_005_000,
+        reader_of(b"new-readme"),
+        Some(&ExpectedEntryState::from_entry(&existing)),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("explicit overwrite succeeds");
+    assert_eq!(
+        backend.get_file("docs/Readme.md").as_deref(),
+        Some(&b"new-readme"[..])
+    );
+
+    // Moving another file onto a UnicodeFull case-colliding target fails closed with PreconditionFailed.
+    backend.seed_file("docs/other.txt", b"other".to_vec(), 1_700_000_000);
+    let _ = ep.scan(None).await.expect("rescan");
+    let other_entry = ep.stat(&rel("docs/other.txt")).await.unwrap().unwrap();
+    let move_err = ep
+        .move_entry_if_unchanged(
+            &rel("docs/other.txt"),
+            &rel("docs/STRASSE.txt"),
+            &ExpectedEntryState::from_entry(&other_entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect_err("move onto UnicodeFull colliding sibling must fail closed");
+    assert!(matches!(move_err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(
+        backend.get_file("docs/other.txt").as_deref(),
+        Some(&b"other"[..])
+    );
+}
+
+#[tokio::test]
+async fn concurrent_smb_workers_upload_flat_dir_and_reject_non_native_case_collision() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: false,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    let ep = Arc::new(make_endpoint(&backend, PROFILE, PASSWORD, None).await);
+    ep.probe_root().await.expect("probe succeeds");
+    ep.create_dir_all(&rel("flat")).await.expect("mkdir flat");
+    backend.reset_rpc_counters();
+
+    // 16 concurrent workers uploading 64 files into `flat/` (newly created dir is already cached).
+    let mut handles = Vec::new();
+    for i in 0..64 {
+        let ep = Arc::clone(&ep);
+        handles.push(tokio::spawn(async move {
+            let name = format!("flat/w_{i:02}_st.js");
+            let data = format!("worker-{i}");
+            ep.write_stream(
+                &format!("op-w-{i}"),
+                &rel(&name),
+                data.len() as u64,
+                1_700_000_000,
+                reader_of(data.as_bytes()),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .expect("concurrent worker upload succeeds");
+        }));
+    }
+    for h in handles {
+        h.await.expect("worker task finished cleanly");
+    }
+    assert_eq!(
+        backend.list_dir_calls(),
+        0,
+        "concurrent uploads into newly created SMB dir must perform 0 list_dir calls"
+    );
+
+    // Concurrent non-native UnicodeFull race: exactly one of `Straße.txt` / `STRASSE.txt` wins.
+    let ep1 = Arc::clone(&ep);
+    let ep2 = Arc::clone(&ep);
+    let p1 = rel("flat/Stra\u{00DF}e.txt");
+    let p2 = rel("flat/STRASSE.txt");
+    let absent = ExpectedEntryState::absent();
+    let (r1, r2) = tokio::join!(
+        ep1.write_stream(
+            "op-race-1",
+            &p1,
+            3,
+            1_700_001_000,
+            reader_of(b"one"),
+            Some(&absent),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        ),
+        ep2.write_stream(
+            "op-race-2",
+            &p2,
+            3,
+            1_700_001_000,
+            reader_of(b"two"),
+            Some(&absent),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        ),
+    );
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    let precondition_count =
+        usize::from(matches!(r1, Err(StorageError::PreconditionFailed { .. })))
+            + usize::from(matches!(r2, Err(StorageError::PreconditionFailed { .. })));
+    assert_eq!(
+        ok_count, 1,
+        "exactly one colliding writer may succeed: r1={r1:?} r2={r2:?}"
+    );
+    assert_eq!(
+        precondition_count, 1,
+        "the losing colliding writer must fail with PreconditionFailed: r1={r1:?} r2={r2:?}"
+    );
+}
+
+#[tokio::test]
+async fn case_insensitive_smb_cache_regression_guards_case_rename_parent_folding_and_concurrent_move()
+ {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: false,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    backend.seed_file("Docs/Stra\u{00DF}e.txt", b"strasse".to_vec(), 1_700_000_000);
+    backend.seed_file("Docs/src.txt", b"src".to_vec(), 1_700_000_000);
+    let ep = Arc::new(make_endpoint(&backend, PROFILE, PASSWORD, None).await);
+    ep.probe_root().await.expect("probe succeeds");
+    let _ = ep.scan(None).await.expect("scan warms cache");
+
+    // 1. Finding 3: case-differing parent spelling (`docs/` vs `Docs/`) shares the folded bucket.
+    let parent_err = ep
+        .write_stream(
+            "op-parent-case",
+            &rel("docs/STRASSE.txt"),
+            3,
+            1_700_001_000,
+            reader_of(b"bad"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect_err("case-differing parent must still catch UnicodeFull collision");
+    assert!(matches!(
+        parent_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+
+    // 2. Finding 1: same-parent case-only rename (`stat(to)` returns `Some`) invalidates `Docs/`
+    //    rather than caching it as empty, so a subsequent `STRASSE.txt` write still fails closed.
+    let orig = ep
+        .stat(&rel("Docs/Stra\u{00DF}e.txt"))
+        .await
+        .unwrap()
+        .unwrap();
+    ep.move_entry_if_unchanged(
+        &rel("Docs/Stra\u{00DF}e.txt"),
+        &rel("Docs/stra\u{00DF}e.txt"),
+        &ExpectedEntryState::from_entry(&orig),
+        &ExpectedEntryState::from_entry(&orig),
+    )
+    .await
+    .expect("case-only rename succeeds");
+    let after_rename_err = ep
+        .write_stream(
+            "op-after-case-rename",
+            &rel("Docs/STRASSE.txt"),
+            3,
+            1_700_002_000,
+            reader_of(b"bad"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect_err("STRASSE.txt must still fail closed after case-only rename of Straße.txt");
+    assert!(matches!(
+        after_rename_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+
+    // 3. Finding 4: concurrent `write_stream` vs `move_entry_if_unchanged` on non-native pair
+    //    across case-differing parent spellings (`Flat/` vs `flat/`): at most one succeeds.
+    backend.seed_file("Flat/move_src.txt", b"mv".to_vec(), 1_700_000_000);
+    let src_entry = ep.stat(&rel("Flat/move_src.txt")).await.unwrap().unwrap();
+    let src_exp = ExpectedEntryState::from_entry(&src_entry);
+    let absent = ExpectedEntryState::absent();
+    let p_write = rel("Flat/Stra\u{00DF}e.txt");
+    let p_from = rel("Flat/move_src.txt");
+    let p_to = rel("flat/STRASSE.txt");
+    let ep_w = Arc::clone(&ep);
+    let ep_m = Arc::clone(&ep);
+    let (rw, rm) = tokio::join!(
+        ep_w.write_stream(
+            "op-race-w",
+            &p_write,
+            2,
+            1_700_003_000,
+            reader_of(b"wr"),
+            Some(&absent),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        ),
+        ep_m.move_entry_if_unchanged(&p_from, &p_to, &src_exp, &absent),
+    );
+    let ok_count = usize::from(rw.is_ok()) + usize::from(rm.is_ok());
+    let precondition_count =
+        usize::from(matches!(rw, Err(StorageError::PreconditionFailed { .. })))
+            + usize::from(matches!(rm, Err(StorageError::PreconditionFailed { .. })));
+    assert_eq!(
+        ok_count, 1,
+        "exactly one colliding op may win: rw={rw:?} rm={rm:?}"
+    );
+    assert_eq!(
+        precondition_count, 1,
+        "losing colliding op must fail with PreconditionFailed: rw={rw:?} rm={rm:?}"
+    );
+}
+
+#[tokio::test]
+async fn distinct_non_native_colliding_parent_dirs_and_concurrent_multi_dir_mkdirs() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: false,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    // Distinct parent dirs colliding under UnicodeFull (`STRASSE/` vs `Straße/`).
+    backend.seed_file("STRASSE/other.txt", b"other".to_vec(), 1_700_000_000);
+    backend.seed_file(
+        "Stra\u{00DF}e/Ma\u{00DF}e.txt",
+        b"orig-masse".to_vec(),
+        1_700_000_000,
+    );
+
+    let ep = Arc::new(make_endpoint(&backend, PROFILE, PASSWORD, None).await);
+    ep.probe_root().await.expect("probe succeeds");
+
+    // Warm ONLY `STRASSE/` via a cold write into `STRASSE/`.
+    ep.write_stream(
+        "op-warm-upper",
+        &rel("STRASSE/new.txt"),
+        3,
+        1_700_001_000,
+        reader_of(b"new"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("write into STRASSE succeeds");
+
+    // Writing `Straße/MASSE.txt` MUST NOT trust `STRASSE/`'s listing — it must fall back to
+    // live `list_dir("Straße")`, see `Maße.txt`, and fail closed with `PreconditionFailed`.
+    let err = ep
+        .write_stream(
+            "op-masse-collide",
+            &rel("Stra\u{00DF}e/MASSE.txt"),
+            3,
+            1_700_001_000,
+            reader_of(b"bad"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect_err("Straße/MASSE.txt must fail closed against Straße/Maße.txt");
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+    assert_eq!(
+        backend.get_file("Stra\u{00DF}e/Ma\u{00DF}e.txt").as_deref(),
+        Some(&b"orig-masse"[..])
+    );
+
+    // Concurrent multi-dir `create_dir_all` + uploads: mutations in `dir_0` must NOT prevent
+    // `dir_1..dir_7` from staying cached (0 `list_dir` calls across all 8 dirs).
+    backend.reset_rpc_counters();
+    let mut mkdir_handles = Vec::new();
+    for d in 0..8 {
+        let ep = Arc::clone(&ep);
+        mkdir_handles.push(tokio::spawn(async move {
+            let dir = format!("multi_{d}");
+            ep.create_dir_all(&rel(&dir))
+                .await
+                .expect("create_dir_all succeeds");
+        }));
+    }
+    for h in mkdir_handles {
+        h.await.expect("mkdir task completes");
+    }
+    let mut upload_handles = Vec::new();
+    for d in 0..8 {
+        for f in 0..15 {
+            let ep = Arc::clone(&ep);
+            upload_handles.push(tokio::spawn(async move {
+                let path = format!("multi_{d}/file_{f:02}_st.js");
+                let data = format!("{d}:{f}");
+                ep.write_stream(
+                    &format!("op-m-{d}-{f}"),
+                    &rel(&path),
+                    data.len() as u64,
+                    1_700_002_000,
+                    reader_of(data.as_bytes()),
+                    Some(&ExpectedEntryState::absent()),
+                    VerifyPolicy::StreamHash,
+                    None,
+                    CheckpointCallback::noop(),
+                    PreCommitHook::noop(),
+                )
+                .await
+                .expect("multi-dir upload succeeds");
+            }));
+        }
+    }
+    for h in upload_handles {
+        h.await.expect("upload task completes");
+    }
+    assert_eq!(
+        backend.list_dir_calls(),
+        0,
+        "concurrent multi-dir create_dir_all + 120 uploads must stay cached with 0 list_dir calls"
+    );
+}
