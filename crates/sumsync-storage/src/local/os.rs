@@ -714,6 +714,14 @@ mod imp {
     }
 
     pub fn read_dir_fd(dir_fd: RawFd) -> io::Result<Vec<(OsString, Option<DirEntryKind>)>> {
+        read_dir_fd_with(dir_fd, || {})
+    }
+
+    /// [`read_dir_fd`], calling `on_entry` as each entry is enumerated (live scan progress).
+    pub fn read_dir_fd_with(
+        dir_fd: RawFd,
+        mut on_entry: impl FnMut(),
+    ) -> io::Result<Vec<(OsString, Option<DirEntryKind>)>> {
         // SAFETY: `F_DUPFD_CLOEXEC` creates an independent fd so `fdopendir`/`closedir` never
         // closes the caller's `dir_fd`.
         let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -764,6 +772,7 @@ mod imp {
                 _ => Some(DirEntryKind::Other),
             };
             out.push((OsString::from_vec(name_bytes.to_vec()), kind));
+            on_entry();
         }
         Ok(out)
     }
@@ -3366,8 +3375,8 @@ pub use imp::{
 pub use imp::{
     RootAnchor, UnixEntryMeta, fstat_fd, fstatat_nofollow, mkdirat_dir, open_dir_nofollow_at,
     open_dir_nofollow_segments, open_regular_file_readonly_at, open_root_anchor,
-    open_temp_file_exclusive_at, read_dir_fd, readlinkat_os, renameat_noreplace, renameat_replace,
-    symlinkat_entry, sync_fd, unlinkat_entry,
+    open_temp_file_exclusive_at, read_dir_fd, read_dir_fd_with, readlinkat_os, renameat_noreplace,
+    renameat_replace, symlinkat_entry, sync_fd, unlinkat_entry,
 };
 pub use imp::{
     detect_root_platform_info, dir_identity, ensure_root_available_verified, entry_etag,

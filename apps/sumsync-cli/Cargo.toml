@@ -26,8 +26,9 @@ sumsync-remote = { path = "../../crates/sumsync-remote" }
 sumsync-runner = { path = "../../crates/sumsync-runner" }
 sumsync-state = { path = "../../crates/sumsync-state" }
 sumsync-storage = { path = "../../crates/sumsync-storage" }
+terminal_size.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 tokio-util.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

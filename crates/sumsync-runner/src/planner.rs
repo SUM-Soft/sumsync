@@ -1,13 +1,16 @@
 //! Fresh endpoint scan and bounded two-pass hash comparison loop feeding `sumsync-engine`.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sumsync_engine::{BaselineMap, ConflictResolutionSpec, PlanInput, PlanOptions};
 use sumsync_model::{
-    CompiledFilterRules, DiffPlan, EndpointCapabilities, EndpointSnapshot, ExecutionEvent,
-    HashAlgorithm, JobConfig, RelPath, RootInfo, ScanIssue, Side,
+    Action, CompiledFilterRules, DiffPlan, EndpointCapabilities, EndpointSnapshot, EntryKind,
+    ExecutionEvent, HashAlgorithm, JobConfig, RelPath, RootInfo, ScanIssue, Side,
 };
 use sumsync_state::StateStore;
 use sumsync_storage::{ScanOptions, ScanResult, StorageEndpoint, StorageError};
@@ -90,11 +93,21 @@ pub async fn plan_endpoints(
     let left_caps = left.capabilities();
     let right_caps = right.capabilities();
 
-    let scan_options = pruning_scan_options(&compiled_filters);
-    let (left_scan, right_scan) = tokio::try_join!(
-        left.scan_with_options(None, &scan_options),
-        right.scan_with_options(None, &scan_options),
-    )?;
+    let (left_options, right_options) = counted_scan_options(&compiled_filters);
+    let scans = async {
+        tokio::try_join!(
+            left.scan_with_options(None, &left_options),
+            right.scan_with_options(None, &right_options),
+        )
+    };
+    let (left_scan, right_scan) = with_scan_heartbeat(
+        scans,
+        &left_options,
+        &right_options,
+        SCAN_HEARTBEAT,
+        emitter,
+    )
+    .await?;
     let left_full_scan_cursor = match &left_scan {
         ScanResult::Full { new_cursor, .. } => new_cursor.clone(),
         ScanResult::Delta(_) => None,
@@ -168,33 +181,43 @@ pub(crate) async fn plan_endpoints_with_state_fenced(
     let left_caps = left.capabilities();
     let right_caps = right.capabilities();
 
-    let scan_options = pruning_scan_options(&compiled_filters);
-    let (left_scanned, right_scanned) = tokio::try_join!(
-        scan_endpoint_with_state_fenced(
-            store,
-            lease_monitor,
-            Side::Left,
-            left,
-            &left_root,
-            &left_caps,
-            &scan_options,
-            plan_now_ms,
-            cancel,
-            emitter,
-        ),
-        scan_endpoint_with_state_fenced(
-            store,
-            lease_monitor,
-            Side::Right,
-            right,
-            &right_root,
-            &right_caps,
-            &scan_options,
-            plan_now_ms,
-            cancel,
-            emitter,
-        ),
-    )?;
+    let (left_options, right_options) = counted_scan_options(&compiled_filters);
+    let scans = async {
+        tokio::try_join!(
+            scan_endpoint_with_state_fenced(
+                store,
+                lease_monitor,
+                Side::Left,
+                left,
+                &left_root,
+                &left_caps,
+                &left_options,
+                plan_now_ms,
+                cancel,
+                emitter,
+            ),
+            scan_endpoint_with_state_fenced(
+                store,
+                lease_monitor,
+                Side::Right,
+                right,
+                &right_root,
+                &right_caps,
+                &right_options,
+                plan_now_ms,
+                cancel,
+                emitter,
+            ),
+        )
+    };
+    let (left_scanned, right_scanned) = with_scan_heartbeat(
+        scans,
+        &left_options,
+        &right_options,
+        SCAN_HEARTBEAT,
+        emitter,
+    )
+    .await?;
 
     run_two_pass_planning(
         left,
@@ -249,29 +272,39 @@ pub(crate) async fn plan_endpoints_with_state_readonly(
     let left_caps = left.capabilities();
     let right_caps = right.capabilities();
 
-    let scan_options = pruning_scan_options(&compiled_filters);
-    let (left_snapshot, right_snapshot) = tokio::try_join!(
-        scan_endpoint_with_state_readonly(
-            store,
-            job_id,
-            Side::Left,
-            left,
-            &left_root,
-            &left_caps,
-            &scan_options,
-            cancel,
-        ),
-        scan_endpoint_with_state_readonly(
-            store,
-            job_id,
-            Side::Right,
-            right,
-            &right_root,
-            &right_caps,
-            &scan_options,
-            cancel,
-        ),
-    )?;
+    let (left_options, right_options) = counted_scan_options(&compiled_filters);
+    let scans = async {
+        tokio::try_join!(
+            scan_endpoint_with_state_readonly(
+                store,
+                job_id,
+                Side::Left,
+                left,
+                &left_root,
+                &left_caps,
+                &left_options,
+                cancel,
+            ),
+            scan_endpoint_with_state_readonly(
+                store,
+                job_id,
+                Side::Right,
+                right,
+                &right_root,
+                &right_caps,
+                &right_options,
+                cancel,
+            ),
+        )
+    };
+    let (left_snapshot, right_snapshot) = with_scan_heartbeat(
+        scans,
+        &left_options,
+        &right_options,
+        SCAN_HEARTBEAT,
+        emitter,
+    )
+    .await?;
 
     run_two_pass_planning(
         left,
@@ -330,11 +363,13 @@ async fn run_two_pass_planning(
         side: Side::Left,
         entries_scanned: left_scan_counts.entries_scanned,
         entries_excluded: left_scan_counts.entries_excluded,
+        in_progress: false,
     });
     emitter.emit(ExecutionEvent::ScanProgress {
         side: Side::Right,
         entries_scanned: right_scan_counts.entries_scanned,
         entries_excluded: right_scan_counts.entries_excluded,
+        in_progress: false,
     });
 
     if cancel.is_cancelled() {
@@ -549,6 +584,77 @@ fn pruning_scan_options(compiled_filters: &CompiledFilterRules) -> ScanOptions {
     ScanOptions::pruned_by(Arc::new(compiled_filters.clone()))
 }
 
+/// Interval between in-progress `ScanProgress` heartbeats.
+const SCAN_HEARTBEAT: Duration = Duration::from_millis(500);
+
+/// Per-side scan options, each with its own discovered-entry counter.
+fn counted_scan_options(compiled_filters: &CompiledFilterRules) -> (ScanOptions, ScanOptions) {
+    let side_options = || ScanOptions {
+        discovered: Some(Arc::default()),
+        ..pruning_scan_options(compiled_filters)
+    };
+    (side_options(), side_options())
+}
+
+/// Drives `scans` to completion while emitting an in-progress `ScanProgress` per side every
+/// `period` (`docs/specs/runner.md` §8.6). The scan future is polled in place, so
+/// cancellation and error propagation are unchanged.
+async fn with_scan_heartbeat<F: Future>(
+    scans: F,
+    left: &ScanOptions,
+    right: &ScanOptions,
+    period: Duration,
+    emitter: &EventEmitter,
+) -> F::Output {
+    let mut scans = std::pin::pin!(scans);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut scans => return output,
+            _ = ticks.tick() => {
+                for (side, options) in [(Side::Left, left), (Side::Right, right)] {
+                    emitter.emit(ExecutionEvent::ScanProgress {
+                        side,
+                        entries_scanned: options
+                            .discovered
+                            .as_ref()
+                            .map_or(0, |count| count.load(Ordering::Relaxed)),
+                        entries_excluded: 0,
+                        in_progress: true,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Planned content bytes of all `Copy` actions, taken from the source snapshot entry sizes.
+pub(crate) fn planned_transfer_bytes(
+    plan: &DiffPlan,
+    left: &EndpointSnapshot,
+    right: &EndpointSnapshot,
+) -> u64 {
+    plan.actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Copy { from, path, .. } => {
+                let source = match from {
+                    Side::Left => left,
+                    Side::Right => right,
+                };
+                source
+                    .entries
+                    .get(path)
+                    .filter(|entry| entry.kind == EntryKind::File)
+                    .map(|entry| entry.size)
+            }
+            _ => None,
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// Converts a full scan (or full-reset [`DeltaBatch`]) into a normalized [`EndpointSnapshot`],
 /// reconstructing `RelPath` top-down from `root.root_id` (`docs/specs/onedrive.md`).
 ///
@@ -612,6 +718,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn scan_heartbeat_reports_discovered_counts_until_scans_finish() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let emitter = EventEmitter::from_callback(move |ev| sink.lock().unwrap().push(ev));
+        let (left, right) = counted_scan_options(&JobConfig::default().validate().unwrap());
+
+        let scans = async {
+            left.record_discovered(3);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            42
+        };
+        let output =
+            with_scan_heartbeat(scans, &left, &right, Duration::from_millis(10), &emitter).await;
+
+        assert_eq!(output, 42);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .contains(&ExecutionEvent::ScanProgress {
+                    side: Side::Left,
+                    entries_scanned: 3,
+                    entries_excluded: 0,
+                    in_progress: true,
+                })
+        );
+    }
 
     fn meta(kind: EntryKind, size: u64, file_id: &str) -> RemoteItemMetadata {
         RemoteItemMetadata {

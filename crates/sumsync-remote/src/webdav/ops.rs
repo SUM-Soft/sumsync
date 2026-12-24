@@ -1941,6 +1941,7 @@ impl StorageEndpoint for WebDavEndpoint {
                     }
                     by_raw_name.insert(raw_seg, item);
                 }
+                options.record_discovered(by_raw_name.len());
 
                 let normalized = normalize_sibling_names(by_raw_name.keys());
                 for issue in normalized.issues {

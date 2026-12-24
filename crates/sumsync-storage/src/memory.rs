@@ -1708,6 +1708,7 @@ impl StorageEndpoint for MemoryEndpoint {
         }
 
         let snapshot = self.build_full_snapshot_locked(&mut guard, options.prune_rules.as_deref());
+        options.record_discovered(snapshot.entries.len());
         Ok(ScanResult::Full {
             snapshot,
             new_cursor: None,

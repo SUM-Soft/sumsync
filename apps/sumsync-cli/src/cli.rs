@@ -823,6 +823,20 @@ pub struct JobDeleteArgs {
     pub json: bool,
 }
 
+/// `--progress` display styles for `plan` / `sync`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ProgressArg {
+    /// In-place status line on an interactive stderr, periodic lines otherwise.
+    #[default]
+    Auto,
+    /// In-place status line (periodic lines when stderr is not interactive).
+    Bar,
+    /// Periodic line-based updates.
+    Plain,
+    /// No progress; only warnings, errors, and cancellation messages.
+    Never,
+}
+
 /// Arguments for `sumsync plan`.
 #[derive(Debug, Args)]
 pub struct PlanArgs {
@@ -832,6 +846,10 @@ pub struct PlanArgs {
     /// Evaluate safety rules as an unattended/non-interactive run.
     #[arg(long)]
     pub non_interactive: bool,
+
+    /// How progress is shown on stderr (ignored with `--json`).
+    #[arg(long, value_enum, default_value_t, value_name = "MODE")]
+    pub progress: ProgressArg,
 
     /// Include `UnchangedBothSides` entries in detailed decision output.
     #[arg(long)]
@@ -876,6 +894,10 @@ pub struct SyncArgs {
     /// Include `UnchangedBothSides` entries in persisted audit events.
     #[arg(long)]
     pub verbose: bool,
+
+    /// How progress is shown on stderr (ignored with `--json`).
+    #[arg(long, value_enum, default_value_t, value_name = "MODE")]
+    pub progress: ProgressArg,
 
     /// Maximum number of independent sync operations executed concurrently (default: 4).
     #[arg(

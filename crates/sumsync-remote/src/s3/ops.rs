@@ -1,13 +1,15 @@
 //! [`StorageEndpoint`] implementation for [`S3Endpoint`] (`docs/specs/remote.md` §8.3, §8.4.3).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use futures_core::Stream as _;
 use opendal::raw::oio::List as _;
 use opendal::raw::{Access as _, OpList, normalize_path};
 use opendal::{Metadata, Operator};
@@ -558,10 +560,16 @@ impl StorageEndpoint for S3Endpoint {
     ) -> Result<ScanResult, StorageError> {
         let op = self.operator().await?;
 
-        let (list_res, list_cap) = with_s3_http_context(
-            S3HttpRequestOverrides::default(),
-            op.list_with("/").recursive(true),
-        )
+        // Entries are pulled one by one so the discovery counter moves while pages arrive.
+        let (list_res, list_cap) = with_s3_http_context(S3HttpRequestOverrides::default(), async {
+            let mut lister = pin!(op.lister_with("/").recursive(true).await?);
+            let mut entries = Vec::new();
+            while let Some(entry) = poll_fn(|cx| lister.as_mut().poll_next(cx)).await {
+                entries.push(entry?);
+                options.record_discovered(1);
+            }
+            Ok::<_, opendal::Error>(entries)
+        })
         .await;
         let raw_entries = list_res.map_err(|err| map_s3_error(&err, &list_cap, None, true))?;
         if let Some(status) = list_cap.last_status

@@ -22,7 +22,7 @@ use smb2::types::status::NtStatus;
 use smb2::types::{Command, Dialect, FileId, OplockLevel};
 use smb2::{ClientConfig, Error as SmbError, FileTimes, RenameOptions, SmbClient, Tree};
 use sumsync_model::{ContentHash, HashAlgorithm, RelPath};
-use sumsync_storage::{BoxAsyncRead, ContentHasher, StorageError};
+use sumsync_storage::{BoxAsyncRead, ContentHasher, ScanOptions, StorageError};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 
@@ -82,6 +82,18 @@ pub trait SmbSessionOps: Send + Sync {
     /// `OBJECT_PATH_NOT_FOUND` / `NO_SUCH_FILE` / `NOT_FOUND`). Genuine share/network disconnects
     /// return `Err(StorageError::RootUnavailable)`.
     async fn list_dir(&self, dir_path: &str) -> Result<Option<Vec<SmbDirEntry>>, StorageError>;
+
+    /// [`Self::list_dir`] that also adds to `options.discovered`, per server batch when the
+    /// implementation receives the listing incrementally.
+    async fn list_dir_counted(
+        &self,
+        dir_path: &str,
+        options: &ScanOptions,
+    ) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
+        let entries = self.list_dir(dir_path).await?;
+        options.record_discovered(entries.as_ref().map_or(0, Vec::len));
+        Ok(entries)
+    }
 
     /// Opens a bounded streaming reader starting at `offset`.
     async fn read_stream(
@@ -355,29 +367,45 @@ impl SmbSessionOps for LiveSmbSession {
     }
 
     async fn list_dir(&self, dir_path: &str) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
-        let mut client = self.inner.lock().await;
-        let entries = match self
-            .tree
-            .list_directory(client.connection_mut(), dir_path)
+        self.list_dir_counted(dir_path, &ScanOptions::default())
             .await
-        {
-            Ok(entries) => entries,
+    }
+
+    async fn list_dir_counted(
+        &self,
+        dir_path: &str,
+        options: &ScanOptions,
+    ) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
+        let mut client = self.inner.lock().await;
+        let conn = client.connection_mut().clone();
+        let mut reader = match self.tree.open_directory_reader(conn, dir_path).await {
+            Ok(reader) => reader,
             Err(err) if is_not_found_error(&err) => return Ok(None),
             Err(err) => return Err(map_smb_error(&err, None)),
         };
-        Ok(Some(
-            entries
-                .into_iter()
-                .filter(|entry| entry.name != "." && entry.name != "..")
-                .map(|entry| SmbDirEntry {
-                    is_link: entry.is_link(),
-                    name: entry.name,
-                    is_directory: entry.is_directory,
-                    size: if entry.is_directory { 0 } else { entry.size },
-                    mtime_ms: filetime_to_mtime_ms(entry.modified),
-                })
-                .collect(),
-        ))
+        let mut entries = Vec::new();
+        loop {
+            let batch = match reader.next_batch().await {
+                Ok(Some(batch)) => batch,
+                Ok(None) => return Ok(Some(entries)),
+                Err(err) if is_not_found_error(&err) => return Ok(None),
+                Err(err) => return Err(map_smb_error(&err, None)),
+            };
+            let listed_before = entries.len();
+            entries.extend(
+                batch
+                    .into_iter()
+                    .filter(|entry| entry.name != "." && entry.name != "..")
+                    .map(|entry| SmbDirEntry {
+                        is_link: entry.is_link(),
+                        name: entry.name,
+                        is_directory: entry.is_directory,
+                        size: if entry.is_directory { 0 } else { entry.size },
+                        mtime_ms: filetime_to_mtime_ms(entry.modified),
+                    }),
+            );
+            options.record_discovered(entries.len() - listed_before);
+        }
     }
 
     async fn read_stream(

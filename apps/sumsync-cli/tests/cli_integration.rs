@@ -188,6 +188,57 @@ fn cli_job_crud_plan_sync_and_audit_end_to_end() {
 }
 
 #[test]
+fn cli_sync_progress_on_piped_stderr_is_plain_and_never_pollutes_json() {
+    let env = CliTestEnv::new("progress");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    let create = env.run(&[
+        "job",
+        "create",
+        "Progress-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &left_uri,
+        "--right",
+        &right_uri,
+    ]);
+    assert!(create.status.success());
+
+    let sync = |file: &str, args: &[&str]| {
+        write_file(&env.left, file, &vec![7_u8; 600 * 1024]);
+        let mut full = vec!["sync", "Progress-Job"];
+        full.extend_from_slice(args);
+        let out = env.run(&full);
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    // Even an explicit `bar` request degrades to lines when stderr is a pipe.
+    let (_, stderr) = sync("a.bin", &["--progress", "bar"]);
+    assert!(!stderr.contains(['\r', '\u{1b}']), "{stderr:?}");
+    assert!(
+        stderr.contains("[progress] sync 1/1 (100.0%) | 600.0 KiB/600.0 KiB"),
+        "{stderr:?}"
+    );
+    assert!(!stderr.contains("[op #"), "{stderr:?}");
+
+    let (_, stderr) = sync("b.bin", &["--progress", "never"]);
+    assert!(stderr.is_empty(), "{stderr:?}");
+
+    let (stdout, stderr) = sync("c.bin", &["--progress", "plain", "--json"]);
+    serde_json::from_str::<Value>(&stdout).unwrap();
+    assert!(stderr.is_empty(), "{stderr:?}");
+}
+
+#[test]
 fn cli_exclude_slash_suffix_patterns_never_create_empty_excluded_dirs() {
     // Issue #88: `**/dir/**` excludes must suppress the directory itself on the target,
     // not just its descendants. Covers both the canonical `**/dir/**` form and the

@@ -541,6 +541,7 @@ impl StorageEndpoint for SftpEndpoint {
                         if packet.files.is_empty() {
                             break;
                         }
+                        let listed_before = raw_names.len();
                         for file in packet.files {
                             if file.filename != "." && file.filename != ".." {
                                 if file.attrs.file_type().is_dir() {
@@ -549,6 +550,7 @@ impl StorageEndpoint for SftpEndpoint {
                                 raw_names.push(file.filename);
                             }
                         }
+                        options.record_discovered(raw_names.len() - listed_before);
                     }
                     Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
                         break;

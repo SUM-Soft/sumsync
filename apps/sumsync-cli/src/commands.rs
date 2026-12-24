@@ -65,6 +65,7 @@ use crate::format::{
     format_remote_remove, format_remote_show, format_remote_test, format_sync_outcome,
     format_version_list, format_version_restore, remote_config_summary, summarize_plan,
 };
+use crate::progress;
 use crate::remote_store::{
     KnownHostsPolicy, RemoteConfig, RemoteProfileRecord, S3RemoteConfig, SftpAuthMethod,
     SftpRemoteConfig, SmbRemoteConfig, WebDavRemoteConfig, acquire_remotes_lock, find_remote,
@@ -890,8 +891,9 @@ async fn cmd_plan(
 
     // Start the monotonic phase tracker right after argument validation and job resolution,
     // so usage/not-found errors never emit spurious timing lines. Timing collection is active
-    // for `--json` runs too, but progress lines print to stderr only when `!args.json`.
-    let observer = RunTimingObserver::new(Instant::now(), !args.json);
+    // for `--json` runs too; `mode` decides what reaches stderr (nothing with `--json`).
+    let mode = progress::mode_from_env(args.progress, args.json, args.non_interactive);
+    let observer = RunTimingObserver::new(Instant::now(), mode, false);
 
     let built = build_job_endpoints(
         state_db_path,
@@ -981,7 +983,9 @@ async fn cmd_sync(
             state_db_path,
             PlanArgs {
                 job: args.job,
-                non_interactive: effective_non_interactive,
+                // `cmd_plan` re-derives non-TTY stdin; the flag alone drives rendering.
+                non_interactive: args.non_interactive,
+                progress: args.progress,
                 verbose: args.verbose,
                 vault: args.vault,
                 keyfile: args.keyfile,
@@ -997,8 +1001,9 @@ async fn cmd_sync(
 
     // Start the monotonic phase tracker right after argument validation and job resolution,
     // so usage/not-found errors never emit spurious timing lines. Timing collection is active
-    // for `--json` runs too, but progress lines print to stderr only when `!args.json`.
-    let observer = RunTimingObserver::new(Instant::now(), !args.json);
+    // for `--json` runs too; `mode` decides what reaches stderr (nothing with `--json`).
+    let mode = progress::mode_from_env(args.progress, args.json, args.non_interactive);
+    let observer = RunTimingObserver::new(Instant::now(), mode, true);
 
     let built = build_job_endpoints(
         state_db_path,
@@ -1150,7 +1155,7 @@ async fn cmd_conflicts_resolve(
     } else {
         EventEmitter::from_callback(|event| {
             if let Some(line) = format_execution_event(&event) {
-                eprintln!("{line}");
+                progress::eprint_line(&line);
             }
         })
     };

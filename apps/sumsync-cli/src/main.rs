@@ -5,6 +5,7 @@ mod auth_store;
 mod cli;
 mod commands;
 mod format;
+mod progress;
 mod remote_store;
 mod timing;
 
@@ -19,12 +20,13 @@ use crate::cli::{Cli, resolve_state_db_path};
 async fn main() -> ExitCode {
     let parsed = Cli::parse();
     let state_db = resolve_state_db_path(parsed.state_db);
+    sumsync_remote::set_warning_sink(progress::eprint_line);
 
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     tokio::spawn(async move {
         if wait_for_shutdown_signal().await {
-            eprintln!("Received interrupt signal; cancelling gracefully...");
+            progress::eprint_line("Received interrupt signal; cancelling gracefully...");
             signal_cancel.cancel();
         }
     });

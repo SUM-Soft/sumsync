@@ -298,7 +298,7 @@ impl StorageEndpoint for SmbEndpoint {
             let mut stack: Vec<(Option<RelPath>, String)> = vec![(None, root)];
 
             while let Some((rel_dir, remote_dir)) = stack.pop() {
-                let dir_entries = match session.list_dir(&remote_dir).await {
+                let dir_entries = match session.list_dir_counted(&remote_dir, options).await {
                     Ok(Some(entries)) => entries,
                     Ok(None) => {
                         // Fail closed if a previously-observed subdirectory vanished mid-scan
