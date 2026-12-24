@@ -11,7 +11,14 @@
 //! - Canonical remote failure classification and bounded retry/timeout defaults (§8.3.5).
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+use bytes::Bytes;
+use futures_core::Stream;
+use opendal::Buffer;
+use opendal::raw::{HttpBody, HttpFetch};
 
 use sumsync_model::policy::{DEFAULT_VERSIONS_FOLDER, SYSTEM_TEMP_PREFIXES};
 use sumsync_model::{CaseFoldingMode, RelPath, ScanIssue};
@@ -773,6 +780,13 @@ pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 8_000;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 /// Default connect/session-establishment timeout in milliseconds.
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
+/// Default per-read idle socket timeout for WebDAV and S3 HTTP streaming clients (60 s).
+///
+/// Matches `sumsync-onedrive`'s streaming client and SFTP's inactivity timeout. Applied via
+/// `reqwest::ClientBuilder::read_timeout` (NEVER whole-request `.timeout()`) so legitimate
+/// multi-minute large-file transfers over slow links are never aborted while bytes actively flow
+/// (`docs/specs/remote.md` §8.4.2, §8.4.3).
+pub const DEFAULT_HTTP_READ_TIMEOUT_MS: u64 = 60_000;
 /// Hard cap applied to server-supplied `Retry-After` hints (runaway protection).
 pub const MAX_RETRY_AFTER_CAP: Duration = Duration::from_secs(3_600);
 
@@ -836,6 +850,255 @@ impl RetryPolicy {
             Some(retry_after) => retry_after.min(MAX_RETRY_AFTER_CAP).max(backoff),
             None => backoff,
         }
+    }
+}
+
+/// `opendal::raw::HttpFetch` implementation backed by the workspace's pure-Rust `reqwest 0.12`
+/// (`rustls` `ring`) client with explicit `connect_timeout` and per-read idle `read_timeout`.
+///
+/// Using our own adapter (instead of `opendal::raw::HttpClient::new()`, which wraps `reqwest 0.13`
+/// with no timeouts and leaks full URLs into `opendal::Error` context) guarantees:
+/// 1. Bounded `connect_timeout` and idle `read_timeout` (NEVER whole-request `.timeout()`).
+/// 2. `err.is_timeout()` errors are marked `.set_temporary()` for proper retry/error semantics.
+/// 3. Zero URL, query-string, presigned-token, or credential leakage on send OR mid-body errors.
+/// 4. Zero extra crate dependencies.
+#[derive(Clone)]
+pub(crate) struct TimeoutHttpFetch {
+    client: reqwest::Client,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+}
+
+impl TimeoutHttpFetch {
+    pub(crate) fn new(
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        follow_redirects: bool,
+    ) -> opendal::Result<Self> {
+        let client =
+            build_http_client(connect_timeout, read_timeout, follow_redirects).map_err(|err| {
+                opendal::Error::new(
+                    opendal::ErrorKind::Unexpected,
+                    format!("failed to build HTTP client: {}", err.without_url()),
+                )
+            })?;
+        Ok(Self {
+            client,
+            connect_timeout,
+            read_timeout,
+        })
+    }
+}
+
+struct RespBytesStream<S> {
+    inner: S,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+}
+
+impl<S> Stream for RespBytesStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    type Item = opendal::Result<Buffer>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Buffer::from(bytes))));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    let msg = format_http_transport_error(
+                        err,
+                        "HTTP response body",
+                        self.connect_timeout,
+                        self.read_timeout,
+                    );
+                    return Poll::Ready(Some(Err(opendal::Error::new(
+                        opendal::ErrorKind::Unexpected,
+                        msg,
+                    )
+                    .set_temporary())));
+                }
+            }
+        }
+    }
+}
+
+impl HttpFetch for TimeoutHttpFetch {
+    async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        let uri = req.uri().clone();
+        let is_head = req.method() == http::Method::HEAD;
+        let (parts, body) = req.into_parts();
+
+        let url = reqwest::Url::parse(&uri.to_string()).map_err(|_| {
+            opendal::Error::new(opendal::ErrorKind::Unexpected, "invalid HTTP request URL")
+        })?;
+
+        let mut req_builder = self
+            .client
+            .request(parts.method, url)
+            .headers(parts.headers)
+            .version(parts.version);
+
+        if !body.is_empty() {
+            req_builder = req_builder.body(reqwest::Body::from(body.to_bytes()));
+        }
+
+        let mut resp = req_builder.send().await.map_err(|err| {
+            let msg = format_http_transport_error(
+                err,
+                "HTTP request",
+                self.connect_timeout,
+                self.read_timeout,
+            );
+            opendal::Error::new(opendal::ErrorKind::Unexpected, msg).set_temporary()
+        })?;
+
+        let has_content_encoding = resp.headers().get(http::header::CONTENT_ENCODING).is_some();
+        let content_length = if is_head || has_content_encoding {
+            None
+        } else {
+            resp.headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+
+        let mut hr = http::Response::builder()
+            .status(resp.status())
+            .version(resp.version())
+            .extension(uri);
+        if let Some(headers) = hr.headers_mut() {
+            std::mem::swap(headers, resp.headers_mut());
+        }
+
+        let body_stream = RespBytesStream {
+            inner: resp.bytes_stream(),
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
+        };
+        let http_body = HttpBody::new(body_stream, content_length);
+        hr.body(http_body).map_err(|_| {
+            opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                "failed to construct HTTP response",
+            )
+        })
+    }
+}
+
+/// Builds a pure-Rust `reqwest::Client` (`rustls` `ring`) configured with explicit
+/// `connect_timeout` and per-read idle `read_timeout` (NEVER whole-request `.timeout()`).
+///
+/// When `follow_redirects` is `false`, sets `redirect::Policy::none()` so credentials or
+/// SigV4-signed requests are never forwarded across redirects.
+pub(crate) fn build_http_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    crate::webdav::ensure_rustls_ring_provider();
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout);
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    builder.build()
+}
+
+/// Formats a `reqwest::Error` into an actionable, secret-free diagnostic message.
+///
+/// Strips URLs, query strings, and userinfo via `without_url()` so presigned URLs, tokens, or
+/// credentials can never leak into logs or error strings (`docs/specs/remote.md` §8.3.5).
+pub(crate) fn format_http_transport_error(
+    err: reqwest::Error,
+    op_label: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> String {
+    if err.is_timeout() {
+        if err.is_connect() {
+            format!("{op_label} timed out while connecting after {connect_timeout:?}")
+        } else {
+            format!(
+                "{op_label} timed out waiting for server data (idle read timeout {read_timeout:?})"
+            )
+        }
+    } else if err.is_connect() {
+        format!("{op_label} failed to connect: {}", err.without_url())
+    } else {
+        format!("{op_label} failed: {}", err.without_url())
+    }
+}
+
+/// Walks an `opendal::Error` source chain looking for a wrapped `reqwest::Error`.
+///
+/// Returns a clean, secret-free diagnostic string (never echoing URLs, query strings, or
+/// credentials) when found, distinguishing connect timeouts from idle read timeouts.
+pub(crate) fn extract_opendal_transport_error(
+    err: &opendal::Error,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    for _ in 0..8 {
+        let source = cur?;
+        if let Some(req_err) = source.downcast_ref::<reqwest::Error>() {
+            return Some(format_borrowed_reqwest_error(
+                req_err,
+                connect_timeout,
+                read_timeout,
+            ));
+        }
+        cur = source.source();
+    }
+    None
+}
+
+fn format_borrowed_reqwest_error(
+    req_err: &reqwest::Error,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> String {
+    if req_err.is_timeout() {
+        if req_err.is_connect() {
+            match connect_timeout {
+                Some(d) => format!("HTTP connect timed out after {d:?}"),
+                None => "HTTP connect timed out".to_owned(),
+            }
+        } else {
+            match read_timeout {
+                Some(d) => {
+                    format!(
+                        "HTTP request timed out waiting for server data (idle read timeout {d:?})"
+                    )
+                }
+                None => {
+                    "HTTP request timed out waiting for server data (idle read timeout)".to_owned()
+                }
+            }
+        }
+    } else if req_err.is_connect() {
+        "HTTP connect failed".to_owned()
+    } else if req_err.is_body() {
+        "HTTP body transfer error".to_owned()
+    } else if req_err.is_decode() {
+        "HTTP response decode error".to_owned()
+    } else if req_err.is_request() {
+        "HTTP request error".to_owned()
+    } else if let Some(status) = req_err.status() {
+        format!("HTTP status {}", status.as_u16())
+    } else {
+        "HTTP transport error".to_owned()
     }
 }
 

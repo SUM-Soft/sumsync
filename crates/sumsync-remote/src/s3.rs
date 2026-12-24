@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opendal::Operator;
 use opendal::layers::HttpClientLayer;
@@ -43,7 +43,8 @@ use sumsync_model::{EndpointCapabilities, EntryKind, ExpectedEntryState, FileEnt
 use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::common::{
-    RemoteFailureKind, RemoteProtocol, RemoteSecretField, classify_remote_failure,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HTTP_READ_TIMEOUT_MS, RemoteFailureKind, RemoteProtocol,
+    RemoteSecretField, build_http_client, classify_remote_failure, extract_opendal_transport_error,
     remote_secret_key, validate_remote_base_path, validate_remote_endpoint_url,
 };
 
@@ -157,8 +158,11 @@ pub struct S3Endpoint {
     pub(crate) job8: String,
     pub(crate) version_folder: String,
     pub(crate) max_concurrency: usize,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) read_timeout: Duration,
     pub(crate) normalized_root: String,
     pub(crate) operator: tokio::sync::OnceCell<Operator>,
+    pub(crate) copy_client: tokio::sync::OnceCell<reqwest::Client>,
     pub(crate) state: RwLock<RuntimeState>,
 }
 
@@ -170,6 +174,8 @@ impl fmt::Debug for S3Endpoint {
             .field("job_id", &self.job_id)
             .field("version_folder", &self.version_folder)
             .field("max_concurrency", &self.max_concurrency)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
             .field("normalized_root", &self.normalized_root)
             .finish_non_exhaustive()
     }
@@ -218,8 +224,11 @@ impl S3Endpoint {
             job8,
             version_folder: sumsync_model::policy::DEFAULT_VERSIONS_FOLDER.to_owned(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
+            read_timeout: Duration::from_millis(DEFAULT_HTTP_READ_TIMEOUT_MS),
             normalized_root,
             operator: tokio::sync::OnceCell::new(),
+            copy_client: tokio::sync::OnceCell::new(),
             state: RwLock::new(RuntimeState::default()),
         })
     }
@@ -237,6 +246,24 @@ impl S3Endpoint {
     #[must_use]
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Overrides the HTTP TCP/TLS connect timeout (default: `15s`).
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Overrides the per-read idle socket timeout for HTTP requests, streaming transfers, and
+    /// server-side `CopyObject` (default: `60s`).
+    ///
+    /// Uses `reqwest`'s idle `read_timeout` — NOT a whole-request timeout — so slow, actively
+    /// flowing transfers are never aborted while bytes continue to arrive.
+    #[must_use]
+    pub const fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
         self
     }
 
@@ -325,16 +352,35 @@ impl S3Endpoint {
                     builder = builder.enable_virtual_host_style();
                 }
 
-                let fetch = S3HttpFetch::new().map_err(|err| {
-                    StorageError::Transient(format!(
-                        "failed to initialize pure-Rust HTTP/TLS client for S3: {err}"
-                    ))
-                })?;
+                let fetch =
+                    S3HttpFetch::new(self.connect_timeout, self.read_timeout).map_err(|err| {
+                        StorageError::Transient(format!(
+                            "failed to initialize pure-Rust HTTP/TLS client for S3: {err}"
+                        ))
+                    })?;
                 let op = Operator::new(builder)
                     .map_err(|err| StorageError::Permanent(format!("invalid S3 config: {err}")))?
                     .layer(HttpClientLayer::new(HttpClient::with(fetch)))
                     .finish();
                 Ok(op)
+            })
+            .await
+    }
+
+    /// Lazily initializes and reuses the pure-Rust `reqwest::Client` (`rustls` `ring`) for
+    /// SigV4-signed `CopyObject` requests in `move_entry_if_unchanged`.
+    ///
+    /// Configures explicit `connect_timeout`, per-read idle `read_timeout`, and
+    /// `redirect::Policy::none()` (a SigV4-signed `Host` request must not be redirected).
+    pub(crate) async fn copy_client(&self) -> Result<&reqwest::Client, StorageError> {
+        self.copy_client
+            .get_or_try_init(|| async {
+                build_http_client(self.connect_timeout, self.read_timeout, false).map_err(|err| {
+                    StorageError::Transient(format!(
+                        "failed to initialize HTTP/TLS client for S3 CopyObject: {}",
+                        err.without_url()
+                    ))
+                })
             })
             .await
     }
@@ -462,7 +508,8 @@ pub(crate) fn map_s3_error(
     path: Option<&RelPath>,
     is_root_op: bool,
 ) -> StorageError {
-    let detail = err.to_string();
+    let detail =
+        extract_opendal_transport_error(err, None, None).unwrap_or_else(|| err.to_string());
 
     if detail.contains("NoSuchBucket") {
         return StorageError::RootUnavailable(format!("S3 bucket does not exist: {detail}"));

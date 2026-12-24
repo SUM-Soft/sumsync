@@ -659,12 +659,15 @@ mod tests {
 
     #[tokio::test]
     async fn persistent_transient_heartbeat_errors_self_fence_after_lease_ttl() {
+        // Use a CI-safe TTL (450ms -> 150ms interval) so loaded runners and coarse OS timers
+        // (e.g. Windows 15.6ms tick + concurrent spawn_blocking scheduling) cannot cause the
+        // very first attempt to overrun the entire TTL window before a second retry runs.
         let lease = JobLease {
             job_id: "job-transient".to_owned(),
             owner_id: "host:1:owner".to_owned(),
             fencing_token: 7,
             acquired_at_ms: 1_000,
-            lease_ttl_ms: 90,
+            lease_ttl_ms: 450,
         };
         let cancel = CancellationToken::new();
         let monitor = LeaseMonitor::new(lease, cancel.clone());
@@ -681,7 +684,7 @@ mod tests {
             ))
         });
 
-        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+        tokio::time::timeout(Duration::from_secs(3), cancel.cancelled())
             .await
             .expect("heartbeat must self-fence within lease_ttl_ms");
         handle.await.unwrap();
@@ -705,12 +708,15 @@ mod tests {
 
     #[tokio::test]
     async fn transient_heartbeat_error_recovering_before_ttl_does_not_self_fence() {
+        // Use a CI-safe TTL (450ms -> 150ms interval) and synchronize on the 3rd attempt
+        // (`n == 2`) so the test proves attempt 1's recovery actually reset `last_refresh`
+        // without relying on a fragile wall-clock sleep.
         let lease = JobLease {
             job_id: "job-recover".to_owned(),
             owner_id: "host:1:owner".to_owned(),
             fencing_token: 3,
             acquired_at_ms: 1_000,
-            lease_ttl_ms: 120,
+            lease_ttl_ms: 450,
         };
         let cancel = CancellationToken::new();
         let monitor = LeaseMonitor::new(lease, cancel.clone());
@@ -719,6 +725,8 @@ mod tests {
         let emitter = EventEmitter::from_channel(tx);
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_cb = Arc::clone(&attempts);
+        let post_recovery = Arc::new(tokio::sync::Notify::new());
+        let post_recovery_cb = Arc::clone(&post_recovery);
 
         let handle = spawn_heartbeat_with_fn(monitor.clone(), stop.clone(), emitter, move |_| {
             let n = attempts_cb.fetch_add(1, Ordering::AcqRel);
@@ -727,11 +735,16 @@ mod tests {
                     "single transient glitch".to_owned(),
                 ))
             } else {
+                if n == 2 {
+                    post_recovery_cb.notify_one();
+                }
                 Ok(())
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(3), post_recovery.notified())
+            .await
+            .expect("heartbeat must recover and continue past the initial error");
         stop.cancel();
         handle.await.unwrap();
 
@@ -743,15 +756,16 @@ mod tests {
 
     #[tokio::test]
     async fn persistent_transient_heartbeat_errors_do_not_overshoot_non_divisible_ttl() {
-        // 310ms is not divisible by 3 (interval = 103ms, 3 ticks = 309ms < 310ms).
-        // Without deadline capping, self-fencing would wait for Tick 4 (~412ms).
-        // With deadline capping, it must self-fence promptly right at the 310ms deadline.
+        // 910ms is not divisible by 3 (interval = 303ms, 3 ticks = 909ms < 910ms).
+        // Without deadline capping, self-fencing would wait for Tick 4 (~1212ms).
+        // With deadline capping, it must self-fence promptly right at the 910ms deadline.
+        // Scaled up from 310ms so the 302ms gap before Tick 4 tolerates Windows CI jitter.
         let lease = JobLease {
             job_id: "job-deadline".to_owned(),
             owner_id: "host:1:owner".to_owned(),
             fencing_token: 9,
             acquired_at_ms: 1_000,
-            lease_ttl_ms: 310,
+            lease_ttl_ms: 910,
         };
         let cancel = CancellationToken::new();
         let monitor = LeaseMonitor::new(lease, cancel.clone());
@@ -766,15 +780,15 @@ mod tests {
             ))
         });
 
-        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+        tokio::time::timeout(Duration::from_secs(3), cancel.cancelled())
             .await
             .expect("heartbeat must self-fence promptly at lease_ttl_ms");
         let elapsed = started.elapsed();
         handle.await.unwrap();
 
         assert!(
-            elapsed < Duration::from_millis(395),
-            "heartbeat overshot lease_ttl_ms (310ms) into a 4th interval: elapsed={elapsed:?}"
+            elapsed < Duration::from_millis(1_120),
+            "heartbeat overshot lease_ttl_ms (910ms) into a 4th interval (~1212ms): elapsed={elapsed:?}"
         );
         assert_eq!(monitor.lost_lease(), Some(("job-deadline".to_owned(), 9)));
         let mut lease_lost_events = 0usize;
@@ -799,28 +813,40 @@ mod tests {
             owner_id: "host:1:owner".to_owned(),
             fencing_token: 11,
             acquired_at_ms: 1_000,
-            lease_ttl_ms: 90,
+            lease_ttl_ms: 210,
         };
         let cancel = CancellationToken::new();
         let monitor = LeaseMonitor::new(lease, cancel.clone());
         let stop = CancellationToken::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let emitter = EventEmitter::from_channel(tx);
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_cb = Arc::clone(&entered);
+        let release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_gate_cb = Arc::clone(&release_gate);
 
         let started = Instant::now();
-        let handle = spawn_heartbeat_with_fn(monitor.clone(), stop.clone(), emitter, |_| {
-            std::thread::sleep(Duration::from_millis(250));
+        let handle = spawn_heartbeat_with_fn(monitor.clone(), stop.clone(), emitter, move |_| {
+            entered_cb.store(true, Ordering::Release);
+            // Block until the test verifies self-fencing completed while this call is still stuck.
+            let (lock, cvar) = &*release_gate_cb;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |released| !*released);
             Ok(())
         });
 
-        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+        tokio::time::timeout(Duration::from_secs(3), cancel.cancelled())
             .await
             .expect("heartbeat blocking longer than lease_ttl_ms must self-fence");
         let elapsed = started.elapsed();
         handle.await.unwrap();
 
         assert!(
-            elapsed < Duration::from_millis(200),
+            entered.load(Ordering::Acquire),
+            "blocking heartbeat callback should have started before TTL elapsed"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
             "heartbeat must self-fence promptly at TTL instead of waiting for blocked DB call: elapsed={elapsed:?}"
         );
         assert_eq!(monitor.lost_lease(), Some(("job-blocking".to_owned(), 11)));
@@ -837,6 +863,11 @@ mod tests {
             }
         }
         assert_eq!(lease_lost_events, 1);
+
+        // Unblock the detached `spawn_blocking` thread cleanly now that assertions passed.
+        let (lock, cvar) = &*release_gate;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -846,7 +877,7 @@ mod tests {
             owner_id: "host:1:owner".to_owned(),
             fencing_token: 12,
             acquired_at_ms: 1_000,
-            lease_ttl_ms: 90,
+            lease_ttl_ms: 120,
         };
         let cancel = CancellationToken::new();
         let monitor = LeaseMonitor::new(lease, cancel.clone());
@@ -863,8 +894,9 @@ mod tests {
 
         // Let the heartbeat task run its initial poll (`last_refresh = Instant::now()` + sleep_until).
         tokio::task::yield_now().await;
-        // Simulate a real scheduling stall longer than `lease_ttl_ms` (90ms) on the runtime thread.
-        std::thread::sleep(Duration::from_millis(130));
+        // Simulate a real scheduling stall comfortably longer than `lease_ttl_ms` (120ms)
+        // on the runtime thread (even accounting for coarse OS sleep granularity).
+        std::thread::sleep(Duration::from_millis(200));
         handle.await.unwrap();
 
         assert!(

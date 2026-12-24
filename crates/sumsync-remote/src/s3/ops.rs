@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use opendal::raw::oio::List as _;
-use opendal::raw::{Access as _, HttpClient, OpList, normalize_path};
+use opendal::raw::{Access as _, OpList, normalize_path};
 use opendal::{Metadata, Operator};
 use sumsync_model::{
     ContentHash, DirectoryPruneDecision, EndpointCapabilities, EndpointSnapshot, EntryKind,
@@ -28,7 +28,7 @@ use super::{
     S3_MULTIPART_PART_SIZE, S3Endpoint, entry_from_metadata, map_s3_error, multipart_part_size_for,
     verify_expected_state,
 };
-use crate::common::{is_system_scan_entry, normalize_sibling_names};
+use crate::common::{format_http_transport_error, is_system_scan_entry, normalize_sibling_names};
 use crate::webdav::{parse_retry_after_secs, strong_if_match_value};
 
 /// Bounded streaming chunk size (`64 KiB`).
@@ -1112,14 +1112,25 @@ impl StorageEndpoint for S3Endpoint {
         })
         .map_err(|err| StorageError::Permanent(format!("failed to sign S3 CopyObject: {err}")))?;
 
-        let http_client = HttpClient::new().map_err(|err| {
-            StorageError::Transient(format!(
-                "failed to create HTTP client for CopyObject: {err}"
-            ))
+        let copy_client = self.copy_client().await?;
+        let (parts, body) = copy_req.into_parts();
+        let copy_url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|_| {
+            StorageError::Permanent("failed to parse signed S3 CopyObject URL".to_owned())
         })?;
-        let copy_resp = http_client.send(copy_req).await.map_err(|err| {
-            StorageError::Transient(format!("S3 CopyObject '{from}' -> '{to}' failed: {err}"))
-        })?;
+        let copy_resp = copy_client
+            .request(parts.method, copy_url)
+            .headers(parts.headers)
+            .body(body.to_bytes())
+            .send()
+            .await
+            .map_err(|err| {
+                StorageError::Transient(format_http_transport_error(
+                    err,
+                    &format!("S3 CopyObject '{from}' -> '{to}'"),
+                    self.connect_timeout,
+                    self.read_timeout,
+                ))
+            })?;
         let copy_status = copy_resp.status().as_u16();
         let copy_retry_after = copy_resp
             .headers()
@@ -1145,7 +1156,14 @@ impl StorageEndpoint for S3Endpoint {
         }
         // S3 `CopyObject` can report failures inside a `200 OK` XML `<Error>` body; verify
         // `<CopyObjectResult>` is present before deleting `from_wire` (**I2**).
-        let copy_body_bytes = copy_resp.into_body().to_bytes();
+        let copy_body_bytes = copy_resp.bytes().await.map_err(|err| {
+            StorageError::Transient(format_http_transport_error(
+                err,
+                &format!("reading S3 CopyObject response '{from}' -> '{to}'"),
+                self.connect_timeout,
+                self.read_timeout,
+            ))
+        })?;
         let copy_body = String::from_utf8_lossy(&copy_body_bytes);
         if copy_body.contains("<Error>")
             || copy_body.contains(":Error>")
