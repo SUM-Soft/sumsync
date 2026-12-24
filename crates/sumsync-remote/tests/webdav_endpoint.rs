@@ -1237,6 +1237,7 @@ async fn concurrent_scan_bounds_propfind_and_preserves_determinism_and_barriers(
     .unwrap();
     let options = sumsync_storage::ScanOptions {
         prune_rules: Some(Arc::new(rules)),
+        ..Default::default()
     };
     let ScanResult::Full { snapshot, .. } = ep
         .scan_with_options(None, &options)

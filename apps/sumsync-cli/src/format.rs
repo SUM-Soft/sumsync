@@ -877,9 +877,16 @@ pub fn format_execution_event(event: &ExecutionEvent) -> Option<String> {
             "[reconcile] done reconciled={reconciled} resumable={resumable} aborted={aborted} failed={failed}"
         )),
         ExecutionEvent::ScanProgress {
+            in_progress: true, ..
+        }
+        | ExecutionEvent::ActionStarted { .. }
+        | ExecutionEvent::TransferProgress { .. }
+        | ExecutionEvent::ResumeHashProgress { .. } => None,
+        ExecutionEvent::ScanProgress {
             side,
             entries_scanned,
             entries_excluded,
+            in_progress: false,
         } => {
             // Zero exclusions keep the existing clean format; excluded entries are
             // surfaced as a trailing parenthetical so users can see how much of the
@@ -894,10 +901,13 @@ pub fn format_execution_event(event: &ExecutionEvent) -> Option<String> {
             conflicts,
             issues,
             safety_violations,
+            ..
         } => Some(format!(
             "[plan] actions={actions} conflicts={conflicts} issues={issues} safety_violations={safety_violations}"
         )),
-        ExecutionEvent::ActionStarted { .. } | ExecutionEvent::TransferProgress { .. } => None,
+        ExecutionEvent::ActionFailed { op_index, path, .. } => {
+            Some(format!("[error] op #{op_index} failed: {path}"))
+        }
         ExecutionEvent::ActionCompleted { op_index, path, .. } => {
             Some(format!("[op #{op_index}] completed {path}"))
         }
@@ -1600,6 +1610,7 @@ mod tests {
             side: Side::Right,
             entries_scanned: 325,
             entries_excluded: 0,
+            in_progress: false,
         };
         assert_eq!(
             format_execution_event(&ev).as_deref(),
@@ -1611,6 +1622,7 @@ mod tests {
             side: Side::Left,
             entries_scanned: 421_141,
             entries_excluded: 420_814,
+            in_progress: false,
         };
         assert_eq!(
             format_execution_event(&ev).as_deref(),
@@ -1622,6 +1634,7 @@ mod tests {
             side: Side::Left,
             entries_scanned: 4,
             entries_excluded: 4,
+            in_progress: false,
         };
         assert_eq!(
             format_execution_event(&ev).as_deref(),

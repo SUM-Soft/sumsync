@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -21,14 +22,26 @@ pub struct ScanOptions {
     /// When set, full scans do not descend into directories these rules exclude wholesale
     /// (`docs/specs/storage.md` §4.3). `None` scans every directory.
     pub prune_rules: Option<Arc<CompiledFilterRules>>,
+    /// When set, scanners add the number of directory entries they discover as the scan
+    /// proceeds, for live progress only (`docs/specs/storage.md` §4.3). The count is raw and
+    /// indicative: it never affects the scan result.
+    pub discovered: Option<Arc<AtomicUsize>>,
 }
 
 impl ScanOptions {
+    /// Adds `count` newly listed entries to the [`Self::discovered`] counter, if any.
+    pub fn record_discovered(&self, count: usize) {
+        if let Some(counter) = &self.discovered {
+            counter.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Options that prune directories excluded by `rules`.
     #[must_use]
     pub fn pruned_by(rules: Arc<CompiledFilterRules>) -> Self {
         Self {
             prune_rules: Some(rules),
+            discovered: None,
         }
     }
 }

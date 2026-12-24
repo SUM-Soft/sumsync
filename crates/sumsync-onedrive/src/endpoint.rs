@@ -23,8 +23,8 @@ use sumsync_model::{
     HashAlgorithm, RelPath, RootInfo, VerifyPolicy,
 };
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, StorageEndpoint,
-    StorageError, WriteReceipt,
+    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions, ScanResult,
+    StorageEndpoint, StorageError, WriteReceipt,
 };
 
 use crate::delta::{enumerate_subtree, scan_delta, stat_path};
@@ -415,8 +415,17 @@ impl StorageEndpoint for OneDriveEndpoint {
     }
 
     async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.scan_with_options(cursor, &ScanOptions::default())
+            .await
+    }
+
+    async fn scan_with_options(
+        &self,
+        cursor: Option<&str>,
+        options: &ScanOptions,
+    ) -> Result<ScanResult, StorageError> {
         let drive_prefix = self.drive_prefix();
-        let batch = scan_delta(&self.client, &drive_prefix, cursor).await?;
+        let batch = scan_delta(&self.client, &drive_prefix, cursor, options).await?;
         self.folder_cache.apply_delta_batch(&batch);
         Ok(ScanResult::Delta(batch))
     }

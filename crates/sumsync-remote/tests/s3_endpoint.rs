@@ -19,8 +19,8 @@ use sumsync_remote::common::{RemoteProtocol, RemoteSecretField, remote_secret_ke
 use sumsync_remote::s3::{S3_MULTIPART_PART_SIZE, S3Endpoint, S3EndpointConfig};
 use sumsync_remote::s3_mock::{MockS3Config, TestS3Server};
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, MemorySecretStore, PreCommitHook, ScanResult, SecretStore,
-    StorageEndpoint, StorageError, compute_bytes_hash, job_prefix,
+    BoxAsyncRead, CheckpointCallback, MemorySecretStore, PreCommitHook, ScanOptions, ScanResult,
+    SecretStore, StorageEndpoint, StorageError, compute_bytes_hash, job_prefix,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
@@ -1143,10 +1143,17 @@ async fn list_objects_v2_pagination_faults_fail_closed() {
             ..sumsync_remote::common::RetryPolicy::bounded_defaults()
         });
     srv.fail_list_page(2, 500).await;
+    let discovered = Arc::new(AtomicUsize::new(0));
+    let options = ScanOptions {
+        discovered: Some(Arc::clone(&discovered)),
+        ..ScanOptions::default()
+    };
     assert!(matches!(
-        ep_no_retry.scan(None).await,
+        ep_no_retry.scan_with_options(None, &options).await,
         Err(StorageError::Transient(_))
     ));
+    // Page 1 was counted as it arrived, before the listing as a whole failed.
+    assert_eq!(discovered.load(Ordering::SeqCst), 2);
 
     // 2. IsTruncated=true with missing NextContinuationToken -> Transient (no infinite loop!).
     srv.set_omit_next_continuation_token(true).await;

@@ -124,6 +124,7 @@ sumsync plan "Docs-Sync"
 sumsync plan "Docs-Sync" --json
 
 # 3. Execute the sync (or pass --dry-run to preview)
+# Live progress goes to stderr; override with --progress <auto|bar|plain|never>
 sumsync sync "Docs-Sync"
 
 # 4. Inspect configured jobs and the persisted run audit trail

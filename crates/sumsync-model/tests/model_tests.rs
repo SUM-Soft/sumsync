@@ -962,10 +962,12 @@ fn scan_progress_serde_defaults_entries_excluded_for_legacy_payloads() {
             side,
             entries_scanned,
             entries_excluded,
+            in_progress,
         } => {
             assert_eq!(side, Side::Left);
             assert_eq!(entries_scanned, 421_141);
             assert_eq!(entries_excluded, 0);
+            assert!(!in_progress);
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -974,11 +976,29 @@ fn scan_progress_serde_defaults_entries_excluded_for_legacy_payloads() {
         side: Side::Right,
         entries_scanned: 325,
         entries_excluded: 7,
+        in_progress: false,
     };
     let json = serde_json::to_string(&current).unwrap();
     assert!(json.contains("\"entries_excluded\":7"), "got {json}");
     let decoded: ExecutionEvent = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, current);
+}
+
+#[test]
+fn plan_ready_serde_defaults_total_bytes_for_legacy_payloads() {
+    let legacy =
+        r#"{"plan_ready": {"actions": 3, "conflicts": 0, "issues": 0, "safety_violations": 0}}"#;
+    let ev: ExecutionEvent = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        ev,
+        ExecutionEvent::PlanReady {
+            actions: 3,
+            conflicts: 0,
+            issues: 0,
+            safety_violations: 0,
+            total_bytes: 0,
+        }
+    );
 }
 
 #[test]

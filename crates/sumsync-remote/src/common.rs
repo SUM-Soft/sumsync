@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -525,9 +526,26 @@ where
 {
     let outcome = probe_case_sensitivity_with_report(endpoint, job_id).await;
     for err in &outcome.cleanup_errors {
-        eprintln!("warning: case-sensitivity probe cleanup failed: {err}");
+        warn(&format!(
+            "warning: case-sensitivity probe cleanup failed: {err}"
+        ));
     }
     outcome.mode
+}
+
+static WARNING_SINK: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Routes this crate's user-facing warnings to `sink` instead of `stderr`, so a front end can
+/// clear transient terminal output first. Only the first call takes effect.
+pub fn set_warning_sink(sink: fn(&str)) {
+    let _ = WARNING_SINK.set(sink);
+}
+
+fn warn(message: &str) {
+    match WARNING_SINK.get() {
+        Some(sink) => sink(message),
+        None => eprintln!("{message}"),
+    }
 }
 
 /// Like [`probe_case_sensitivity`], returning both the resulting [`CaseFoldingMode`] and any

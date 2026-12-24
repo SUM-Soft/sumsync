@@ -36,9 +36,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sumsync_model::{
-    CaseFoldingMode, CompiledFilterRules, ContentHash, EndpointCapabilities, EndpointSnapshot,
-    EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue,
-    SymlinkPolicy, VerifyPolicy,
+    CaseFoldingMode, ContentHash, EndpointCapabilities, EndpointSnapshot, EntryKind,
+    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy,
+    VerifyPolicy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
@@ -903,7 +903,7 @@ fn scan_dir_iterative(
     capabilities: &EndpointCapabilities,
     symlink_policy: SymlinkPolicy,
     platform: &os::RootPlatformInfo,
-    prune_rules: Option<&CompiledFilterRules>,
+    options: &ScanOptions,
     active_dirs: &mut HashSet<os::DirIdentity>,
     snapshot: &mut EndpointSnapshot,
     raw_exceptions: &mut HashMap<RelPath, OsString>,
@@ -1161,7 +1161,9 @@ fn scan_dir_iterative(
                 };
                 let list = {
                     use std::os::fd::AsRawFd;
-                    match os::read_dir_fd(opened_fd.as_raw_fd()) {
+                    match os::read_dir_fd_with(opened_fd.as_raw_fd(), || {
+                        options.record_discovered(1);
+                    }) {
                         Ok(items) => items,
                         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                             if let Some(ref rel) = parent_rel {
@@ -1285,6 +1287,7 @@ fn scan_dir_iterative(
                 match item {
                     Ok(entry) => {
                         entries.push((entry.file_name(), entry.path(), entry.file_type().ok()));
+                        options.record_discovered(1);
                     }
                     Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                         if let Some(ref rel) = parent_rel {
@@ -1321,6 +1324,8 @@ fn scan_dir_iterative(
         if dir_read_denied {
             continue;
         }
+
+        let prune_rules = options.prune_rules.as_deref();
 
         let mut raw_entries = raw_entries;
         raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2605,7 +2610,7 @@ impl StorageEndpoint for LocalEndpoint {
         let platform = state.platform;
         let capabilities = state.capabilities;
         let cache = self.raw_name_exceptions.clone();
-        let prune_rules = options.prune_rules.clone();
+        let options = options.clone();
 
         let snapshot = run_blocking(move || {
             ensure_root_available(&guard)?;
@@ -2626,7 +2631,7 @@ impl StorageEndpoint for LocalEndpoint {
                 &capabilities,
                 symlink_policy,
                 &platform,
-                prune_rules.as_deref(),
+                &options,
                 &mut active_dirs,
                 &mut snapshot,
                 &mut new_exceptions,

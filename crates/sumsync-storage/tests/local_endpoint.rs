@@ -3247,6 +3247,25 @@ async fn full_scan(ep: &LocalEndpoint, options: &ScanOptions) -> sumsync_model::
 }
 
 #[tokio::test]
+async fn scan_counts_each_listed_entry_once() {
+    let dir = TempDir::new("discovered");
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    for path in ["a.txt", "b.txt", "sub/c.txt"] {
+        fs::write(dir.path().join(path), b"x").unwrap();
+    }
+    let ep = LocalEndpoint::new("discovered", dir.path()).unwrap();
+    let discovered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let options = ScanOptions {
+        discovered: Some(Arc::clone(&discovered)),
+        ..ScanOptions::default()
+    };
+
+    full_scan(&ep, &options).await;
+
+    assert_eq!(discovered.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
 async fn pruned_scan_skips_excluded_and_system_subtrees_on_real_fs() {
     let dir = TempDir::new("prune_scan");
     for (path, bytes) in [

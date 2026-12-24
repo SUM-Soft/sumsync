@@ -7,11 +7,14 @@
 //! into a [`sumsync_runner::EventEmitter`] for production runs.
 
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sumsync_model::ExecutionEvent;
 use sumsync_runner::EventEmitter;
+use tokio::task::JoinHandle;
+
+use crate::progress::{self, ProgressState, RenderMode};
 
 use crate::format::{
     PhaseTimings, RunTimings, duration_to_ms, format_duration, format_execution_event,
@@ -64,6 +67,16 @@ impl PhaseTracker {
     /// human-readable progress lines to print on `stderr` (empty when the event carries no
     /// progress text or when the caller suppresses output).
     pub fn handle(&mut self, event: &ExecutionEvent, now: Instant) -> Vec<String> {
+        // Scan heartbeats neither close the scan phase nor produce permanent lines.
+        if matches!(
+            event,
+            ExecutionEvent::ScanProgress {
+                in_progress: true,
+                ..
+            }
+        ) {
+            return Vec::new();
+        }
         self.record_state(event, now);
 
         let mut lines = Vec::new();
@@ -221,7 +234,9 @@ impl PhaseTracker {
             ExecutionEvent::ActionStarted { .. }
             | ExecutionEvent::ActionCompleted { .. }
             | ExecutionEvent::TransferProgress { .. }
+            | ExecutionEvent::ResumeHashProgress { .. }
             | ExecutionEvent::SkippedConcurrentModification { .. }
+            | ExecutionEvent::ActionFailed { .. }
             | ExecutionEvent::VerificationFailed { .. } => {
                 self.action_observed = true;
             }
@@ -238,58 +253,154 @@ impl PhaseTracker {
     }
 }
 
-/// CLI-side observer wrapping a [`PhaseTracker`] in an [`EventEmitter`] callback.
-///
-/// Timing collection is always active (so `--json` runs still report `duration_ms` /
-/// `timings`), but progress lines are printed to `stderr` only when `verbose` is set
-/// (i.e. `!args.json`), keeping `--json` stderr quiet.
 #[derive(Debug)]
-pub struct RunTimingObserver {
-    tracker: Arc<Mutex<PhaseTracker>>,
-    verbose: bool,
+struct Observed {
+    tracker: PhaseTracker,
+    progress: ProgressState,
+    mode: RenderMode,
+    drawn_at: Option<Instant>,
+    printed_at: Instant,
+    closed: bool,
 }
 
-impl RunTimingObserver {
-    /// Creates an observer whose monotonic clock starts at `started_at`. Progress lines are
-    /// printed to `stderr` only when `verbose` is `true`.
-    pub fn new(started_at: Instant, verbose: bool) -> Self {
-        Self {
-            tracker: Arc::new(Mutex::new(PhaseTracker::new(started_at))),
-            verbose,
+impl Observed {
+    fn observe(&mut self, event: &ExecutionEvent, now: Instant) {
+        let lines = self.tracker.handle(event, now);
+        if matches!(event, ExecutionEvent::RunFinished { .. }) {
+            if !self.closed
+                && self.mode == RenderMode::Plain
+                && let Some(summary) = self.progress.summary(now)
+            {
+                progress::eprint_line(&format!("[progress] {summary}"));
+            }
+            self.close();
+        }
+        self.progress.observe(event, now);
+        let mut printed = false;
+        if progress::shows_line(self.mode, event) {
+            for line in lines {
+                progress::eprint_line(&line);
+                printed = true;
+            }
+        }
+        if printed
+            || self
+                .drawn_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= progress::BAR_INTERVAL)
+        {
+            self.draw(now);
         }
     }
 
-    /// Returns an [`EventEmitter`] that records phase timings for every [`ExecutionEvent`]
-    /// and prints progress lines to `stderr` when verbose.
-    pub fn emitter(&self) -> EventEmitter {
-        let tracker = Arc::clone(&self.tracker);
-        let verbose = self.verbose;
-        EventEmitter::from_callback(move |event| {
-            let now = Instant::now();
-            let lines = tracker
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .handle(&event, now);
-            if verbose {
-                for line in lines {
-                    eprintln!("{line}");
+    fn draw(&mut self, now: Instant) {
+        if self.mode == RenderMode::Bar
+            && !self.closed
+            && let Some(status) = self
+                .progress
+                .status_within(now, progress::terminal_columns())
+        {
+            progress::draw_status(&status);
+            self.drawn_at = Some(now);
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        if self.closed {
+            return;
+        }
+        self.progress.sample(now);
+        if self.mode == RenderMode::Plain
+            && now.saturating_duration_since(self.printed_at) >= progress::PLAIN_INTERVAL
+            && let Some(status) = self.progress.status(now)
+        {
+            progress::eprint_line(&format!("[progress] {status}"));
+            self.printed_at = now;
+        }
+        self.draw(now);
+    }
+
+    fn close(&mut self) {
+        if !self.closed && self.mode == RenderMode::Bar {
+            progress::clear_status();
+        }
+        self.closed = true;
+    }
+}
+
+fn lock(observed: &Mutex<Observed>) -> MutexGuard<'_, Observed> {
+    observed.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// CLI-side observer wrapping a [`PhaseTracker`] and the progress renderer in an
+/// [`EventEmitter`] callback.
+///
+/// Timing collection is always active (so `--json` runs still report `duration_ms` /
+/// `timings`); what reaches `stderr` is decided by the [`RenderMode`].
+#[derive(Debug)]
+pub struct RunTimingObserver {
+    observed: Arc<Mutex<Observed>>,
+    ticker: Option<JoinHandle<()>>,
+}
+
+impl RunTimingObserver {
+    /// Creates an observer whose monotonic clock starts at `started_at`. `executes` is
+    /// `false` for `plan` / `--dry-run`. Must be called within a Tokio runtime for the
+    /// time-driven modes.
+    pub fn new(started_at: Instant, mode: RenderMode, executes: bool) -> Self {
+        let observed = Arc::new(Mutex::new(Observed {
+            tracker: PhaseTracker::new(started_at),
+            progress: ProgressState::new(started_at, executes),
+            mode,
+            drawn_at: None,
+            printed_at: started_at,
+            closed: false,
+        }));
+        let ticker = matches!(mode, RenderMode::Plain | RenderMode::Bar).then(|| {
+            let observed = Arc::clone(&observed);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(progress::BAR_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    lock(&observed).tick(Instant::now());
                 }
-            }
+            })
+        });
+        Self { observed, ticker }
+    }
+
+    /// Returns an [`EventEmitter`] that records phase timings for every [`ExecutionEvent`]
+    /// and renders progress to `stderr`.
+    pub fn emitter(&self) -> EventEmitter {
+        let observed = Arc::clone(&self.observed);
+        EventEmitter::from_callback(move |event| {
+            lock(&observed).observe(&event, Instant::now());
         })
     }
 
-    /// Finalizes the run at the current monotonic instant, returning the total duration and
-    /// per-phase timings for the summary / JSON DTOs.
+    /// Clears the status line and finalizes the run at the current monotonic instant,
+    /// returning the total duration and per-phase timings for the summary / JSON DTOs.
     pub fn finish(&self) -> RunTimings {
-        let tracker = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
-        tracker.finish(Instant::now())
+        let mut observed = lock(&self.observed);
+        observed.close();
+        observed.tracker.finish(Instant::now())
     }
 
-    /// Formats the `[aborted] elapsed=...` stderr footer for runs that terminate with an
-    /// error before completion (only printed in human-readable mode).
+    /// Clears the status line and formats the `[aborted] elapsed=...` stderr footer for runs
+    /// that terminate with an error before completion (only printed in human-readable mode).
     pub fn aborted_footer(&self) -> String {
-        let tracker = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
-        tracker.aborted_footer(Instant::now())
+        let mut observed = lock(&self.observed);
+        observed.close();
+        observed.tracker.aborted_footer(Instant::now())
+    }
+}
+
+impl Drop for RunTimingObserver {
+    fn drop(&mut self) {
+        if let Some(ticker) = self.ticker.take() {
+            ticker.abort();
+        }
+        lock(&self.observed).close();
     }
 }
 
@@ -321,6 +432,7 @@ mod tests {
             side,
             entries_scanned: entries,
             entries_excluded: 0,
+            in_progress: false,
         }
     }
 
@@ -362,6 +474,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(2_400),
         );
@@ -407,6 +520,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(1_900),
         );
@@ -477,6 +591,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(1_400),
         );
@@ -517,6 +632,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 2,
+                total_bytes: 0,
             },
             instant_at(1_500),
         );
@@ -597,6 +713,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(500),
         );
@@ -628,6 +745,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(500),
         );
@@ -661,6 +779,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(500),
         );
@@ -690,6 +809,7 @@ mod tests {
                 conflicts: 0,
                 issues: 0,
                 safety_violations: 0,
+                total_bytes: 0,
             },
             instant_at(400),
         );

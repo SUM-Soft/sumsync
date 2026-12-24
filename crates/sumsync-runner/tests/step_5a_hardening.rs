@@ -2623,6 +2623,7 @@ async fn cooperative_cancellation_on_zero_action_plan_aborts_and_skips_pruning()
             ev,
             ExecutionEvent::ScanProgress {
                 side: Side::Right,
+                in_progress: false,
                 ..
             }
         ) {

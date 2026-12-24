@@ -226,9 +226,14 @@ async fn two_way_local_sync_rename_delete_versioning_and_events() {
         }
     )));
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ExecutionEvent::PlanReady { .. }))
+        events.iter().any(|e| matches!(
+            e,
+            ExecutionEvent::PlanReady {
+                total_bytes: 45,
+                ..
+            }
+        )),
+        "planned bytes are the sum of the three copied source files"
     );
     assert!(
         events
@@ -352,6 +357,7 @@ async fn scan_progress_counts_exclude_system_excluded_versions_entries() {
                 side: s,
                 entries_scanned,
                 entries_excluded,
+                in_progress: false,
             } if *s == side => Some((*entries_scanned, *entries_excluded)),
             _ => None,
         })
@@ -466,6 +472,7 @@ async fn scan_progress_reports_user_excluded_counts_per_side() {
                 side: s,
                 entries_scanned,
                 entries_excluded,
+                in_progress: false,
             } if *s == side => Some((*entries_scanned, *entries_excluded)),
             _ => None,
         })
@@ -594,6 +601,7 @@ async fn scan_progress_counts_include_only_jobs_per_side() {
                 side: s,
                 entries_scanned,
                 entries_excluded,
+                in_progress: false,
             } if *s == side => Some((*entries_scanned, *entries_excluded)),
             _ => None,
         })
@@ -690,6 +698,7 @@ async fn scan_progress_counts_size_bounds_per_side_across_boundary_conflict() {
                 side: s,
                 entries_scanned,
                 entries_excluded,
+                in_progress: false,
             } if *s == side => Some((*entries_scanned, *entries_excluded)),
             _ => None,
         })

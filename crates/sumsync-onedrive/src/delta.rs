@@ -15,7 +15,7 @@ use sumsync_model::{
     ContentHash, DeltaBatch, DeltaItem, EntryKind, FileEntry, HashAlgorithm, RelPath,
     RemoteItemMetadata,
 };
-use sumsync_storage::StorageError;
+use sumsync_storage::{ScanOptions, StorageError};
 
 use crate::endpoint::{encode_rel_path, percent_encode_segment};
 use crate::http::{GraphClient, GraphRequest};
@@ -160,6 +160,7 @@ pub(crate) async fn scan_delta(
     client: &GraphClient,
     drive_prefix: &str,
     cursor: Option<&str>,
+    options: &ScanOptions,
 ) -> Result<DeltaBatch, StorageError> {
     let is_full_reset = cursor.is_none();
     let mut next_target = match cursor {
@@ -172,6 +173,7 @@ pub(crate) async fn scan_delta(
 
     let new_cursor = loop {
         let page: GraphDeltaPage = client.get_json(next_target, None).await?;
+        options.record_discovered(page.value.len());
 
         for raw_item in page.value {
             if let Some(delta_item) = map_drive_item_to_delta(raw_item, None)? {

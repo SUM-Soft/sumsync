@@ -283,12 +283,20 @@ pub enum ExecutionEvent {
         /// payloads that omit the field.
         #[serde(default)]
         entries_excluded: usize,
+        /// `true` for a periodic heartbeat while the side is still being scanned:
+        /// `entries_scanned` is then the raw, indicative discovered-entry count and
+        /// `entries_excluded` is `0`. `false` (the default) is the authoritative result.
+        #[serde(default)]
+        in_progress: bool,
     },
     PlanReady {
         actions: usize,
         conflicts: usize,
         issues: usize,
         safety_violations: usize,
+        /// Planned content bytes of all `Copy` actions (source entry sizes).
+        #[serde(default)]
+        total_bytes: u64,
     },
     ActionStarted {
         op_index: usize,
@@ -301,7 +309,22 @@ pub enum ExecutionEvent {
         bytes_transferred: u64,
         total_bytes: u64,
     },
+    /// Source bytes below a resumed upload's offset are being re-read to rebuild the
+    /// content hash. Nothing is transferred.
+    ResumeHashProgress {
+        op_id: String,
+        path: RelPath,
+        bytes_hashed: u64,
+        resume_offset: u64,
+        total_bytes: u64,
+    },
     ActionCompleted {
+        op_index: usize,
+        op_id: String,
+        path: RelPath,
+    },
+    /// An operation ended with an error (the reason is logged and audited, not carried here).
+    ActionFailed {
         op_index: usize,
         op_id: String,
         path: RelPath,

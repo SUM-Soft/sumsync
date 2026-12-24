@@ -2825,6 +2825,16 @@ async fn resumable_adoption_across_runs_and_stale_expired_session_abort() {
         assert_eq!(read_all_bytes(right_inner.as_ref(), &path).await, payload);
 
         let evs = drain_events(&mut rx);
+        // The 64-byte prefix re-read is reported separately from transferred bytes.
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ExecutionEvent::ResumeHashProgress {
+                bytes_hashed: 64,
+                resume_offset: 64,
+                total_bytes: 256,
+                ..
+            }
+        )));
         assert!(evs.iter().any(|e| matches!(
             e,
             ExecutionEvent::ReconciliationCompleted {

@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use sumsync_model::{ContentHash, ExecutionEvent, HashAlgorithm, RelPath};
 use sumsync_storage::{BoxAsyncRead, ContentHasher};
@@ -13,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::EventEmitter;
 
-const PROGRESS_EMIT_STEP_BYTES: u64 = 256 * 1024;
+pub(crate) const PROGRESS_EMIT_STEP_BYTES: u64 = 256 * 1024;
+/// Upper bound between progress events while data still arrives, so slow links show movement.
+pub(crate) const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Shared state populated while streaming a source file into `write_stream`.
 #[derive(Debug)]
@@ -63,6 +66,7 @@ pub(crate) struct HashingProgressStream {
     path: RelPath,
     total_bytes: u64,
     last_emitted_bytes: u64,
+    last_emitted_at: Instant,
     emitter: EventEmitter,
     cancel: CancellationToken,
 }
@@ -85,6 +89,7 @@ impl HashingProgressStream {
             path,
             total_bytes,
             last_emitted_bytes,
+            last_emitted_at: Instant::now(),
             emitter,
             cancel,
         }
@@ -131,8 +136,10 @@ impl AsyncRead for HashingProgressStream {
                     if total_read >= self.total_bytes
                         || total_read.saturating_sub(self.last_emitted_bytes)
                             >= PROGRESS_EMIT_STEP_BYTES
+                        || self.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL
                     {
                         self.last_emitted_bytes = total_read;
+                        self.last_emitted_at = Instant::now();
                         self.emitter.emit(ExecutionEvent::TransferProgress {
                             op_id: self.op_id.clone(),
                             path: self.path.clone(),
@@ -144,5 +151,41 @@ impl AsyncRead for HashingProgressStream {
                 Poll::Ready(Ok(()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_reads_emit_progress_after_the_interval() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let mut stream = HashingProgressStream::new(
+            Box::pin(&b"abcdefgh"[..]),
+            StreamHashState::new(None),
+            "op".to_owned(),
+            RelPath::new("slow.bin").unwrap(),
+            1024,
+            EventEmitter::from_callback(move |event| sink.lock().unwrap().push(event)),
+            CancellationToken::new(),
+        );
+        let mut chunk = [0_u8; 4];
+
+        stream.read_exact(&mut chunk).await.unwrap();
+        assert!(events.lock().unwrap().is_empty());
+
+        stream.last_emitted_at -= PROGRESS_EMIT_INTERVAL;
+        stream.read_exact(&mut chunk).await.unwrap();
+        assert!(matches!(
+            events.lock().unwrap()[..],
+            [ExecutionEvent::TransferProgress {
+                bytes_transferred: 8,
+                ..
+            }]
+        ));
     }
 }

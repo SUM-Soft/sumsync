@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -37,9 +38,12 @@ use crate::events::EventEmitter;
 use crate::lock::{FencedJobLock, LeaseMonitor, current_unix_ms};
 use crate::planner::{
     PlanOutcome, plan_endpoints_with_state_fenced, plan_endpoints_with_state_readonly,
+    planned_transfer_bytes,
 };
 use crate::reconcile::{is_swap_temp_path, reconcile_startup_state};
-use crate::stream::{HashingProgressStream, StreamHashState};
+use crate::stream::{
+    HashingProgressStream, PROGRESS_EMIT_INTERVAL, PROGRESS_EMIT_STEP_BYTES, StreamHashState,
+};
 use crate::versioning::{ActiveVersioning, move_to_version_folder, prune_local_version_root};
 
 /// Pluggable AEAD sealing/unsealing seam for `transfer_journal.upload_session_url_enc`
@@ -236,6 +240,11 @@ pub async fn plan_job_with_endpoints(
         conflicts: outcome.diff_plan.conflicts.len(),
         issues: outcome.diff_plan.issues.len(),
         safety_violations: outcome.diff_plan.safety_violations.len(),
+        total_bytes: planned_transfer_bytes(
+            &outcome.diff_plan,
+            &outcome.left_snapshot,
+            &outcome.right_snapshot,
+        ),
     });
 
     Ok(outcome)
@@ -649,6 +658,11 @@ pub(crate) async fn execute_plan_under_lease(
         conflicts: diff_plan.conflicts.len(),
         issues: diff_plan.issues.len(),
         safety_violations: diff_plan.safety_violations.len(),
+        total_bytes: planned_transfer_bytes(
+            &diff_plan,
+            &plan_outcome.left_snapshot,
+            &plan_outcome.right_snapshot,
+        ),
     });
 
     // Record endpoint root fingerprints / full-scan timestamps for sides not already
@@ -2367,6 +2381,8 @@ impl WorkerEnv {
         if let Some(ref rctx) = resume_ctx {
             let mut remaining_prefix = rctx.bytes_transferred;
             let mut prefix_buf = vec![0u8; 64 * 1024];
+            let mut last_emitted = 0;
+            let mut last_emitted_at = Instant::now();
             while remaining_prefix > 0 {
                 if self.cancel.is_cancelled() {
                     self.verify_lease_held()?;
@@ -2408,6 +2424,21 @@ impl WorkerEnv {
                 }
                 stream_state.update_prefix(&prefix_buf[..n]);
                 remaining_prefix = remaining_prefix.saturating_sub(n as u64);
+                let bytes_hashed = rctx.bytes_transferred - remaining_prefix;
+                if remaining_prefix == 0
+                    || bytes_hashed - last_emitted >= PROGRESS_EMIT_STEP_BYTES
+                    || last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+                {
+                    last_emitted = bytes_hashed;
+                    last_emitted_at = Instant::now();
+                    self.emitter.emit(ExecutionEvent::ResumeHashProgress {
+                        op_id: op_id.to_owned(),
+                        path: path.clone(),
+                        bytes_hashed,
+                        resume_offset: rctx.bytes_transferred,
+                        total_bytes: source_pre.size,
+                    });
+                }
             }
         }
 
@@ -3667,6 +3698,11 @@ impl ExecutionContext<'_> {
                     now_ms,
                 );
                 warn!(op_id = %op_id, path = %action.primary_path(), error = %err_msg, "sync operation failed");
+                self.options.emitter.emit(ExecutionEvent::ActionFailed {
+                    op_index,
+                    op_id: op_id.to_owned(),
+                    path: action.primary_path().clone(),
+                });
             }
         }
         Ok(())

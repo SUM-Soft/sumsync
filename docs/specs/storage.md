@@ -91,6 +91,8 @@ pub struct ScanOptions {
     /// When set, full scans do not descend into directories these rules exclude wholesale.
     /// `None` (the default) scans every directory.
     pub prune_rules: Option<Arc<CompiledFilterRules>>,
+    /// Live-progress counter of discovered entries (§4.3). Never affects the scan result.
+    pub discovered: Option<Arc<AtomicUsize>>,
 }
 
 /// In-memory resumable upload context. Never derives `Serialize`/`Deserialize` or plain `Debug`.
@@ -323,6 +325,7 @@ Traversing subtrees the planner excludes wholesale (`**/node_modules/**`, `**/.g
    - a symlink outside any excluded directory that points *into* one (e.g. `src/dep -> ../node_modules`) has a non-excluded `RelPath` and is traversed normally.
 5. **Raw-name exception cache.** `LocalEndpoint` rebuilds its sparse `RelPath -> raw` exception map from each scan, so non-NFC names inside pruned subtrees are not cached. Direct operations on such paths still resolve correctly through the parent-directory NFC-equivalent fallback (§4.1.2).
 6. **Delta feeds are not pruned by the endpoint.** `ScanResult::Delta` batches stay complete so `remote_item_index` remains faithful to the delta cursor; `sumsync-runner` applies the same pruning while reconstructing the `EndpointSnapshot` (`docs/specs/runner.md` §8.7). Endpoints that do not override `scan_with_options` simply return unpruned results, which is always safe.
+7. **Discovery counter (issue #149).** When `options.discovered` is set, scanners add entries to it (relaxed atomic) as they are listed: per entry (local; S3 as `ListObjectsV2` pages arrive), per `readdir` batch (SFTP), per `QUERY_DIRECTORY` batch (SMB), per delta page (OneDrive), or per directory where the listing arrives as a single response (WebDAV `PROPFIND`; the in-memory endpoint reports once per scan); endpoints that do not override `scan_with_options` report nothing. The count is raw and indicative and must not influence results.
 
 ### 4.4 Raw Probe Operations (`CaseProbeOps`, issue #107 / `docs/specs/remote.md` §8.3.1)
 

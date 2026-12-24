@@ -22,11 +22,11 @@ sumsync job update "Home-Backup" --exclude "**/node_modules/**" --exclude "**/*.
 sumsync job delete "Home-Backup" [--yes] [--force] [--json]
 
 # Dry-run diff preview (default safe workflow; supports --json)
-sumsync plan "Home-Backup"
+sumsync plan "Home-Backup" [--progress <auto|bar|plain|never>]
 sumsync plan "Home-Backup" --json
 
 # Execute planned sync (--force-delete-override and --confirm-empty-root are interactive-only and forbidden with --non-interactive or non-TTY stdin)
-sumsync sync "Home-Backup" [--concurrency <N>]
+sumsync sync "Home-Backup" [--concurrency <N>] [--progress <auto|bar|plain|never>]
 
 # Inspect audit trail, conflicts, and version snapshots (v0.2+)
 sumsync audit <run-id> --json
@@ -305,10 +305,10 @@ sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--concurrency <
 
 After `sumsync plan`, `sumsync sync`, and `sumsync sync --dry-run` (which delegates to the plan path), the CLI reports the total monotonic run duration and per-phase timings so large jobs can be quantified, compared across runs, and profiled (which phase dominates: reconcile vs. scan vs. plan vs. execute) — including from unattended/scheduled run logs. `sumsync conflicts resolve` is out of scope.
 
-- **Scope & Public API Boundary:** Timing collection, formatting, and the JSON DTOs live entirely inside `apps/sumsync-cli`. The public APIs of `sumsync-model` (`ExecutionEvent`), `sumsync-runner` (`SyncOutcome`, `PlanOutcome`), and `sumsync-state` (SQLite schema) are unchanged; timings are derived solely from the existing `ExecutionEvent` stream plus a CLI-side monotonic observer.
+- **Scope & Public API Boundary:** Timing collection, formatting, and the JSON DTOs live entirely inside `apps/sumsync-cli`. Timings are derived solely from the `ExecutionEvent` stream plus a CLI-side monotonic observer; `sumsync-runner` (`SyncOutcome`, `PlanOutcome`) and `sumsync-state` (SQLite schema) carry no timing data. In-progress scan heartbeats (`ScanProgress.in_progress == true`, `docs/specs/runner.md` §8.6) are ignored by the phase tracker.
 - **Monotonic Clock Only:** All durations are measured with `std::time::Instant` — never wall-clock `SystemTime` / `started_at_ms` differences — so NTP steps, manual clock adjustments, or DST transitions can never produce negative or skewed durations. `Duration::as_millis()` is converted via `u64::try_from(...).unwrap_or(u64::MAX)`.
 - **Tracker Start Point:** The phase tracker starts right after CLI argument validation and job resolution, so usage errors and `JobNotFound` errors never emit spurious timing lines or `[aborted]` footers.
-- **Per-Side Left/Right Scan Durations Are Intentionally Out of Scope:** The runner scans both endpoints concurrently via `tokio::try_join!` and emits both `ExecutionEvent::ScanProgress` events (`Left`, then `Right`) back-to-back *after* both scans finish, so a CLI-only observer cannot attribute separate Left vs. Right durations. The `scan` phase therefore reports the **combined parallel scan phase** (probe_root + concurrent Left/Right scan + delta merge).
+- **Per-Side Left/Right Scan Durations Are Intentionally Out of Scope:** The runner scans both endpoints concurrently via `tokio::try_join!` and emits both final (`in_progress == false`) `ExecutionEvent::ScanProgress` events (`Left`, then `Right`) back-to-back *after* both scans finish, so a CLI-only observer cannot attribute separate Left vs. Right durations. The `scan` phase therefore reports the **combined parallel scan phase** (probe_root + concurrent Left/Right scan + delta merge).
 - **Phase Boundaries (measured intervals over the `ExecutionEvent` stream):**
 
   | Field | Commands | Measured Interval (monotonic `Instant`) |
@@ -329,6 +329,18 @@ After `sumsync plan`, `sumsync sync`, and `sumsync sync --dry-run` (which delega
   | `1h .. < 1d` (`3_600 ..= 86_399 s`) | `{h}h {m:02}m` | `1h 00m`, `1h 03m`, `23h 59m` |
   | `>= 1d` (`>= 86_400 s`) | `{d}d {h:02}h` | `1d 00h`, `1d 01h`, `2d 05h` |
 
+- **Live Progress (`--progress <auto|bar|plain|never>`, issue #149; `plan`, `sync`, `sync --dry-run`):**
+  - Everything is written to `stderr`. `--json` overrides `--progress`: no progress, status, or event lines are written.
+  - `auto` (default) selects `bar` when `stderr` is a terminal, `--non-interactive` is not set, and `TERM` is not `dumb`; otherwise `plain`. An explicit `bar` is honored on a `dumb` terminal but still degrades to `plain` when `stderr` is not a terminal or `--non-interactive` is set, so redirected output never contains `\r` or ANSI sequences. Non-TTY `stdin` alone does not affect the mode.
+  - `bar`: one status line redrawn in place (at most every 200 ms, plus after each permanent line) using only `\r` and space padding (no ANSI). It fits in the width of the `stderr` terminal minus one column, queried on every redraw so resizing is followed (fallback: `$COLUMNS`, then 80; non-ASCII characters count as two cells): a sync status that is too long is compacted to `sync done/total pct|bytes/total|X op/s|Y MiB/s|ETA <dur>|K active <pct> <file name>` (no spaces inside values), shortening the file name from the left. The operation percentage is shown only while it leaves room for the file name. From 80 columns up, the phase, counts, bytes, both rates, ETA and active count are kept even if the file name and percentages have to be omitted; if they still do not fit, `K active` shortens to `Kact`, `wait <dur>` to `w<dur>`, and both byte values are shown in the total's unit. Narrower lines keep room for the file name and omit the bytes, then the operation rate, then the byte rate; anything still too long is truncated. It is erased before every permanent line (including warnings, errors, and the interrupt message), before the final summary, and on error exit.
+  - When the displayed operation has moved no bytes for 3 s, its part gains a ticking `waiting <dur>` (`wait <dur>` when compacted, replacing the percentage if both do not fit). Unlike other durations, `<dur>` here always includes seconds (`1h 00m 05s`; hours are not folded into days). Bytes are counted as they are read from the source, so they may run ahead of the network by the backend's upload buffer (for example one OneDrive upload chunk, 10 MiB by default), which is then sent while the count stands still.
+  - `plain`: no status line; a `[progress] <status>` line every 10 s, and a final `[progress] sync ...` aggregate when an executed run with at least one action finishes.
+  - `never`: no status or routine lines; only lease-loss, concurrent-modification, verification-failure, operation-failure, safety-blocked, and cancellation-draining lines (plus the usual errors and `[aborted]` footer). The `stdout` summary is unaffected.
+  - Status text per phase: `reconcile | N pending ops | <elapsed>`, `scan | Left N, Right M entries | <elapsed>` (heartbeat counts are raw and indicative), `plan | comparing N + M entries | <elapsed>`, and `sync done/total (pct) | bytes/total bytes | X ops/s Y MiB/s | ETA <dur> | K active: <file pct> <path>`. The byte part is omitted when the plan copies no bytes; the active part names the most recently active operation. While a resumed upload's already-sent prefix is re-read, that part shows `hashing <pct>`; the prefix then counts toward bytes done but never toward the byte rate.
+  - Rates cover a rolling 5 s window. `ETA` is remaining bytes / byte rate, falling back to remaining operations / operation rate, and `--` while unknown; it is an estimate. Completed, failed, and concurrently-skipped operations count as done; operations never started (cancellation, failed `action_group_id` prerequisite) do not. Bytes reflect data read from the source, so server-side commit and verification may continue at 100%.
+  - `bar` and `plain` replace the per-operation `[op #N] completed <path>` lines with the aggregate indicator; failed operations print `[error] op #N failed: <path>`. `conflicts resolve` has no progress indicator and keeps its per-operation lines.
+  - Control characters in permanent and status text (other than newline/tab in permanent lines) are replaced with `?`. Progress output carries only counts, sizes, and relative paths, never credentials or URLs.
+  - Rendering never alters execution: events are aggregated in memory and terminal writes are rate-limited (except discrete event lines).
 - **stderr Progress Lines (only when not `--json`; `sumsync plan` is now wired to the progress observer for both human-readable and `--json` runs):**
   - `[lock] acquired job=... fencing_token=...`, `[scan] Left: N entries`, `[scan] Right: N entries` keep their existing clean format. Per issue #103, a side whose user `FilterRules` exclude entries (`ExecutionEvent::ScanProgress.entries_excluded > 0`, `docs/specs/runner.md` §8.6) gains a trailing ` (N excluded by filters)` parenthetical — e.g. `[scan] Left: 421141 entries (420814 excluded by filters)` — while sides with zero exclusions keep the unchanged `[scan] Right: 325 entries` format (no extra noise). Plain integer formatting: never locale commas.
   - `[scan] complete (<dur>)` prints once both parallel scans finish (before any Pass-2 hashing starts).

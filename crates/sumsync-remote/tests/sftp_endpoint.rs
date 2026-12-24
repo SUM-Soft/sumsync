@@ -2415,10 +2415,20 @@ async fn multi_batch_readdir_drop_fails_closed() {
 
     let ep = env.endpoint();
     ep.probe_root().await.expect("probe succeeds");
-    let err = ep.scan(None).await.unwrap_err();
+    let discovered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let options = sumsync_storage::ScanOptions {
+        discovered: Some(std::sync::Arc::clone(&discovered)),
+        ..Default::default()
+    };
+    let err = ep.scan_with_options(None, &options).await.unwrap_err();
     assert!(
         matches!(err, StorageError::Transient(_)),
         "multi-batch readdir failure must fail closed with Transient, got {err:?}"
+    );
+    assert_eq!(
+        discovered.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the first batch is counted before the listing completes"
     );
 
     // Once disarmed, scanning reads all 5 entries across multiple batches cleanly.

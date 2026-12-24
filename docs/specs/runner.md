@@ -57,11 +57,13 @@ pub enum ExecutionEvent {
     LeaseLost { job_id: String, fencing_token: i64 },
     ReconciliationStarted { interrupted_run_id: String, pending_ops: usize },
     ReconciliationCompleted { reconciled: usize, resumable: usize, aborted: usize, failed: usize },
-    ScanProgress { side: Side, entries_scanned: usize, #[serde(default)] entries_excluded: usize },
-    PlanReady { actions: usize, conflicts: usize, issues: usize, safety_violations: usize },
+    ScanProgress { side: Side, entries_scanned: usize, #[serde(default)] entries_excluded: usize, #[serde(default)] in_progress: bool },
+    PlanReady { actions: usize, conflicts: usize, issues: usize, safety_violations: usize, #[serde(default)] total_bytes: u64 },
     ActionStarted { op_index: usize, op_id: String, path: RelPath },
     TransferProgress { op_id: String, path: RelPath, bytes_transferred: u64, total_bytes: u64 },
+    ResumeHashProgress { op_id: String, path: RelPath, bytes_hashed: u64, resume_offset: u64, total_bytes: u64 },
     ActionCompleted { op_index: usize, op_id: String, path: RelPath },
+    ActionFailed { op_index: usize, op_id: String, path: RelPath },
     SkippedConcurrentModification { op_id: String, side: Side, path: RelPath },
     VerificationFailed { op_id: String, path: RelPath, reason: String },
     SafetyBlocked { violations: Vec<SafetyViolation> },
@@ -70,6 +72,10 @@ pub enum ExecutionEvent {
 }
 ```
 
+- **Scan heartbeats (issue #149):** while the two planning scans run, the runner emits one `ScanProgress { in_progress: true }` per side every 500 ms. Its `entries_scanned` is the raw discovered-entry count from `ScanOptions::discovered` (`docs/specs/storage.md` §4.3) — indicative only, possibly including system-excluded entries — and `entries_excluded` is `0`. Exactly one `in_progress: false` event per side follows once both scans finish; every rule below applies to those final events only. The heartbeat polls the scan future in place, so errors and cancellation behave as before.
+- `PlanReady.total_bytes` is the sum of the scanned source sizes of all `Copy` actions on regular files (`0` for legacy payloads). `TransferProgress` is emitted at least every 256 KiB read from the source, when source data arrives 500 ms or more after the previous event, and at end of stream.
+- `ResumeHashProgress` is emitted while an adopted upload's prefix `[0..resume_offset)` is re-read to rebuild the content hash: at the same 256 KiB / 500 ms cadence and once when the offset is reached. These bytes are not transferred; consumers must not count them as throughput.
+- `ActionFailed` is emitted after a dispatched operation is journaled and audited as failed (or `reconcile_required`) because of an error; the reason is not carried on the event. Cancelled and never-started operations emit neither `ActionCompleted` nor `ActionFailed`.
 - `ScanProgress.entries_scanned` counts only **planner-visible** entries: paths matching a hard system exclusion (`.sumsync-versions` / configured trash folder, or reserved `.sumsync.tmp.*` / `.sumsync.case.*` / `.sumsync.swap.*` prefixes — `docs/specs/engine.md` §6.1) are never counted, so SumSync's own snapshots and temp artifacts cannot inflate the scan counts shown by the CLI. User include/exclude filters do NOT remove observed entries from the count: excluded files in traversed directories are legitimately scanned, and an excluded directory is reported as its bare entry (§8.7), which remains load-bearing for **I2/I10** ancestor-preservation barriers and `ExcludedByUserFilter` baseline protection.
 - `ScanProgress.entries_excluded` (issue #103) reports the **subset of planner-visible entries on that side excluded by the user's `FilterRules`**, evaluated per side by the single canonical ancestor-aware helper `CompiledFilterRules::is_user_excluded` (`docs/specs/model.md` §3.3) shared with `sumsync-engine` Step 0 so reporting never drifts from planning. An entry counts as user-excluded when any of the following holds:
   1. **Ancestor-directory exclusion:** any ancestor `anc` of the entry path satisfies `evaluate_path(&anc, EntryKind::Directory) == ExcludedByUserFilter` (so bare-directory excludes like `--exclude "**/vendor"` without trailing `/**` count `vendor/child.txt` as excluded, and `/**`-suffixed excludes cover the whole subtree per issue #88).
