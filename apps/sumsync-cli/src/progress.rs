@@ -162,7 +162,7 @@ impl Average {
     }
 
     fn rate(&self) -> Option<f64> {
-        (self.secs >= MIN_RATE_SPAN.as_secs_f64()).then(|| self.amount / self.secs)
+        (self.secs >= MIN_RATE_SPAN.as_secs_f64()).then_some(self.amount / self.secs)
     }
 }
 
