@@ -46,6 +46,7 @@ mod ops;
 mod probe_ops;
 
 use client::{LiveSmbSessionFactory, SmbSessionFactory, SmbSessionOps};
+pub use client::{SMB_MAX_STREAM_CHUNK_SIZE, SMB_MIN_STREAM_CHUNK_SIZE, SMB_READER_CAPACITY};
 
 /// Default SMB2/3 TCP port (`docs/specs/remote.md` §8.2.2).
 pub const DEFAULT_SMB_PORT: u16 = 445;

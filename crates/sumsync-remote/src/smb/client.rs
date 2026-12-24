@@ -29,10 +29,124 @@ use tokio::sync::{Mutex, mpsc};
 use crate::common::{RemoteFailureKind, RetryPolicy, classify_remote_failure};
 use crate::smb::{SmbEndpointConfig, filetime_to_mtime_ms, format_host_port, mtime_ms_to_filetime};
 
-/// Streaming chunk size for SMB2/3 uploads and downloads (`<= 10 MiB` budget per worker).
-pub(crate) const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-/// Bounded read-ahead channel capacity for streaming SMB2/3 reads.
-const READER_CAPACITY: usize = 8;
+/// Minimum / fallback SMB2/3 streaming chunk size (`64 KiB`, MS-SMB2 minimum negotiated
+/// `MaxReadSize`/`MaxWriteSize`).
+pub const SMB_MIN_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// Upper cap for negotiated SMB2/3 streaming chunk sizes (`1 MiB`), keeping per-worker in-flight
+/// memory well under `docs/SPEC.md` §13's `<= 10 MiB` budget.
+pub const SMB_MAX_STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+/// Bounded read-ahead channel capacity for streaming SMB2/3 reads (`4` chunks).
+///
+/// Worst-case buffered bytes across `SmbStreamReader.buf`, the bounded channel, and the producer
+/// task's in-progress `read_at` buffer: `(SMB_READER_CAPACITY + 2) * SMB_MAX_STREAM_CHUNK_SIZE` =
+/// `6 MiB` (strictly `<= 8 MiB` and `<= 10 MiB` per `docs/SPEC.md` §13).
+pub const SMB_READER_CAPACITY: usize = 4;
+/// Baseline `64 KiB` chunk size retained for internal/mock callers and probe reads.
+pub(crate) const STREAM_CHUNK_SIZE: usize = SMB_MIN_STREAM_CHUNK_SIZE;
+
+const _: () = assert!(SMB_MIN_STREAM_CHUNK_SIZE <= SMB_MAX_STREAM_CHUNK_SIZE);
+const _: () = assert!((SMB_READER_CAPACITY + 2) * SMB_MAX_STREAM_CHUNK_SIZE <= 8 * 1024 * 1024);
+
+/// Computes a bounded SMB2/3 streaming chunk size from negotiated `MaxReadSize` / `MaxWriteSize`,
+/// clamped to `[SMB_MIN_STREAM_CHUNK_SIZE, SMB_MAX_STREAM_CHUNK_SIZE]` (`[64 KiB, 1 MiB]`) with a
+/// safe `64 KiB` fallback when negotiate parameters are missing or smaller than `64 KiB`.
+pub(crate) fn negotiated_chunk_size(negotiated_bytes: Option<u32>) -> usize {
+    negotiated_bytes
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .map_or(SMB_MIN_STREAM_CHUNK_SIZE, |bytes| {
+            bytes.clamp(SMB_MIN_STREAM_CHUNK_SIZE, SMB_MAX_STREAM_CHUNK_SIZE)
+        })
+}
+
+/// Sink abstraction backing [`write_stream_chunked`] so short-read accumulation, overshoot checks,
+/// exact EOF handling, and streaming hashing can be unit-tested without a live SMB connection.
+trait ChunkSink {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<(), StorageError>;
+}
+
+struct FileWriterSink<'a> {
+    writer: &'a mut smb2::client::stream::FileWriter,
+    logical_path: &'a RelPath,
+}
+
+impl ChunkSink for FileWriterSink<'_> {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<(), StorageError> {
+        self.writer
+            .write_chunk(data)
+            .await
+            .map_err(|err| map_smb_error(&err, Some(self.logical_path)))
+    }
+}
+
+/// Streams `stream` into `sink`, accumulating short `AsyncRead::read` returns up to `chunk_size`
+/// (capped to `total_size + 1` for tiny files to avoid wasted `1 MiB` allocations while catching
+/// overshoots before writing), checking `bytes_read > total_size` on every read return, and
+/// asserting `bytes_written == total_size` at EOF (**I4**).
+async fn write_stream_chunked<S: ChunkSink>(
+    stream: &mut BoxAsyncRead,
+    total_size: u64,
+    chunk_size: usize,
+    mut hasher: Option<&mut ContentHasher>,
+    logical_path: &RelPath,
+    sink: &mut S,
+) -> Result<u64, StorageError> {
+    let max_chunk = chunk_size.max(1);
+    let buf_cap = usize::try_from(total_size.saturating_add(1))
+        .map_or(max_chunk, |limit| limit.min(max_chunk))
+        .max(1);
+    let mut chunk = vec![0u8; buf_cap];
+    let mut filled = 0usize;
+    let mut bytes_read = 0u64;
+    let mut bytes_written = 0u64;
+
+    loop {
+        let n = stream.read(&mut chunk[filled..]).await.map_err(|err| {
+            StorageError::Transient(format!(
+                "failed reading source stream for '{logical_path}': {err}"
+            ))
+        })?;
+        if n == 0 {
+            if filled > 0 {
+                sink.write_chunk(&chunk[..filled]).await?;
+                if let Some(h) = hasher.as_deref_mut() {
+                    h.update(&chunk[..filled]);
+                }
+                bytes_written = bytes_written.saturating_add(filled as u64);
+            }
+            break;
+        }
+
+        let next_read = bytes_read.saturating_add(n as u64);
+        if next_read > total_size {
+            return Err(StorageError::VerificationMismatch {
+                path: logical_path.clone(),
+                expected: format!("{total_size} bytes"),
+                actual: format!("at least {next_read} bytes"),
+            });
+        }
+        bytes_read = next_read;
+        filled += n;
+
+        if filled == buf_cap {
+            sink.write_chunk(&chunk[..filled]).await?;
+            if let Some(h) = hasher.as_deref_mut() {
+                h.update(&chunk[..filled]);
+            }
+            bytes_written = bytes_written.saturating_add(filled as u64);
+            filled = 0;
+        }
+    }
+
+    if bytes_written != total_size {
+        return Err(StorageError::VerificationMismatch {
+            path: logical_path.clone(),
+            expected: format!("{total_size} bytes"),
+            actual: format!("{bytes_written} bytes"),
+        });
+    }
+
+    Ok(bytes_written)
+}
 /// MS-SMB2 §2.2.13: open a non-directory file only.
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 /// MS-SMB2 §2.2.13: open a reparse point itself instead of following it.
@@ -415,6 +529,7 @@ impl SmbSessionOps for LiveSmbSession {
         logical_path: &RelPath,
     ) -> Result<BoxAsyncRead, StorageError> {
         let conn = self.clone_connection().await;
+        let read_chunk_size = negotiated_chunk_size(conn.params().map(|p| p.max_read_size));
         let reader = open_file_reader(Arc::clone(&self.tree), conn, path)
             .await
             .map_err(|err| map_smb_error(&err, Some(logical_path)))?;
@@ -426,13 +541,13 @@ impl SmbSessionOps for LiveSmbSession {
             )));
         }
 
-        let (tx, rx) = mpsc::channel(READER_CAPACITY);
+        let (tx, rx) = mpsc::channel(SMB_READER_CAPACITY);
         let err_path = logical_path.clone();
         tokio::spawn(async move {
             let mut pos = offset;
             let mut failure = None;
             while pos < size {
-                let to_read = (size - pos).min(STREAM_CHUNK_SIZE as u64);
+                let to_read = (size - pos).min(read_chunk_size as u64);
                 match reader.read_at(pos, to_read).await {
                     Ok(chunk) => {
                         if chunk.is_empty() {
@@ -697,57 +812,40 @@ impl SmbSessionOps for LiveSmbSession {
         logical_path: &RelPath,
     ) -> Result<(u64, Option<ContentHash>), StorageError> {
         let conn = self.clone_connection().await;
+        let write_chunk_size = negotiated_chunk_size(conn.params().map(|p| p.max_write_size));
+        let write_chunk_size_u32 = u32::try_from(write_chunk_size).unwrap_or(u32::MAX);
+        // `smb2::FileWriter` defaults to `UPLOAD_CHUNK_SIZE` (`512 KiB`); raise it explicitly to
+        // our negotiated bounded chunk size (clamped internally by `smb2` to `max_write_size`).
         let mut writer = open_file_writer_exclusive(Arc::clone(&self.tree), conn, temp_path)
             .await
             // Creation failed (e.g. `OBJECT_NAME_COLLISION`): NEVER delete the pre-existing file.
-            .map_err(|err| map_open_temp_error(&err, logical_path, temp_path))?;
+            .map_err(|err| map_open_temp_error(&err, logical_path, temp_path))?
+            .with_chunk_size(write_chunk_size_u32);
 
         let mut hasher = streaming_alg.map(ContentHasher::new);
-        let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
-        let mut bytes_written = 0u64;
 
         // From here on, WE own `temp_path` and MUST remove it best-effort on any failure.
         let result: Result<(u64, Option<ContentHash>), StorageError> = async {
-            loop {
-                let n = match stream.read(&mut chunk).await {
-                    Ok(n) => n,
-                    Err(err) => {
-                        let _ = writer.abort().await;
-                        return Err(StorageError::Transient(format!(
-                            "failed reading source stream for '{logical_path}': {err}"
-                        )));
-                    }
-                };
-                if n == 0 {
-                    break;
-                }
-                let next_total = bytes_written.saturating_add(n as u64);
-                if next_total > total_size {
+            let mut sink = FileWriterSink {
+                writer: &mut writer,
+                logical_path,
+            };
+            let bytes_written = match write_stream_chunked(
+                &mut stream,
+                total_size,
+                write_chunk_size,
+                hasher.as_mut(),
+                logical_path,
+                &mut sink,
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(err) => {
                     let _ = writer.abort().await;
-                    return Err(StorageError::VerificationMismatch {
-                        path: logical_path.clone(),
-                        expected: format!("{total_size} bytes"),
-                        actual: format!("at least {next_total} bytes"),
-                    });
+                    return Err(err);
                 }
-                if let Err(err) = writer.write_chunk(&chunk[..n]).await {
-                    let _ = writer.abort().await;
-                    return Err(map_smb_error(&err, Some(logical_path)));
-                }
-                bytes_written = next_total;
-                if let Some(ref mut h) = hasher {
-                    h.update(&chunk[..n]);
-                }
-            }
-
-            if bytes_written != total_size {
-                let _ = writer.abort().await;
-                return Err(StorageError::VerificationMismatch {
-                    path: logical_path.clone(),
-                    expected: format!("{total_size} bytes"),
-                    actual: format!("{bytes_written} bytes"),
-                });
-            }
+            };
 
             // Set sticky LastWriteTime on the writer handle before finish() so close does not restamp.
             let ft = mtime_ms_to_filetime(mtime_ms);
@@ -832,6 +930,7 @@ impl SmbSessionOps for LiveSmbSession {
         logical_path: &RelPath,
     ) -> Result<ContentHash, StorageError> {
         let conn = self.clone_connection().await;
+        let read_chunk_size = negotiated_chunk_size(conn.params().map(|p| p.max_read_size));
         let reader = open_file_reader(Arc::clone(&self.tree), conn, path)
             .await
             .map_err(|err| map_smb_error(&err, Some(logical_path)))?;
@@ -840,7 +939,7 @@ impl SmbSessionOps for LiveSmbSession {
         let mut pos = 0u64;
         let mut hash_err = None;
         while pos < size {
-            let to_read = (size - pos).min(STREAM_CHUNK_SIZE as u64);
+            let to_read = (size - pos).min(read_chunk_size as u64);
             match reader.read_at(pos, to_read).await {
                 Ok(chunk) if chunk.is_empty() => break,
                 Ok(chunk) => {
@@ -1278,5 +1377,308 @@ mod tests {
                 .unwrap(),
             SecurityPolicyAction::Ok
         );
+    }
+
+    struct RecordingSink {
+        chunks: Vec<Vec<u8>>,
+        fail_on_call: Option<usize>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                chunks: Vec::new(),
+                fail_on_call: None,
+            }
+        }
+
+        fn flattened(&self) -> Vec<u8> {
+            self.chunks.iter().flat_map(|c| c.iter().copied()).collect()
+        }
+    }
+
+    impl ChunkSink for RecordingSink {
+        fn write_chunk(
+            &mut self,
+            data: &[u8],
+        ) -> impl std::future::Future<Output = Result<(), StorageError>> {
+            let call_idx = self.chunks.len();
+            if self.fail_on_call == Some(call_idx) {
+                return std::future::ready(Err(StorageError::Transient(
+                    "injected write failure".to_owned(),
+                )));
+            }
+            self.chunks.push(data.to_vec());
+            std::future::ready(Ok(()))
+        }
+    }
+
+    struct FragmentedReader {
+        data: Vec<u8>,
+        pos: usize,
+        pattern: Vec<usize>,
+        step: usize,
+        fail_after: Option<usize>,
+    }
+
+    impl FragmentedReader {
+        fn new(data: Vec<u8>, pattern: Vec<usize>) -> Self {
+            Self {
+                data,
+                pos: 0,
+                pattern,
+                step: 0,
+                fail_after: None,
+            }
+        }
+    }
+
+    impl AsyncRead for FragmentedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = &mut *self;
+            if let Some(limit) = this.fail_after
+                && this.pos >= limit
+            {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected read failure",
+                )));
+            }
+            if this.pos >= this.data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let want = this.pattern[this.step % this.pattern.len()].max(1);
+            this.step += 1;
+            let take = want.min(buf.remaining()).min(this.data.len() - this.pos);
+            buf.put_slice(&this.data[this.pos..this.pos + take]);
+            this.pos += take;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn negotiated_chunk_size_clamps_missing_tiny_mid_and_large_values() {
+        // Missing negotiate params -> 64 KiB fallback.
+        assert_eq!(negotiated_chunk_size(None), SMB_MIN_STREAM_CHUNK_SIZE);
+        // Zero / tiny / below-minimum values -> clamped up to 64 KiB.
+        assert_eq!(negotiated_chunk_size(Some(0)), SMB_MIN_STREAM_CHUNK_SIZE);
+        assert_eq!(negotiated_chunk_size(Some(1)), SMB_MIN_STREAM_CHUNK_SIZE);
+        assert_eq!(
+            negotiated_chunk_size(Some(4 * 1024)),
+            SMB_MIN_STREAM_CHUNK_SIZE
+        );
+        assert_eq!(
+            negotiated_chunk_size(Some(32 * 1024)),
+            SMB_MIN_STREAM_CHUNK_SIZE
+        );
+        // Exact minimum -> 64 KiB.
+        assert_eq!(
+            negotiated_chunk_size(Some(64 * 1024)),
+            SMB_MIN_STREAM_CHUNK_SIZE
+        );
+        // Mid-range negotiated sizes pass through unchanged.
+        assert_eq!(negotiated_chunk_size(Some(128 * 1024)), 128 * 1024);
+        assert_eq!(negotiated_chunk_size(Some(256 * 1024)), 256 * 1024);
+        assert_eq!(negotiated_chunk_size(Some(512 * 1024)), 512 * 1024);
+        // Exact cap -> 1 MiB.
+        assert_eq!(
+            negotiated_chunk_size(Some(1024 * 1024)),
+            SMB_MAX_STREAM_CHUNK_SIZE
+        );
+        // Larger than 1 MiB -> clamped down to 1 MiB.
+        assert_eq!(
+            negotiated_chunk_size(Some(4 * 1024 * 1024)),
+            SMB_MAX_STREAM_CHUNK_SIZE
+        );
+        assert_eq!(
+            negotiated_chunk_size(Some(8 * 1024 * 1024)),
+            SMB_MAX_STREAM_CHUNK_SIZE
+        );
+        assert_eq!(
+            negotiated_chunk_size(Some(u32::MAX)),
+            SMB_MAX_STREAM_CHUNK_SIZE
+        );
+    }
+
+    #[tokio::test]
+    async fn write_stream_chunked_accumulates_short_reads_and_flushes_tail() {
+        let payload: Vec<u8> = (0..1000)
+            .map(|i| u8::try_from((i * 17 + 3) & 0xff).expect("masked"))
+            .collect();
+        let expected_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+        let mut stream: BoxAsyncRead = Box::pin(FragmentedReader::new(
+            payload.clone(),
+            vec![7, 13, 1, 59, 101],
+        ));
+        let mut hasher = ContentHasher::new(HashAlgorithm::Blake3);
+        let mut sink = RecordingSink::new();
+
+        let written = write_stream_chunked(
+            &mut stream,
+            payload.len() as u64,
+            256,
+            Some(&mut hasher),
+            &rel("accum.bin"),
+            &mut sink,
+        )
+        .await
+        .expect("accumulated upload succeeds");
+
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(
+            sink.chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![256, 256, 256, 232]
+        );
+        assert_eq!(sink.flattened(), payload);
+        assert_eq!(hasher.finalize(), expected_hash);
+    }
+
+    #[tokio::test]
+    async fn write_stream_chunked_handles_exact_multiple_and_empty_eof() {
+        // Exact multiple of chunk_size (no trailing empty or tiny write).
+        let exact = vec![0xABu8; 512];
+        let mut stream: BoxAsyncRead =
+            Box::pin(FragmentedReader::new(exact.clone(), vec![100, 33]));
+        let mut sink = RecordingSink::new();
+        let written = write_stream_chunked(
+            &mut stream,
+            exact.len() as u64,
+            256,
+            None,
+            &rel("exact.bin"),
+            &mut sink,
+        )
+        .await
+        .expect("exact multiple upload succeeds");
+        assert_eq!(written, 512);
+        assert_eq!(
+            sink.chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![256, 256]
+        );
+
+        // Empty file (0 bytes) produces zero write_chunk calls.
+        let mut empty_stream: BoxAsyncRead = Box::pin(FragmentedReader::new(Vec::new(), vec![1]));
+        let mut empty_sink = RecordingSink::new();
+        let empty_written = write_stream_chunked(
+            &mut empty_stream,
+            0,
+            SMB_MAX_STREAM_CHUNK_SIZE,
+            None,
+            &rel("empty.bin"),
+            &mut empty_sink,
+        )
+        .await
+        .expect("empty upload succeeds");
+        assert_eq!(empty_written, 0);
+        assert_eq!(empty_sink.chunks, Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test]
+    async fn write_stream_chunked_rejects_overshoot_and_short_eof_and_read_write_errors() {
+        // 1. Tiny file overshoot is caught before issuing ANY write_chunk call.
+        let mut over_small: BoxAsyncRead =
+            Box::pin(FragmentedReader::new(vec![1u8; 15], vec![10, 5]));
+        let mut sink_small = RecordingSink::new();
+        let err = write_stream_chunked(
+            &mut over_small,
+            10,
+            SMB_MAX_STREAM_CHUNK_SIZE,
+            None,
+            &rel("over-small.bin"),
+            &mut sink_small,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StorageError::VerificationMismatch { .. }));
+        assert!(
+            sink_small.chunks.is_empty(),
+            "tiny overshoot must be rejected before issuing write_chunk"
+        );
+
+        // 2. Multi-chunk overshoot is caught immediately on the offending read.
+        let mut over_multi: BoxAsyncRead =
+            Box::pin(FragmentedReader::new(vec![2u8; 300], vec![128, 128, 44]));
+        let mut sink_multi = RecordingSink::new();
+        let err = write_stream_chunked(
+            &mut over_multi,
+            256,
+            128,
+            None,
+            &rel("over-multi.bin"),
+            &mut sink_multi,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StorageError::VerificationMismatch { .. }));
+        assert_eq!(
+            sink_multi.chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![128, 128]
+        );
+
+        // 3. Premature EOF (bytes_written < total_size) fails closed with VerificationMismatch.
+        let mut short_eof: BoxAsyncRead = Box::pin(FragmentedReader::new(vec![3u8; 100], vec![40]));
+        let mut sink_short = RecordingSink::new();
+        let err = write_stream_chunked(
+            &mut short_eof,
+            256,
+            128,
+            None,
+            &rel("short.bin"),
+            &mut sink_short,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StorageError::VerificationMismatch { .. }));
+
+        // 4. Mid-stream source read error propagates as Transient.
+        let mut failing_reader = FragmentedReader::new(vec![4u8; 512], vec![64]);
+        failing_reader.fail_after = Some(128);
+        let mut failing_stream: BoxAsyncRead = Box::pin(failing_reader);
+        let mut sink_read_err = RecordingSink::new();
+        let err = write_stream_chunked(
+            &mut failing_stream,
+            512,
+            256,
+            None,
+            &rel("read-err.bin"),
+            &mut sink_read_err,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StorageError::Transient(_)));
+
+        // 5. Sink write error propagates directly.
+        let mut ok_stream: BoxAsyncRead =
+            Box::pin(FragmentedReader::new(vec![5u8; 512], vec![128]));
+        let mut sink_write_err = RecordingSink::new();
+        sink_write_err.fail_on_call = Some(1);
+        let err = write_stream_chunked(
+            &mut ok_stream,
+            512,
+            256,
+            None,
+            &rel("write-err.bin"),
+            &mut sink_write_err,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StorageError::Transient(_)));
+        assert_eq!(sink_write_err.chunks.len(), 1);
+    }
+
+    #[test]
+    fn smb_reader_memory_budget_stays_strictly_within_spec_limit() {
+        const SPEC_WORKER_BUDGET_BYTES: usize = 10 * 1024 * 1024;
+        // Channel + active consumer buffer + in-progress producer read_at buffer.
+        const WORST_CASE_READ_BYTES: usize = (SMB_READER_CAPACITY + 2) * SMB_MAX_STREAM_CHUNK_SIZE;
+        const {
+            assert!(WORST_CASE_READ_BYTES <= 8 * 1024 * 1024);
+            assert!(WORST_CASE_READ_BYTES <= SPEC_WORKER_BUDGET_BYTES);
+        }
+        assert_eq!(WORST_CASE_READ_BYTES, 6 * 1024 * 1024);
     }
 }
