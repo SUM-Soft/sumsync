@@ -233,7 +233,7 @@ impl PhaseTracker {
                 // resumable adoption failing during journal preparation).
                 self.entered_execution = status == "completed" || status == "failed";
             }
-            ExecutionEvent::LeaseLost { .. } => {}
+            ExecutionEvent::LeaseLost { .. } | ExecutionEvent::CancellationDraining { .. } => {}
         }
     }
 }
@@ -670,5 +670,39 @@ mod tests {
         let timings = tracker.finish(instant_at(600));
         assert_eq!(timings.timings.plan_ms, Some(100));
         assert_eq!(timings.timings.execute_ms, None);
+    }
+
+    #[test]
+    fn cancellation_draining_does_not_affect_phase_timings_and_emits_stderr_line() {
+        let mut tracker = PhaseTracker::new(instant_at(0));
+        tracker.handle(
+            &ExecutionEvent::LockAcquired {
+                job_id: "job-1".to_owned(),
+                fencing_token: 1,
+            },
+            instant_at(100),
+        );
+        tracker.handle(&scan(Side::Left, 10), instant_at(200));
+        tracker.handle(&scan(Side::Right, 3), instant_at(300));
+        tracker.handle(
+            &ExecutionEvent::PlanReady {
+                actions: 10,
+                conflicts: 0,
+                issues: 0,
+                safety_violations: 0,
+            },
+            instant_at(400),
+        );
+        tracker.handle(&action_started(0, "a.bin"), instant_at(450));
+        let lines = tracker.handle(
+            &ExecutionEvent::CancellationDraining { in_flight: 3 },
+            instant_at(500),
+        );
+        assert_eq!(
+            lines,
+            vec!["[cancel] Waiting for 3 in-flight operation(s) to finish...".to_owned()]
+        );
+        let timings = tracker.finish(instant_at(600));
+        assert_eq!(timings.timings.execute_ms, Some(200));
     }
 }

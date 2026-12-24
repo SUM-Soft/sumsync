@@ -319,6 +319,9 @@ pub enum ExecutionEvent {
     SafetyBlocked {
         violations: Vec<SafetyViolation>,
     },
+    CancellationDraining {
+        in_flight: usize,
+    },
     RunFinished {
         run_id: String,
         status: String,

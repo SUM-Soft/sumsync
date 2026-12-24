@@ -1638,6 +1638,108 @@ impl StateStore {
         Ok(updated)
     }
 
+    /// Bulk-aborts remaining unstarted `'pending'` journal rows and inserts `'aborted'` rows for
+    /// deferred resumable candidates in **one atomic fenced SQLite transaction**
+    /// (`docs/specs/state.md` §7.4, Invariant I12).
+    ///
+    /// - Verifies `(job_id, owner_id, fencing_token)` and that `run_id` is still active and owned
+    ///   by `lease` exactly once inside `BEGIN IMMEDIATE` (returning [`StateError::LeaseLost`]
+    ///   without mutating SQLite if superseded).
+    /// - When `op_ids` is `None`, updates **all** remaining `'pending'` rows in `run_id` owned by
+    ///   `lease.fencing_token` to `'aborted'` in a single SQL statement.
+    /// - When `op_ids` is `Some(ids)`, updates only matching `'pending'` rows in `run_id` owned by
+    ///   `lease.fencing_token` using one cached prepared statement inside the same transaction.
+    /// - Clears `upload_session_url_enc = NULL` and `session_expires_ms = NULL` on aborted rows,
+    ///   preserving all prior-lease `'resumable'` rows and already started/terminal rows untouched
+    ///   (Invariant **I4d**).
+    /// - Inserts each entry in `deferred_aborted_entries` (requiring `entry.run_id == run_id`,
+    ///   `entry.status == JournalStatus::Aborted`, and `upload_session_url_enc == None`) via one
+    ///   cached prepared statement in the same transaction.
+    /// - Returns the total number of `'pending'` rows updated plus deferred rows inserted.
+    pub fn bulk_abort_unstarted_ops(
+        &mut self,
+        lease: &JobLease,
+        run_id: &str,
+        op_ids: Option<&[String]>,
+        deferred_aborted_entries: &[NewJournalEntry],
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<usize, StateError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_lease_tx(&tx, lease)?;
+        ensure_active_run_for_lease_tx(&tx, run_id, lease)?;
+
+        let mut affected = match op_ids {
+            None => tx.execute(
+                "UPDATE transfer_journal
+                 SET status = 'aborted',
+                     upload_session_url_enc = NULL,
+                     session_expires_ms = NULL,
+                     last_error = ?3,
+                     updated_at_ms = ?4
+                 WHERE run_id = ?1
+                   AND job_id = ?2
+                   AND fencing_token = ?5
+                   AND status = 'pending'",
+                params![run_id, lease.job_id, reason, now_ms, lease.fencing_token],
+            )?,
+            Some(ids) => {
+                let mut count = 0usize;
+                if !ids.is_empty() {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE transfer_journal
+                         SET status = 'aborted',
+                             upload_session_url_enc = NULL,
+                             session_expires_ms = NULL,
+                             last_error = ?4,
+                             updated_at_ms = ?5
+                         WHERE run_id = ?1
+                           AND job_id = ?2
+                           AND op_id = ?3
+                           AND fencing_token = ?6
+                           AND status = 'pending'",
+                    )?;
+                    for op_id in ids {
+                        count += stmt.execute(params![
+                            run_id,
+                            lease.job_id,
+                            op_id,
+                            reason,
+                            now_ms,
+                            lease.fencing_token,
+                        ])?;
+                    }
+                }
+                count
+            }
+        };
+
+        if !deferred_aborted_entries.is_empty() {
+            let mut stmt = tx.prepare_cached(INSERT_JOURNAL_SQL)?;
+            for entry in deferred_aborted_entries {
+                if entry.run_id != run_id {
+                    return Err(StateError::InvalidArgument(format!(
+                        "deferred aborted journal entry `{}` run_id (`{}`) does not match target run_id (`{run_id}`)",
+                        entry.op_id, entry.run_id
+                    )));
+                }
+                if entry.status != JournalStatus::Aborted {
+                    return Err(StateError::InvalidArgument(format!(
+                        "deferred aborted journal entry `{}` must have status Aborted, got {:?}",
+                        entry.op_id, entry.status
+                    )));
+                }
+                insert_journal_entry_with_stmt(&mut stmt, lease, entry)?;
+                affected += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(affected)
+    }
+
     /// Atomically marks a journal operation `Done` or `Reconciled` (clearing any encrypted upload
     /// session URL) and applies `baseline_mutations` in the **same fenced SQLite transaction**.
     ///
@@ -2540,8 +2642,33 @@ fn validate_new_journal_entry(entry: &NewJournalEntry) -> Result<(), StateError>
     Ok(())
 }
 
+const INSERT_JOURNAL_SQL: &str = "INSERT INTO transfer_journal (
+    run_id, job_id, op_index, op_id, action_group_id, resumed_from_op_id,
+    fencing_token, rel_path, action_json, status,
+    source_pre_state_json, target_pre_state_json,
+    expected_size, expected_hash_alg, expected_hash_value,
+    upload_session_url_enc, session_expires_ms,
+    bytes_transferred, total_bytes, last_error, updated_at_ms
+ ) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6,
+    ?7, ?8, ?9, ?10,
+    ?11, ?12,
+    ?13, ?14, ?15,
+    ?16, ?17,
+    ?18, ?19, ?20, ?21
+ )";
+
 fn insert_journal_entry_tx(
     tx: &Transaction<'_>,
+    lease: &JobLease,
+    entry: &NewJournalEntry,
+) -> Result<(), StateError> {
+    let mut stmt = tx.prepare_cached(INSERT_JOURNAL_SQL)?;
+    insert_journal_entry_with_stmt(&mut stmt, lease, entry)
+}
+
+fn insert_journal_entry_with_stmt(
+    stmt: &mut rusqlite::CachedStatement<'_>,
     lease: &JobLease,
     entry: &NewJournalEntry,
 ) -> Result<(), StateError> {
@@ -2571,46 +2698,29 @@ fn insert_journal_entry_tx(
         None => (None, None),
     };
 
-    tx.execute(
-        "INSERT INTO transfer_journal (
-            run_id, job_id, op_index, op_id, action_group_id, resumed_from_op_id,
-            fencing_token, rel_path, action_json, status,
-            source_pre_state_json, target_pre_state_json,
-            expected_size, expected_hash_alg, expected_hash_value,
-            upload_session_url_enc, session_expires_ms,
-            bytes_transferred, total_bytes, last_error, updated_at_ms
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9, ?10,
-            ?11, ?12,
-            ?13, ?14, ?15,
-            ?16, ?17,
-            ?18, ?19, ?20, ?21
-         )",
-        params![
-            entry.run_id,
-            lease.job_id,
-            op_index_i64,
-            entry.op_id,
-            entry.action_group_id,
-            entry.resumed_from_op_id,
-            lease.fencing_token,
-            entry.rel_path.as_str(),
-            action_json,
-            journal_status_to_str(entry.status),
-            source_pre_state_json,
-            target_pre_state_json,
-            expected_size_i64,
-            expected_hash_alg,
-            expected_hash_value,
-            entry.upload_session_url_enc.as_deref(),
-            entry.session_expires_ms,
-            bytes_transferred_i64,
-            total_bytes_i64,
-            entry.last_error,
-            entry.updated_at_ms,
-        ],
-    )?;
+    stmt.execute(params![
+        entry.run_id,
+        lease.job_id,
+        op_index_i64,
+        entry.op_id,
+        entry.action_group_id,
+        entry.resumed_from_op_id,
+        lease.fencing_token,
+        entry.rel_path.as_str(),
+        action_json,
+        journal_status_to_str(entry.status),
+        source_pre_state_json,
+        target_pre_state_json,
+        expected_size_i64,
+        expected_hash_alg,
+        expected_hash_value,
+        entry.upload_session_url_enc.as_deref(),
+        entry.session_expires_ms,
+        bytes_transferred_i64,
+        total_bytes_i64,
+        entry.last_error,
+        entry.updated_at_ms,
+    ])?;
 
     Ok(())
 }

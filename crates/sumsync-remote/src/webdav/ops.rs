@@ -173,6 +173,50 @@ enum RawPropfindResult {
     },
 }
 
+async fn send_dav_request(
+    endpoint: &WebDavEndpoint,
+    req: reqwest::RequestBuilder,
+    op_label: &str,
+    is_root_op: bool,
+    cancellable: bool,
+) -> Result<reqwest::Response, StorageError> {
+    let map_cancel = |msg: &str| {
+        if is_root_op {
+            StorageError::RootUnavailable(msg.to_owned())
+        } else {
+            StorageError::Transient(msg.to_owned())
+        }
+    };
+    let effective_cancel = cancellable && !sumsync_storage::is_in_cleanup_scope();
+    if effective_cancel && endpoint.is_cancelled() {
+        return Err(map_cancel(&format!("WebDAV {op_label} cancelled")));
+    }
+    let send_res = if effective_cancel {
+        tokio::select! {
+            biased;
+            () = endpoint.wait_for_cancel() => {
+                return Err(map_cancel(&format!("WebDAV {op_label} cancelled in flight")));
+            }
+            res = req.send() => res,
+        }
+    } else {
+        req.send().await
+    };
+    send_res.map_err(|err| {
+        let msg = format_http_transport_error(
+            err,
+            op_label,
+            endpoint.connect_timeout,
+            endpoint.read_timeout,
+        );
+        if is_root_op {
+            StorageError::RootUnavailable(msg)
+        } else {
+            StorageError::Transient(msg)
+        }
+    })
+}
+
 async fn send_propfind_raw(
     endpoint: &WebDavEndpoint,
     wire_path: &str,
@@ -197,19 +241,8 @@ async fn send_propfind_raw(
         );
     }
 
-    let resp = req.send().await.map_err(|err| {
-        let msg = format_http_transport_error(
-            err,
-            &format!("PROPFIND '{wire_path}'"),
-            endpoint.connect_timeout,
-            endpoint.read_timeout,
-        );
-        if is_root_op {
-            StorageError::RootUnavailable(msg)
-        } else {
-            StorageError::Transient(msg)
-        }
-    })?;
+    let op_label = format!("PROPFIND '{wire_path}'");
+    let resp = send_dav_request(endpoint, req, &op_label, is_root_op, true).await?;
     let status = resp.status().as_u16();
     if matches!(status, 301 | 302 | 307 | 308) {
         return Ok(RawPropfindResult::Redirect);
@@ -231,7 +264,23 @@ async fn send_propfind_raw(
             "PROPFIND '{wire_path}' response exceeds {MAX_PROPFIND_XML_BYTES} bytes"
         )));
     }
-    let body = resp.bytes().await.map_err(|err| {
+    let body_res = if sumsync_storage::is_in_cleanup_scope() {
+        resp.bytes().await
+    } else {
+        tokio::select! {
+            biased;
+            () = endpoint.wait_for_cancel() => {
+                let msg = format!("WebDAV PROPFIND '{wire_path}' cancelled while reading body");
+                return Err(if is_root_op {
+                    StorageError::RootUnavailable(msg)
+                } else {
+                    StorageError::Transient(msg)
+                });
+            }
+            res = resp.bytes() => res,
+        }
+    };
+    let body = body_res.map_err(|err| {
         let msg = format_http_transport_error(
             err,
             &format!("reading PROPFIND '{wire_path}' body"),
@@ -406,14 +455,8 @@ async fn send_move_raw(
         req = req.header("If", if_hdr);
     }
 
-    let resp = req.send().await.map_err(|err| {
-        StorageError::Transient(format_http_transport_error(
-            err,
-            &format!("MOVE '{from_wire}' -> '{to_wire}'"),
-            endpoint.connect_timeout,
-            endpoint.read_timeout,
-        ))
-    })?;
+    let op_label = format!("MOVE '{from_wire}' -> '{to_wire}'");
+    let resp = send_dav_request(endpoint, req, &op_label, false, true).await?;
     Ok(MoveRawResponse {
         status: resp.status().as_u16(),
         retry_after_secs: retry_after_from_reqwest(&resp),
@@ -482,6 +525,11 @@ async fn stream_put_with_hash(
     }
 
     if total_size == 0 {
+        if endpoint.is_cancelled() {
+            return Err(StorageError::Transient(format!(
+                "WebDAV PUT '{wire_path}' cancelled"
+            )));
+        }
         let mut buf = [0u8; 1];
         let n = stream.read(&mut buf).await.map_err(|err| {
             StorageError::Transient(format!("error reading source stream: {err}"))
@@ -493,19 +541,23 @@ async fn stream_put_with_hash(
                 actual: format!(">0 bytes (read {n} bytes)"),
             });
         }
+        let has_hook = before_commit.is_some();
         let hook_hash = if let Some(hook) = before_commit {
             hook.run().await?
         } else {
             None
         };
-        let resp = req.body(Bytes::new()).send().await.map_err(|err| {
-            StorageError::Transient(format_http_transport_error(
-                err,
-                &format!("PUT '{wire_path}'"),
-                endpoint.connect_timeout,
-                endpoint.read_timeout,
-            ))
-        })?;
+        let op_label = format!("PUT '{wire_path}'");
+        // When `before_commit` ran and returned `Ok`, let the commit request finish without
+        // racing `cancel`; temp-file uploads (`before_commit == None`) stay cancellable.
+        let resp = send_dav_request(
+            endpoint,
+            req.body(Bytes::new()),
+            &op_label,
+            false,
+            !has_hook,
+        )
+        .await?;
         let status = resp.status().as_u16();
         check_dav_2xx_status(
             "PUT",
@@ -523,8 +575,19 @@ async fn stream_put_with_hash(
         return Ok((0, hasher.finalize(), hook_hash, etag));
     }
 
+    if endpoint.is_cancelled() {
+        return Err(StorageError::Transient(format!(
+            "WebDAV PUT '{wire_path}' cancelled"
+        )));
+    }
+
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(UPLOAD_QUEUE_CAPACITY);
     let path_clone = path_for_err.clone();
+    let cancel_watch = endpoint.cancel.clone();
+    let commit_started = Arc::new(AtomicBool::new(false));
+    let commit_started_pump = Arc::clone(&commit_started);
+    let commit_notify = Arc::new(tokio::sync::Notify::new());
+    let commit_notify_pump = Arc::clone(&commit_notify);
     let pump = tokio::spawn(async move {
         let mut hasher = ContentHasher::new(HashAlgorithm::Blake3);
         let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
@@ -533,6 +596,11 @@ async fn stream_put_with_hash(
         let mut sent_bytes: u64 = 0;
 
         loop {
+            if cancel_watch.as_ref().is_some_and(|rx| *rx.borrow()) {
+                let msg = format!("WebDAV PUT cancelled during stream read for '{path_clone}'");
+                let _ = tx.send(Err(io::Error::other(msg.clone()))).await;
+                return Err(StorageError::Transient(msg));
+            }
             let n = match stream.read(&mut buf).await {
                 Ok(n) => n,
                 Err(err) => {
@@ -582,7 +650,13 @@ async fn stream_put_with_hash(
         let stream_hash = hasher.finalize();
         let hook_hash = if let Some(hook) = before_commit {
             match hook.run().await {
-                Ok(h) => h,
+                Ok(h) => {
+                    // Mark commit started BEFORE releasing the final chunk so cancellation stops
+                    // aborting the in-flight commit once transmitted (I3/I4).
+                    commit_started_pump.store(true, Ordering::Release);
+                    commit_notify_pump.notify_waiters();
+                    h
+                }
                 Err(err) => {
                     // Abort the incomplete `Content-Length` PUT body before committing (**I12**).
                     let _ = tx.send(Err(io::Error::other(err.to_string()))).await;
@@ -610,7 +684,27 @@ async fn stream_put_with_hash(
         delivered_bytes: Arc::clone(&delivered_bytes),
         eof_delivered: Arc::clone(&eof_delivered),
     });
-    let send_res = req.body(body).send().await;
+    let send_fut = req.body(body).send();
+    tokio::pin!(send_fut);
+    let send_res = loop {
+        if commit_started.load(Ordering::Acquire) || sumsync_storage::is_in_cleanup_scope() {
+            break send_fut.await;
+        }
+        tokio::select! {
+            biased;
+            res = &mut send_fut => break res,
+            () = commit_notify.notified() => {}
+            () = endpoint.wait_for_cancel() => {
+                if commit_started.load(Ordering::Acquire) {
+                    continue;
+                }
+                pump.abort();
+                return Err(StorageError::Transient(format!(
+                    "WebDAV PUT '{wire_path}' cancelled in flight"
+                )));
+            }
+        }
+    };
 
     // Wait for pump task to finish so stream errors / hook rejections / byte mismatches surface.
     let pump_res = pump.await.map_err(|err| {
@@ -664,6 +758,7 @@ async fn stream_put_with_hash(
 /// in-loop `bytes_written > total_size` guard (used ONLY for small non-atomic `PUT`s so
 /// `before_commit` executes strictly before touching the target, **I12**).
 async fn read_bounded_with_hash(
+    endpoint: &WebDavEndpoint,
     mut stream: BoxAsyncRead,
     path: &RelPath,
     total_size: u64,
@@ -680,6 +775,11 @@ async fn read_bounded_with_hash(
     let mut bytes_written: u64 = 0;
 
     loop {
+        if endpoint.is_cancelled() {
+            return Err(StorageError::Transient(format!(
+                "WebDAV upload cancelled while reading '{path}'"
+            )));
+        }
         let n = stream.read(&mut buf).await.map_err(|err| {
             StorageError::Transient(format!("error reading source stream: {err}"))
         })?;
@@ -738,14 +838,8 @@ async fn send_put_bytes(
         req = req.header(reqwest::header::IF_NONE_MATCH, inm);
     }
 
-    let resp = req.body(payload).send().await.map_err(|err| {
-        StorageError::Transient(format_http_transport_error(
-            err,
-            &format!("PUT '{wire_path}'"),
-            endpoint.connect_timeout,
-            endpoint.read_timeout,
-        ))
-    })?;
+    let op_label = format!("PUT '{wire_path}'");
+    let resp = send_dav_request(endpoint, req.body(payload), &op_label, false, true).await?;
     let status = resp.status().as_u16();
     check_dav_2xx_status(
         "PUT",
@@ -770,6 +864,7 @@ async fn send_delete_raw(
     endpoint: &WebDavEndpoint,
     wire_path: &str,
     if_match: Option<&str>,
+    cancellable: bool,
 ) -> Result<DeleteRawResponse, StorageError> {
     let client = endpoint.stream_client().await?;
     let auth = endpoint.basic_auth_header().await?;
@@ -784,14 +879,8 @@ async fn send_delete_raw(
     if let Some(etag) = if_match {
         req = req.header(reqwest::header::IF_MATCH, etag);
     }
-    let resp = req.send().await.map_err(|err| {
-        StorageError::Transient(format_http_transport_error(
-            err,
-            &format!("DELETE '{wire_path}'"),
-            endpoint.connect_timeout,
-            endpoint.read_timeout,
-        ))
-    })?;
+    let op_label = format!("DELETE '{wire_path}'");
+    let resp = send_dav_request(endpoint, req, &op_label, false, cancellable).await?;
     Ok(DeleteRawResponse {
         status: resp.status().as_u16(),
         retry_after_secs: retry_after_from_reqwest(&resp),
@@ -834,8 +923,8 @@ async fn probe_atomic_move_overwrite(endpoint: &WebDavEndpoint, op: &Operator) -
         run_atomic_move_probe(endpoint, op, &src, &dst, &src_wire, &dst_wire, &bogus_etag).await;
 
     // Guaranteed cleanup regardless of probe outcome.
-    let _ = send_delete_raw(endpoint, &src_wire, None).await;
-    let _ = send_delete_raw(endpoint, &dst_wire, None).await;
+    let _ = send_delete_raw(endpoint, &src_wire, None, false).await;
+    let _ = send_delete_raw(endpoint, &dst_wire, None, false).await;
     verified
 }
 
@@ -1289,7 +1378,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 Err(err) => {
                     // Do not unlink a pre-existing temp file rejected by `If-None-Match: *` (412).
                     if !matches!(err, StorageError::PreconditionFailed { .. }) {
-                        let _ = send_delete_raw(self, &temp_wire, None).await;
+                        let _ = send_delete_raw(self, &temp_wire, None, false).await;
                     }
                     return Err(err);
                 }
@@ -1299,7 +1388,7 @@ impl StorageEndpoint for WebDavEndpoint {
             let source_hash = match before_commit.run().await {
                 Ok(h) => h.unwrap_or_else(|| stream_hash.clone()),
                 Err(err) => {
-                    let _ = send_delete_raw(self, &temp_wire, None).await;
+                    let _ = send_delete_raw(self, &temp_wire, None, false).await;
                     return Err(err);
                 }
             };
@@ -1309,7 +1398,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 match readback {
                     Ok(actual_hash) if actual_hash == source_hash => {}
                     Ok(actual_hash) => {
-                        let _ = send_delete_raw(self, &temp_wire, None).await;
+                        let _ = send_delete_raw(self, &temp_wire, None, false).await;
                         return Err(StorageError::VerificationMismatch {
                             path: path.clone(),
                             expected: source_hash.value,
@@ -1317,7 +1406,7 @@ impl StorageEndpoint for WebDavEndpoint {
                         });
                     }
                     Err(err) => {
-                        let _ = send_delete_raw(self, &temp_wire, None).await;
+                        let _ = send_delete_raw(self, &temp_wire, None, false).await;
                         return Err(err);
                     }
                 }
@@ -1342,7 +1431,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 }
                 .await;
                 if let Err(err) = final_check {
-                    let _ = send_delete_raw(self, &temp_wire, None).await;
+                    let _ = send_delete_raw(self, &temp_wire, None, false).await;
                     return Err(err);
                 }
             }
@@ -1358,7 +1447,7 @@ impl StorageEndpoint for WebDavEndpoint {
             {
                 Ok(mv) => mv,
                 Err(err) => {
-                    let _ = send_delete_raw(self, &temp_wire, None).await;
+                    let _ = send_delete_raw(self, &temp_wire, None, false).await;
                     return Err(err);
                 }
             };
@@ -1369,7 +1458,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 Some(path),
                 mv.retry_after_secs,
             ) {
-                let _ = send_delete_raw(self, &temp_wire, None).await;
+                let _ = send_delete_raw(self, &temp_wire, None, false).await;
                 return Err(err);
             }
             (bytes_written, stream_hash)
@@ -1382,38 +1471,45 @@ impl StorageEndpoint for WebDavEndpoint {
                 target_strong_etag.as_deref()
             };
 
-            let (bytes_written, stream_hash, source_hash) = if total_size
-                <= WEBDAV_STREAM_BUFFER_BYTES as u64
-            {
-                // Small non-atomic writes (`<= 8 MiB`): buffer bounded payload so
-                // `before_commit` runs strictly BEFORE sending PUT (**I12**).
-                let (payload, stream_hash) =
-                    read_bounded_with_hash(stream, path, total_size).await?;
-                let bytes_written = payload.len() as u64;
-                let source_hash = before_commit
-                    .run()
-                    .await?
-                    .unwrap_or_else(|| stream_hash.clone());
-                send_put_bytes(self, &target_wire, path, payload, if_match, if_none_match).await?;
-                (bytes_written, stream_hash, source_hash)
-            } else {
-                // Large non-atomic writes (`> 8 MiB`): stream directly in bounded `64 KiB`
-                // chunks (`<= 256 KiB` in flight) while withholding the final chunk until
-                // `before_commit` succeeds (**SPEC §13**, **I12**).
-                let (bytes_written, stream_hash, hook_hash, _etag) = stream_put_with_hash(
-                    self,
-                    &target_wire,
-                    path,
-                    total_size,
-                    stream,
-                    if_match,
-                    if_none_match,
-                    Some(before_commit),
-                )
-                .await?;
-                let source_hash = hook_hash.unwrap_or_else(|| stream_hash.clone());
-                (bytes_written, stream_hash, source_hash)
-            };
+            let (bytes_written, stream_hash, source_hash) =
+                if total_size <= WEBDAV_STREAM_BUFFER_BYTES as u64 {
+                    // Small non-atomic writes (`<= 8 MiB`): buffer bounded payload so
+                    // `before_commit` runs strictly BEFORE sending PUT (**I12**).
+                    let (payload, stream_hash) =
+                        read_bounded_with_hash(self, stream, path, total_size).await?;
+                    let bytes_written = payload.len() as u64;
+                    let source_hash = before_commit
+                        .run()
+                        .await?
+                        .unwrap_or_else(|| stream_hash.clone());
+                    sumsync_storage::with_uncancellable_cleanup(send_put_bytes(
+                        self,
+                        &target_wire,
+                        path,
+                        payload,
+                        if_match,
+                        if_none_match,
+                    ))
+                    .await?;
+                    (bytes_written, stream_hash, source_hash)
+                } else {
+                    // Large non-atomic writes (`> 8 MiB`): stream directly in bounded `64 KiB`
+                    // chunks (`<= 256 KiB` in flight) while withholding the final chunk until
+                    // `before_commit` succeeds (**SPEC §13**, **I12**).
+                    let (bytes_written, stream_hash, hook_hash, _etag) = stream_put_with_hash(
+                        self,
+                        &target_wire,
+                        path,
+                        total_size,
+                        stream,
+                        if_match,
+                        if_none_match,
+                        Some(before_commit),
+                    )
+                    .await?;
+                    let source_hash = hook_hash.unwrap_or_else(|| stream_hash.clone());
+                    (bytes_written, stream_hash, source_hash)
+                };
 
             if verify == VerifyPolicy::VerifyReadBack {
                 let actual_hash = self.compute_hash(path, source_hash.alg).await?;
@@ -1606,7 +1702,7 @@ impl StorageEndpoint for WebDavEndpoint {
             strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()))
         };
 
-        let del = send_delete_raw(self, &delete_wire, if_match.as_deref()).await?;
+        let del = send_delete_raw(self, &delete_wire, if_match.as_deref(), true).await?;
         if del.status == 404 || (200..300).contains(&del.status) {
             self.forget_raw_rel(path);
             Ok(())
@@ -1633,7 +1729,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 continue;
             };
             if is_matching_temp_file(&name, &self.job8, op_id_filter)
-                && let Ok(del) = send_delete_raw(self, &name, None).await
+                && let Ok(del) = send_delete_raw(self, &name, None, false).await
                 && (200..300).contains(&del.status)
             {
                 removed += 1;

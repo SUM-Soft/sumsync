@@ -131,6 +131,7 @@ pub struct SmbEndpoint {
     pub(crate) max_concurrency: usize,
     pub(crate) force_non_atomic: bool,
     pub(crate) retry_policy: RetryPolicy,
+    pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) factory: Arc<dyn SmbSessionFactory>,
     pub(crate) session: tokio::sync::Mutex<Option<Arc<dyn SmbSessionOps>>>,
     pub(crate) state: Arc<RwLock<RuntimeState>>,
@@ -206,6 +207,7 @@ impl SmbEndpoint {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             force_non_atomic: false,
             retry_policy,
+            cancel: None,
             factory,
             session: tokio::sync::Mutex::new(None),
             state: Arc::new(RwLock::new(RuntimeState {
@@ -252,6 +254,14 @@ impl SmbEndpoint {
     #[must_use]
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry_policy = policy;
+        self
+    }
+
+    /// Attaches a cooperative cancel signal (`true` when cancelled) so `TargetLocked` retry
+    /// backoff sleeps stop promptly on shutdown.
+    #[must_use]
+    pub fn with_cancel_signal(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -469,6 +479,11 @@ impl SmbEndpoint {
 
     /// Executes an SMB operation with bounded retry backoff on [`StorageError::TargetLocked`]
     /// (`STATUS_SHARING_VIOLATION` / `STATUS_FILE_LOCK_CONFLICT` per §8.3.5 / §8.4.4).
+    ///
+    /// Never skips the initial `attempt == 0` call (preserving non-atomic `delete -> rename`
+    /// commits and post-cancel victim restore / swap rollback per **I2/I3**). Only checks/races
+    /// the cooperative cancel signal after a `TargetLocked` error before/during retry backoff
+    /// sleep (and skips cancellation inside [`sumsync_storage::with_uncancellable_cleanup`]).
     pub(crate) async fn with_lock_retry<T, F, Fut>(&self, mut op: F) -> Result<T, StorageError>
     where
         F: FnMut() -> Fut,
@@ -482,10 +497,37 @@ impl SmbEndpoint {
                     if !self.retry_policy.should_retry(attempt, true) {
                         return Err(err);
                     }
+                    let cancellable = !sumsync_storage::is_in_cleanup_scope();
+                    if cancellable && self.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return Err(StorageError::Transient(
+                            "SMB operation cancelled during lock retry backoff".to_owned(),
+                        ));
+                    }
                     let delay = self.retry_policy.backoff_delay(attempt);
                     attempt = attempt.saturating_add(1);
                     if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
+                        if cancellable && let Some(ref cancel) = self.cancel {
+                            let mut rx = cancel.clone();
+                            let cancelled = tokio::select! {
+                                biased;
+                                () = async {
+                                    while !*rx.borrow_and_update() {
+                                        if rx.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                            return;
+                                        }
+                                    }
+                                } => true,
+                                () = tokio::time::sleep(delay) => false,
+                            };
+                            if cancelled {
+                                return Err(StorageError::Transient(
+                                    "SMB operation cancelled during lock retry backoff".to_owned(),
+                                ));
+                            }
+                        } else {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                 }
                 Err(err) => return Err(err),
@@ -908,5 +950,65 @@ mod tests {
             SmbEndpoint::new("nas", bad),
             Err(StorageError::Permanent(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn with_lock_retry_stops_promptly_on_cancel_signal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let cfg = SmbEndpointConfig {
+            profile_name: "nas".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 445,
+            share: "backup".to_owned(),
+            domain: None,
+            username: "alice".to_owned(),
+            base_path: None,
+            root_path: None,
+            require_encryption: false,
+            require_signing: true,
+            secret_store: Arc::new(sumsync_storage::MemorySecretStore::new()),
+        };
+        let ep = SmbEndpoint::new("nas", cfg)
+            .unwrap()
+            .with_retry_policy(RetryPolicy {
+                max_retries: 5,
+                base_delay: Duration::from_secs(30),
+                max_delay: Duration::from_secs(60),
+                ..RetryPolicy::bounded_defaults()
+            })
+            .with_cancel_signal(rx);
+
+        // Even when cancel is ALREADY fired, attempt == 0 MUST run (preserving non-atomic
+        // delete -> rename commits and post-cancel victim restore / swap rollback per I2/I3).
+        let _ = tx.send(true);
+        let calls = AtomicUsize::new(0);
+        let ok_res = ep
+            .with_lock_retry(|| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                async { Ok::<u32, StorageError>(42) }
+            })
+            .await;
+        assert_eq!(ok_res.unwrap(), 42);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // After a TargetLocked error on attempt == 0, cancel stops the 30s backoff promptly.
+        let started = std::time::Instant::now();
+        let err = ep
+            .with_lock_retry(|| async {
+                Err::<(), _>(StorageError::TargetLocked(
+                    RelPath::new("locked.bin").unwrap(),
+                ))
+            })
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, StorageError::Transient(_)));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "SMB lock retry sleep did not cancel promptly: {elapsed:?}"
+        );
     }
 }

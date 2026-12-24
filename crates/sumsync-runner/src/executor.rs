@@ -898,6 +898,7 @@ pub(crate) async fn execute_plan_under_lease(
         session_protector: options.session_protector.clone(),
         restored_non_mtime_ops: Arc::new(Mutex::new(HashSet::new())),
         unrestored_victim_ops: Arc::new(Mutex::new(HashSet::new())),
+        commit_uncertain_ops: Arc::new(Mutex::new(HashSet::new())),
     });
 
     let mut ctx = ExecutionContext {
@@ -942,11 +943,44 @@ pub(crate) async fn execute_plan_under_lease(
     // operations within concurrent-safe stages up to `options.max_concurrency` (`docs/specs/runner.md` §8.5).
     let mut executed_op_indices: HashSet<usize> = HashSet::new();
     let mut cancelled = options.cancel.is_cancelled();
-    let batches = partition_planned_ops(planned_ops);
-    for batch in batches {
+    let mut deferred_to_abort: Vec<PlannedOp> = Vec::new();
+    let mut batches = partition_planned_ops(planned_ops).into_iter();
+    while let Some(batch) = batches.next() {
+        if cancelled {
+            collect_unstarted_deferred_from_batch(
+                batch,
+                &mut deferred_resumable_ops,
+                &mut deferred_to_abort,
+            );
+            for remaining in batches {
+                collect_unstarted_deferred_from_batch(
+                    remaining,
+                    &mut deferred_resumable_ops,
+                    &mut deferred_to_abort,
+                );
+            }
+            ctx.bulk_abort_remaining_cancelled_ops(deferred_to_abort)?;
+            break;
+        }
         match batch {
             ExecBatch::Sequential(op) => {
                 let (op_index, op_id, action) = *op;
+                if options.cancel.is_cancelled() {
+                    ctx.verify_lease_held()?;
+                    cancelled = true;
+                    if deferred_resumable_ops.remove(&op_id) {
+                        deferred_to_abort.push((op_index, op_id, action));
+                    }
+                    for remaining in batches {
+                        collect_unstarted_deferred_from_batch(
+                            remaining,
+                            &mut deferred_resumable_ops,
+                            &mut deferred_to_abort,
+                        );
+                    }
+                    ctx.bulk_abort_remaining_cancelled_ops(deferred_to_abort)?;
+                    break;
+                }
                 ctx.execute_sequential_op(
                     op_index,
                     op_id,
@@ -956,10 +990,35 @@ pub(crate) async fn execute_plan_under_lease(
                     &mut cancelled,
                 )
                 .await?;
+                if cancelled {
+                    for remaining in batches {
+                        collect_unstarted_deferred_from_batch(
+                            remaining,
+                            &mut deferred_resumable_ops,
+                            &mut deferred_to_abort,
+                        );
+                    }
+                    ctx.bulk_abort_remaining_cancelled_ops(deferred_to_abort)?;
+                    break;
+                }
             }
             ExecBatch::Concurrent { kind, ops } => {
-                if options.max_concurrency <= 1 || ops.len() <= 1 || cancelled {
-                    for (op_index, op_id, action) in ops {
+                if options.max_concurrency <= 1 || ops.len() <= 1 {
+                    let mut ops_iter = ops.into_iter();
+                    while let Some((op_index, op_id, action)) = ops_iter.next() {
+                        if options.cancel.is_cancelled() {
+                            ctx.verify_lease_held()?;
+                            cancelled = true;
+                            if deferred_resumable_ops.remove(&op_id) {
+                                deferred_to_abort.push((op_index, op_id, action));
+                            }
+                            for rem in ops_iter {
+                                if deferred_resumable_ops.remove(&rem.1) {
+                                    deferred_to_abort.push(rem);
+                                }
+                            }
+                            break;
+                        }
                         ctx.execute_sequential_op(
                             op_index,
                             op_id,
@@ -969,16 +1028,47 @@ pub(crate) async fn execute_plan_under_lease(
                             &mut cancelled,
                         )
                         .await?;
+                        if cancelled {
+                            for rem in ops_iter {
+                                if deferred_resumable_ops.remove(&rem.1) {
+                                    deferred_to_abort.push(rem);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if cancelled {
+                        for remaining in batches {
+                            collect_unstarted_deferred_from_batch(
+                                remaining,
+                                &mut deferred_resumable_ops,
+                                &mut deferred_to_abort,
+                            );
+                        }
+                        ctx.bulk_abort_remaining_cancelled_ops(deferred_to_abort)?;
+                        break;
                     }
                 } else {
                     ctx.execute_concurrent_batch(
                         kind,
                         ops,
                         &mut deferred_resumable_ops,
+                        &mut deferred_to_abort,
                         &mut executed_op_indices,
                         &mut cancelled,
                     )
                     .await?;
+                    if cancelled {
+                        for remaining in batches {
+                            collect_unstarted_deferred_from_batch(
+                                remaining,
+                                &mut deferred_resumable_ops,
+                                &mut deferred_to_abort,
+                            );
+                        }
+                        ctx.bulk_abort_remaining_cancelled_ops(deferred_to_abort)?;
+                        break;
+                    }
                 }
             }
         }
@@ -1397,6 +1487,27 @@ fn partition_planned_ops(planned_ops: Vec<PlannedOp>) -> Vec<ExecBatch> {
     batches
 }
 
+fn collect_unstarted_deferred_from_batch(
+    batch: ExecBatch,
+    deferred_resumable_ops: &mut HashSet<String>,
+    deferred_to_abort: &mut Vec<PlannedOp>,
+) {
+    match batch {
+        ExecBatch::Sequential(op) => {
+            if deferred_resumable_ops.remove(&op.1) {
+                deferred_to_abort.push(*op);
+            }
+        }
+        ExecBatch::Concurrent { ops, .. } => {
+            for op in ops {
+                if deferred_resumable_ops.remove(&op.1) {
+                    deferred_to_abort.push(op);
+                }
+            }
+        }
+    }
+}
+
 /// Immutable, `Send + Sync + 'static` environment shared across concurrent worker tasks.
 struct WorkerEnv {
     store: Arc<Mutex<StateStore>>,
@@ -1425,6 +1536,10 @@ struct WorkerEnv {
     /// restoring it), forcing `JournalStatus::ReconcileRequired` so Startup Reconciliation
     /// Case B restores the victim instead of leaving a vacant target (issue #131, I2/I3).
     unrestored_victim_ops: Arc<Mutex<HashSet<String>>>,
+    /// Tracks `op_id`s where `before_commit` already returned `Ok` (meaning target commit may
+    /// have reached the endpoint) before `write_stream` failed under cancellation, forcing
+    /// `JournalStatus::ReconcileRequired` instead of `Aborted`/`Resumable` (I3/I4).
+    commit_uncertain_ops: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Self-contained per-operation inputs prepared synchronously on the coordinator before spawning.
@@ -1546,6 +1661,13 @@ impl WorkerEnv {
         .await
     }
 
+    /// Attempts to remove or roll back an unverified committed target after a verification failure
+    /// or cancellation during post-commit `VerifyReadBack`.
+    ///
+    /// Returns `true` only when the target was confirmed restored to its pre-operation state
+    /// (deleted when previously absent, or versioned victim confirmed restored). Returns `false`
+    /// when lease was lost, deletion failed, victim restore failed, or this was an unversioned
+    /// overwrite (`target_existed_before && versioned_victim.is_none()`).
     #[allow(clippy::too_many_arguments)]
     async fn cleanup_unverified_target(
         &self,
@@ -1556,22 +1678,23 @@ impl WorkerEnv {
         written_entry: &FileEntry,
         target_existed_before: bool,
         versioned_victim: Option<&RelPath>,
-    ) {
+    ) -> bool {
         if self.verify_lease_held().is_err() {
             debug!(
                 path = %path,
                 "skipping unverified target cleanup after lease loss (Invariant I12)"
             );
-            return;
+            return false;
         }
         // Only remove the unverified file if either the target slot was vacant before this copy
         // or we have a versioned backup to restore into its place.
         if !target_existed_before || versioned_victim.is_some() {
             let expected_written = ExpectedEntryState::from_entry(written_entry);
-            if let Err(err) = target_ep
-                .delete_entry_if_unchanged(path, &expected_written)
-                .await
-            {
+            let del_res = sumsync_storage::with_uncancellable_cleanup(
+                target_ep.delete_entry_if_unchanged(path, &expected_written),
+            )
+            .await;
+            if let Err(err) = del_res {
                 debug!(
                     path = %path,
                     error = %err,
@@ -1583,14 +1706,16 @@ impl WorkerEnv {
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(op_id.to_owned());
                 }
-                return;
+                return false;
             }
             if versioned_victim.is_some() {
-                let _ = self
+                return self
                     .best_effort_restore_victim(op_id, side, target_ep, versioned_victim, path)
                     .await;
             }
+            return true;
         }
+        false
     }
 
     /// Attempts to restore a versioned victim back to `original_path` after an aborted/failed op.
@@ -1618,7 +1743,8 @@ impl WorkerEnv {
             );
             return false;
         }
-        match target_ep.stat(vpath).await {
+        let stat_res = sumsync_storage::with_uncancellable_cleanup(target_ep.stat(vpath)).await;
+        match stat_res {
             Ok(Some(v_entry)) => {
                 // Re-verify lease after async stat and strictly before endpoint mutation (I12).
                 if self.verify_lease_held().is_err() {
@@ -1630,15 +1756,15 @@ impl WorkerEnv {
                     return false;
                 }
                 let expected_src = ExpectedEntryState::from_entry(&v_entry);
-                match target_ep
-                    .move_entry_if_unchanged(
+                let move_res =
+                    sumsync_storage::with_uncancellable_cleanup(target_ep.move_entry_if_unchanged(
                         vpath,
                         original_path,
                         &expected_src,
                         &ExpectedEntryState::absent(),
-                    )
-                    .await
-                {
+                    ))
+                    .await;
+                match move_res {
                     Ok(_) => {
                         // Per Invariant I4a, incomplete transfers MUST NEVER mutate `baseline_entries`.
                         // On `!preserves_mtime` endpoints, record this `op_id` so the coordinator
@@ -2390,6 +2516,7 @@ impl WorkerEnv {
         // Build PreCommitHook source stability, lease fencing, and dual-write pre-commit
         // `expected_hash` persistence guard (§7.4, §8.2, I3 & I12).
         let source_mutated = Arc::new(AtomicBool::new(false));
+        let commit_started = Arc::new(AtomicBool::new(false));
         let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
         let before_commit = {
             let src_ep = Arc::clone(&source_ep);
@@ -2397,6 +2524,7 @@ impl WorkerEnv {
             let src_pre = source_pre.clone();
             let st = Arc::clone(&stream_state);
             let mutated_flag = Arc::clone(&source_mutated);
+            let commit_started_hook = Arc::clone(&commit_started);
             let hash_out = Arc::clone(&source_hash_cell);
             let cancel_tok = self.cancel.clone();
             let lease_store = Arc::clone(&self.store);
@@ -2486,6 +2614,10 @@ impl WorkerEnv {
                     let mut guard = hash_out.lock().unwrap_or_else(PoisonError::into_inner);
                     (*guard).clone_from(&computed);
                 }
+                // Record that `before_commit` approved target commit so any subsequent failure
+                // under cancellation transitions the journal row to `ReconcileRequired` rather
+                // than `Aborted`/`Resumable` (Invariant I3/I4).
+                commit_started_hook.store(true, Ordering::Release);
                 Ok(computed)
             })
         };
@@ -2521,6 +2653,12 @@ impl WorkerEnv {
                 .await;
 
                 if self.cancel.is_cancelled() {
+                    if commit_started.load(Ordering::Acquire) {
+                        self.commit_uncertain_ops
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(op_id.to_owned());
+                    }
                     return Err(RunnerError::Cancelled);
                 }
 
@@ -2624,17 +2762,24 @@ impl WorkerEnv {
                         }
                         Err(err) => {
                             self.verify_lease_held()?;
-                            self.cleanup_unverified_target(
-                                op_id,
-                                to,
-                                target_ep.as_ref(),
-                                path,
-                                &receipt.entry,
-                                refreshed_target.exists,
-                                versioned_victim.as_ref(),
-                            )
-                            .await;
+                            let cleaned_up = self
+                                .cleanup_unverified_target(
+                                    op_id,
+                                    to,
+                                    target_ep.as_ref(),
+                                    path,
+                                    &receipt.entry,
+                                    refreshed_target.exists,
+                                    versioned_victim.as_ref(),
+                                )
+                                .await;
                             if self.cancel.is_cancelled() {
+                                if !cleaned_up {
+                                    self.commit_uncertain_ops
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(op_id.to_owned());
+                                }
                                 return Err(RunnerError::Cancelled);
                             }
                             return Err(err);
@@ -3062,6 +3207,47 @@ impl ExecutionContext<'_> {
         });
     }
 
+    /// Aborts all remaining unstarted `'pending'` journal rows and inserts `'aborted'` rows for
+    /// deferred resumable candidates in **one atomic fenced SQLite transaction**
+    /// (`docs/specs/state.md` §7.4, Invariant I12).
+    fn bulk_abort_remaining_cancelled_ops(
+        &mut self,
+        deferred_ops: Vec<PlannedOp>,
+    ) -> Result<(), RunnerError> {
+        self.verify_lease_held()?;
+        let now_ms = self.now_ms();
+        let reason = "run cancelled before starting operation";
+        let deferred_entries: Vec<NewJournalEntry> = deferred_ops
+            .into_iter()
+            .map(|(op_index, op_id, action)| {
+                let mut entry = build_pending_journal_entry(
+                    self.run_id,
+                    op_index as u64,
+                    &op_id,
+                    &action,
+                    &self.left_snapshot,
+                    &self.right_snapshot,
+                    now_ms,
+                );
+                entry.status = JournalStatus::Aborted;
+                entry.last_error = Some(reason.to_owned());
+                entry
+            })
+            .collect();
+        let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .bulk_abort_unstarted_ops(
+                self.lease,
+                self.run_id,
+                None,
+                &deferred_entries,
+                reason,
+                now_ms,
+            )
+            .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
+        Ok(())
+    }
+
     fn abort_unstarted_op(
         &mut self,
         op_index: usize,
@@ -3330,6 +3516,11 @@ impl ExecutionContext<'_> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
+                self.env
+                    .commit_uncertain_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
                 return Err(err);
             }
             Err(RunnerError::Cancelled) => {
@@ -3352,12 +3543,32 @@ impl ExecutionContext<'_> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
-                let force_reconcile = needs_reconcile_after_restore || victim_unrestored;
+                let commit_uncertain = self
+                    .env
+                    .commit_uncertain_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
+                let force_reconcile =
+                    needs_reconcile_after_restore || victim_unrestored || commit_uncertain;
+                let reconcile_reason = if commit_uncertain {
+                    Some(
+                        "cancelled after target commit started; left reconcile_required for startup reconciliation",
+                    )
+                } else if victim_unrestored {
+                    Some(
+                        "cancelled after victim restore failed; left reconcile_required for startup reconciliation",
+                    )
+                } else if needs_reconcile_after_restore {
+                    Some("cancelled after restoring victim on !preserves_mtime endpoint")
+                } else {
+                    None
+                };
                 let preserved_resumable = finalize_cancelled_in_progress_op(
                     self.store,
                     self.lease_monitor,
                     op_id,
-                    force_reconcile,
+                    reconcile_reason,
                     now_ms,
                     &self.options.emitter,
                 )?;
@@ -3366,9 +3577,14 @@ impl ExecutionContext<'_> {
                     && let Action::Copy { to, .. } = action
                     && self.verify_lease_held().is_ok()
                 {
-                    let _ = self.endpoint(*to).cleanup_temp_files(Some(op_id)).await;
+                    let _ = sumsync_storage::with_uncancellable_cleanup(
+                        self.endpoint(*to).cleanup_temp_files(Some(op_id)),
+                    )
+                    .await;
                 }
-                let audit_msg = if victim_unrestored {
+                let audit_msg = if commit_uncertain {
+                    "cancelled after target commit started; left reconcile_required for startup reconciliation"
+                } else if victim_unrestored {
                     "cancelled after victim restore failed; left reconcile_required for startup reconciliation"
                 } else if needs_reconcile_after_restore {
                     "cancelled after restoring victim on !preserves_mtime endpoint; left reconcile_required for startup reconciliation"
@@ -3402,6 +3618,11 @@ impl ExecutionContext<'_> {
                 let victim_unrestored = self
                     .env
                     .unrestored_victim_ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(op_id);
+                self.env
+                    .commit_uncertain_ops
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(op_id);
@@ -3451,6 +3672,7 @@ impl ExecutionContext<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_sequential_op(
         &mut self,
         op_index: usize,
@@ -3499,52 +3721,67 @@ impl ExecutionContext<'_> {
         self.verify_lease_held()?;
 
         let step_now_ms = self.now_ms();
-        let action_result = if deferred_resumable_ops.remove(&op_id) {
-            let template = build_pending_journal_entry(
-                self.run_id,
-                op_index as u64,
-                &op_id,
-                &action,
-                &self.left_snapshot,
-                &self.right_snapshot,
-                step_now_ms,
-            );
-            match self
-                .env
-                .prepare_copy_with_optional_adoption(&op_id, &action, template, step_now_ms)
-                .await
-            {
-                Ok(adopted_resume_ctx) => {
-                    self.options.emitter.emit(ExecutionEvent::ActionStarted {
-                        op_index,
-                        op_id: op_id.clone(),
-                        path: action.primary_path().clone(),
-                    });
-                    self.execute_single_action(op_index, &op_id, &action, adopted_resume_ctx)
-                        .await
+        let action_result = {
+            let _draining_guard = if self.options.cancel.is_cancelled() {
+                None
+            } else {
+                let cancel_c = self.options.cancel.clone();
+                let emitter_c = self.options.emitter.clone();
+                let lease_mon_c = self.lease_monitor.clone();
+                Some(AbortOnDrop(tokio::spawn(async move {
+                    cancel_c.cancelled().await;
+                    if lease_mon_c.lost_lease().is_none() {
+                        emitter_c.emit(ExecutionEvent::CancellationDraining { in_flight: 1 });
+                    }
+                })))
+            };
+            if deferred_resumable_ops.remove(&op_id) {
+                let template = build_pending_journal_entry(
+                    self.run_id,
+                    op_index as u64,
+                    &op_id,
+                    &action,
+                    &self.left_snapshot,
+                    &self.right_snapshot,
+                    step_now_ms,
+                );
+                match self
+                    .env
+                    .prepare_copy_with_optional_adoption(&op_id, &action, template, step_now_ms)
+                    .await
+                {
+                    Ok(adopted_resume_ctx) => {
+                        self.options.emitter.emit(ExecutionEvent::ActionStarted {
+                            op_index,
+                            op_id: op_id.clone(),
+                            path: action.primary_path().clone(),
+                        });
+                        self.execute_single_action(op_index, &op_id, &action, adopted_resume_ctx)
+                            .await
+                    }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
-            }
-        } else {
-            match transition_journal(
-                self.store,
-                self.lease_monitor,
-                &op_id,
-                JournalStatus::InProgress,
-                None,
-                step_now_ms,
-                &self.options.emitter,
-            ) {
-                Ok(()) => {
-                    self.options.emitter.emit(ExecutionEvent::ActionStarted {
-                        op_index,
-                        op_id: op_id.clone(),
-                        path: action.primary_path().clone(),
-                    });
-                    self.execute_single_action(op_index, &op_id, &action, None)
-                        .await
+            } else {
+                match transition_journal(
+                    self.store,
+                    self.lease_monitor,
+                    &op_id,
+                    JournalStatus::InProgress,
+                    None,
+                    step_now_ms,
+                    &self.options.emitter,
+                ) {
+                    Ok(()) => {
+                        self.options.emitter.emit(ExecutionEvent::ActionStarted {
+                            op_index,
+                            op_id: op_id.clone(),
+                            path: action.primary_path().clone(),
+                        });
+                        self.execute_single_action(op_index, &op_id, &action, None)
+                            .await
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         };
 
@@ -3665,6 +3902,7 @@ impl ExecutionContext<'_> {
         kind: ConcurrentBatchKind,
         ops: Vec<PlannedOp>,
         deferred_resumable_ops: &mut HashSet<String>,
+        deferred_to_abort: &mut Vec<PlannedOp>,
         executed_op_indices: &mut HashSet<usize>,
         cancelled: &mut bool,
     ) -> Result<(), RunnerError> {
@@ -3723,6 +3961,7 @@ impl ExecutionContext<'_> {
         let mut active_paths: HashSet<(Side, String)> = HashSet::new();
         let mut active_groups: HashSet<String> = HashSet::new();
         let max_concurrency = self.options.max_concurrency;
+        let mut last_draining_reported: Option<usize> = None;
 
         while !join_set.is_empty() || (!*cancelled && !ready.is_empty()) {
             if let Some((job_id, fencing_token)) = self.lease_monitor.lost_lease() {
@@ -3847,8 +4086,44 @@ impl ExecutionContext<'_> {
                 });
             }
 
-            let Some(joined) = join_set.join_next().await else {
-                break;
+            let joined = if !*cancelled && !join_set.is_empty() {
+                tokio::select! {
+                    biased;
+                    () = self.options.cancel.cancelled() => {
+                        *cancelled = true;
+                        if self.lease_monitor.lost_lease().is_none() {
+                            let in_flight = join_set.len();
+                            if last_draining_reported != Some(in_flight) {
+                                last_draining_reported = Some(in_flight);
+                                self.options
+                                    .emitter
+                                    .emit(ExecutionEvent::CancellationDraining { in_flight });
+                            }
+                        }
+                        match join_set.join_next().await {
+                            Some(res) => res,
+                            None => break,
+                        }
+                    }
+                    res = join_set.join_next() => match res {
+                        Some(res) => res,
+                        None => break,
+                    },
+                }
+            } else {
+                if *cancelled && !join_set.is_empty() && self.lease_monitor.lost_lease().is_none() {
+                    let in_flight = join_set.len();
+                    if last_draining_reported != Some(in_flight) {
+                        last_draining_reported = Some(in_flight);
+                        self.options
+                            .emitter
+                            .emit(ExecutionEvent::CancellationDraining { in_flight });
+                    }
+                }
+                match join_set.join_next().await {
+                    Some(res) => res,
+                    None => break,
+                }
             };
             let completed = match joined {
                 Ok(c) => c,
@@ -3908,22 +4183,18 @@ impl ExecutionContext<'_> {
             }
         }
 
-        // If cancelled mid-batch, abort all remaining unstarted ops in deterministic plan order.
+        // If cancelled mid-batch, collect undispatched deferred resumable ops so the caller
+        // aborts all remaining unstarted `'pending'` and deferred rows in ONE atomic fenced
+        // SQLite transaction (`bulk_abort_unstarted_ops`).
         if *cancelled {
             self.verify_lease_held()?;
-            for (local_idx, (op_index, op_id, action)) in ops.into_iter().enumerate() {
+            for (local_idx, op) in ops.into_iter().enumerate() {
                 if dispatched[local_idx] {
                     continue;
                 }
-                self.consume_pending_op(&action);
-                self.abort_unstarted_op(
-                    op_index,
-                    &op_id,
-                    &action,
-                    "run cancelled before starting operation",
-                    None,
-                    deferred_resumable_ops,
-                )?;
+                if deferred_resumable_ops.remove(&op.1) {
+                    deferred_to_abort.push(op);
+                }
             }
         }
 
@@ -4227,7 +4498,9 @@ impl ExecutionContext<'_> {
             return;
         };
         let ep = self.endpoint(side);
-        let Ok(Some(swap_entry)) = ep.stat(swap_path).await else {
+        let Ok(Some(swap_entry)) =
+            sumsync_storage::with_uncancellable_cleanup(ep.stat(swap_path)).await
+        else {
             return;
         };
         // Re-verify lease after async stat and strictly before endpoint mutation (I12).
@@ -4240,14 +4513,13 @@ impl ExecutionContext<'_> {
             return;
         }
         let expected_src = ExpectedEntryState::from_entry(&swap_entry);
-        match ep
-            .move_entry_if_unchanged(
-                swap_path,
-                &orig_from,
-                &expected_src,
-                &ExpectedEntryState::absent(),
-            )
-            .await
+        match sumsync_storage::with_uncancellable_cleanup(ep.move_entry_if_unchanged(
+            swap_path,
+            &orig_from,
+            &expected_src,
+            &ExpectedEntryState::absent(),
+        ))
+        .await
         {
             Ok(restored) => {
                 let kind = restored.kind;
@@ -4436,13 +4708,13 @@ impl ExecutionContext<'_> {
                 Err(err) => {
                     // Verify lease BEFORE attempting rollback/restore endpoint mutations (I12).
                     self.verify_lease_held()?;
-                    let _ = ep
-                        .move_entry_if_unchanged(
+                    let _ =
+                        sumsync_storage::with_uncancellable_cleanup(ep.move_entry_if_unchanged(
                             &temp_path,
                             from,
                             &temp_expected,
                             &ExpectedEntryState::absent(),
-                        )
+                        ))
                         .await;
                     self.best_effort_restore_victim(
                         op_id,
@@ -5608,13 +5880,21 @@ fn transition_journal(
     Ok(())
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Finalizes an `InProgress` journal row after cooperative cancellation (`docs/SPEC.md` §13).
 ///
-/// If `needs_reconcile_after_restore` is `true` (a victim was restored on a `!preserves_mtime`
-/// endpoint during cancellation), leaves the row in [`JournalStatus::ReconcileRequired`]
-/// (preserving any encrypted upload session) so Startup Reconciliation verifies and refreshes
-/// baseline metadata safely without mutating `baseline_entries` during an incomplete transfer
-/// (**I4a**).
+/// If `reconcile_reason` is `Some(reason)` (e.g., target commit may have started after
+/// `before_commit` returned `Ok`, victim restore failed, or victim was restored on a
+/// `!preserves_mtime` endpoint), leaves the row in [`JournalStatus::ReconcileRequired`]
+/// (preserving `expected_hash` and any encrypted upload session) so Startup Reconciliation
+/// verifies safely without mutating `baseline_entries` during an incomplete transfer (**I3/I4**).
 /// Otherwise, if the row carries a valid, unexpired encrypted upload session
 /// (`upload_session_url_enc` is non-empty and `session_expires_ms > now_ms`), transitions it to
 /// [`JournalStatus::Resumable`] **without** wiping `upload_session_url_enc` and returns `Ok(true)`.
@@ -5623,20 +5903,20 @@ fn finalize_cancelled_in_progress_op(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
     op_id: &str,
-    needs_reconcile_after_restore: bool,
+    reconcile_reason: Option<&str>,
     now_ms: i64,
     emitter: &EventEmitter,
 ) -> Result<bool, RunnerError> {
     lease_monitor.verify(store, emitter)?;
     let lease = lease_monitor.lease();
     let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-    if needs_reconcile_after_restore {
+    if let Some(reason) = reconcile_reason {
         guard
             .transition_journal_status(
                 lease,
                 op_id,
                 JournalStatus::ReconcileRequired,
-                Some("cancelled after restoring victim on !preserves_mtime endpoint"),
+                Some(reason),
                 now_ms,
             )
             .map_err(|err| lease_monitor.map_state_err(err, emitter))?;

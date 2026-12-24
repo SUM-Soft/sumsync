@@ -900,6 +900,7 @@ async fn cmd_plan(
         args.keyfile.as_deref(),
         false,
         None,
+        &cancel,
     )
     .await?;
     let effective_non_interactive = args.non_interactive || !io::stdin().is_terminal();
@@ -1006,6 +1007,7 @@ async fn cmd_sync(
         args.keyfile.as_deref(),
         true,
         Some(args.concurrency),
+        &cancel,
     )
     .await?;
     let shared_store = Arc::new(Mutex::new(store));
@@ -1138,6 +1140,7 @@ async fn cmd_conflicts_resolve(
         args.keyfile.as_deref(),
         true,
         Some(args.concurrency),
+        &cancel,
     )
     .await?;
     let shared_store = Arc::new(Mutex::new(store));
@@ -2397,6 +2400,22 @@ struct BuiltJobEndpoints {
     session_protector: Option<Arc<dyn UploadSessionProtector>>,
 }
 
+fn spawn_cancel_watch(cancel: &CancellationToken) -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(cancel.is_cancelled());
+    if !cancel.is_cancelled() {
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = cancel_clone.cancelled() => {
+                    let _ = tx.send(true);
+                }
+                () = tx.closed() => {}
+            }
+        });
+    }
+    rx
+}
+
 async fn build_job_endpoints(
     state_db_path: &Path,
     job: &JobRecord,
@@ -2404,6 +2423,7 @@ async fn build_job_endpoints(
     keyfile_override: Option<&Path>,
     need_session_protector: bool,
     max_concurrency: Option<usize>,
+    cancel: &CancellationToken,
 ) -> Result<BuiltJobEndpoints, CliError> {
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
@@ -2436,6 +2456,7 @@ async fn build_job_endpoints(
         &accounts,
         &resolved_store,
         max_concurrency,
+        cancel,
     )?;
     let right = build_single_endpoint(
         state_db_path,
@@ -2445,6 +2466,7 @@ async fn build_job_endpoints(
         &accounts,
         &resolved_store,
         max_concurrency,
+        cancel,
     )?;
 
     // The upload-session cipher protects OneDrive Graph upload sessions ONLY: Local <-> SFTP
@@ -2473,7 +2495,7 @@ async fn build_job_endpoints(
     })
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn build_single_endpoint(
     state_db_path: &Path,
     endpoint_id: &str,
@@ -2482,6 +2504,7 @@ fn build_single_endpoint(
     accounts: &[AuthAccountMetadata],
     resolved_store: &ResolvedSecretStore,
     max_concurrency: Option<usize>,
+    cancel: &CancellationToken,
 ) -> Result<Arc<dyn StorageEndpoint>, CliError> {
     match cfg {
         EndpointConfig::Local { .. } => {
@@ -2542,7 +2565,8 @@ fn build_single_endpoint(
                 od_cfg = od_cfg.with_drive_id(drv.clone());
             }
 
-            let endpoint = OneDriveEndpoint::new(od_cfg, Arc::new(token_provider))?;
+            let endpoint = OneDriveEndpoint::new(od_cfg, Arc::new(token_provider))?
+                .with_cancel_token(cancel.clone());
             Ok(Arc::new(endpoint))
         }
         EndpointConfig::Sftp { profile, root_path } => {
@@ -2572,7 +2596,8 @@ fn build_single_endpoint(
                 Some(job),
                 resolved_store.store.clone(),
                 max_concurrency,
-            )?;
+            )?
+            .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
         }
         EndpointConfig::S3 { profile, root_path } => {
@@ -2600,7 +2625,8 @@ fn build_single_endpoint(
                 Some(job),
                 resolved_store.store.clone(),
                 max_concurrency,
-            )?;
+            )?
+            .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
         }
     }

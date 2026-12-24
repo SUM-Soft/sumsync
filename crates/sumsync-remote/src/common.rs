@@ -867,6 +867,7 @@ pub(crate) struct TimeoutHttpFetch {
     client: reqwest::Client,
     connect_timeout: Duration,
     read_timeout: Duration,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl TimeoutHttpFetch {
@@ -886,7 +887,30 @@ impl TimeoutHttpFetch {
             client,
             connect_timeout,
             read_timeout,
+            cancel: None,
         })
+    }
+
+    pub(crate) fn with_cancel_signal(
+        mut self,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
+        self.cancel = cancel;
+        self
+    }
+}
+
+pub(crate) async fn wait_for_cancel_watch(cancel: Option<&tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut rx = rx.clone();
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
     }
 }
 
@@ -894,6 +918,8 @@ struct RespBytesStream<S> {
     inner: S,
     connect_timeout: Duration,
     read_timeout: Duration,
+    cancel_fut: Option<std::sync::Mutex<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    cancelled: bool,
 }
 
 impl<S> Stream for RespBytesStream<S>
@@ -903,6 +929,25 @@ where
     type Item = opendal::Result<Buffer>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.cancelled {
+            return Poll::Ready(None);
+        }
+        if let Some(ref mut cancel_fut) = self.cancel_fut
+            && cancel_fut
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .poll(cx)
+                .is_ready()
+        {
+            self.cancel_fut = None;
+            self.cancelled = true;
+            return Poll::Ready(Some(Err(opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                "HTTP response body cancelled",
+            )
+            .set_temporary())));
+        }
         loop {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -951,7 +996,31 @@ impl HttpFetch for TimeoutHttpFetch {
             req_builder = req_builder.body(reqwest::Body::from(body.to_bytes()));
         }
 
-        let mut resp = req_builder.send().await.map_err(|err| {
+        let cancellable = !sumsync_storage::is_in_cleanup_scope();
+        if cancellable && self.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                "HTTP request cancelled",
+            )
+            .set_temporary());
+        }
+
+        let send_res = if cancellable {
+            tokio::select! {
+                biased;
+                () = wait_for_cancel_watch(self.cancel.as_ref()) => {
+                    return Err(opendal::Error::new(
+                        opendal::ErrorKind::Unexpected,
+                        "HTTP request cancelled in flight",
+                    )
+                    .set_temporary());
+                }
+                res = req_builder.send() => res,
+            }
+        } else {
+            req_builder.send().await
+        };
+        let mut resp = send_res.map_err(|err| {
             let msg = format_http_transport_error(
                 err,
                 "HTTP request",
@@ -979,10 +1048,22 @@ impl HttpFetch for TimeoutHttpFetch {
             std::mem::swap(headers, resp.headers_mut());
         }
 
+        let cancel_fut = if cancellable {
+            self.cancel.clone().map(|rx| {
+                std::sync::Mutex::new(Box::pin(async move {
+                    wait_for_cancel_watch(Some(&rx)).await;
+                })
+                    as Pin<Box<dyn std::future::Future<Output = ()> + Send>>)
+            })
+        } else {
+            None
+        };
         let body_stream = RespBytesStream {
             inner: resp.bytes_stream(),
             connect_timeout: self.connect_timeout,
             read_timeout: self.read_timeout,
+            cancel_fut,
+            cancelled: false,
         };
         let http_body = HttpBody::new(body_stream, content_length);
         hr.body(http_body).map_err(|_| {
@@ -2024,5 +2105,38 @@ mod tests {
                 retry_after_secs
             } if retry_after_secs == DEFAULT_THROTTLE_RETRY_AFTER_SECS
         ));
+    }
+
+    #[tokio::test]
+    async fn resp_bytes_stream_fuses_after_cancel_without_panicking() {
+        struct PendingStream;
+        impl Stream for PendingStream {
+            type Item = Result<Bytes, reqwest::Error>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        drop(tx);
+        let mut stream = RespBytesStream {
+            inner: PendingStream,
+            connect_timeout: Duration::from_secs(1),
+            read_timeout: Duration::from_secs(1),
+            cancel_fut: Some(std::sync::Mutex::new(Box::pin(async move {
+                wait_for_cancel_watch(Some(&rx)).await;
+            }))),
+            cancelled: false,
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let first = Pin::new(&mut stream).poll_next(&mut cx);
+        assert!(matches!(first, Poll::Ready(Some(Err(_)))));
+
+        // Subsequent polls MUST return Poll::Ready(None) instead of re-polling the completed future.
+        let second = Pin::new(&mut stream).poll_next(&mut cx);
+        assert!(matches!(second, Poll::Ready(None)));
     }
 }

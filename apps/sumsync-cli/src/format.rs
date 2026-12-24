@@ -917,6 +917,17 @@ pub fn format_execution_event(event: &ExecutionEvent) -> Option<String> {
                 ))
             }
         }
+        ExecutionEvent::CancellationDraining { in_flight } => {
+            if *in_flight == 0 {
+                None
+            } else if *in_flight == 1 {
+                Some("[cancel] Waiting for 1 in-flight operation to finish...".to_owned())
+            } else {
+                Some(format!(
+                    "[cancel] Waiting for {in_flight} in-flight operation(s) to finish..."
+                ))
+            }
+        }
         ExecutionEvent::RunFinished {
             run_id,
             status,
@@ -1664,5 +1675,23 @@ mod tests {
         ] {
             assert!(json.get(key).is_some(), "missing top-level key {key}");
         }
+    }
+
+    #[test]
+    fn cancellation_draining_formats_singular_plural_and_omits_zero() {
+        assert_eq!(
+            format_execution_event(&ExecutionEvent::CancellationDraining { in_flight: 0 }),
+            None
+        );
+        assert_eq!(
+            format_execution_event(&ExecutionEvent::CancellationDraining { in_flight: 1 })
+                .as_deref(),
+            Some("[cancel] Waiting for 1 in-flight operation to finish...")
+        );
+        assert_eq!(
+            format_execution_event(&ExecutionEvent::CancellationDraining { in_flight: 4 })
+                .as_deref(),
+            Some("[cancel] Waiting for 4 in-flight operation(s) to finish...")
+        );
     }
 }

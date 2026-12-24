@@ -317,7 +317,7 @@ pub(crate) async fn cancel_upload_session(
         req = req.with_context_path(path.clone());
     }
 
-    let resp = client.send_raw(req).await?;
+    let resp = client.send_raw_cleanup(req).await?;
     if resp.status.is_success() || matches!(resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         return Ok(());
     }
@@ -528,6 +528,14 @@ pub(crate) async fn write_chunked_file(
     let mut session_restarts: u32 = 0;
 
     while window_start < total_size {
+        if client.is_cancelled() {
+            if !checkpoint_persisted {
+                best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
+            }
+            return Err(StorageError::Transient(format!(
+                "OneDrive chunked upload cancelled at offset {window_start} for '{path}'"
+            )));
+        }
         let remaining = total_size - window_start;
         let target_chunk_len = sizer.next_chunk_len(remaining);
 
@@ -645,7 +653,9 @@ pub(crate) async fn write_chunked_file(
             .with_header(CONTENT_RANGE, content_range)
             .with_body("application/octet-stream", chunk_slice);
 
-        let resp = match client.send_once(&req).await {
+        // Never abort an in-flight final-chunk commit once `before_commit` approved it; still
+        // pass through normal shared `429`/`503` throttling inside `send_once` (§5.2).
+        let resp = match client.send_once(&req, !is_final_chunk).await {
             Ok(resp) => resp,
             Err(SingleAttemptError::RetryableTransport(msg)) => {
                 let next_size = sizer.on_throttle_or_failure();
@@ -664,7 +674,13 @@ pub(crate) async fn write_chunked_file(
                         adaptive_chunk_bytes = next_size,
                         "retrying transient OneDrive chunk PUT transport error"
                     );
-                    client.sleeper().sleep(delay).await;
+                    if let Err(cancel_err) = client.sleep_or_cancel(delay).await {
+                        if !checkpoint_persisted {
+                            best_effort_cancel_upload_session(client, &upload_url, Some(path))
+                                .await;
+                        }
+                        return Err(cancel_err);
+                    }
                     chunk_attempt += 1;
                     continue;
                 }
@@ -840,7 +856,12 @@ pub(crate) async fn write_chunked_file(
                     adaptive_chunk_bytes = next_size,
                     "throttled during OneDrive chunk PUT; honoring Retry-After + jitter and shrinking chunk size"
                 );
-                client.sleep_for_throttle(delay).await;
+                if let Err(cancel_err) = client.sleep_for_throttle(delay).await {
+                    if !checkpoint_persisted {
+                        best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
+                    }
+                    return Err(cancel_err);
+                }
                 chunk_attempt += 1;
                 continue;
             }
@@ -999,7 +1020,12 @@ pub(crate) async fn write_chunked_file(
                     adaptive_chunk_bytes = next_size,
                     "retrying transient OneDrive chunk PUT server error with smaller chunk size"
                 );
-                client.sleeper().sleep(delay).await;
+                if let Err(cancel_err) = client.sleep_or_cancel(delay).await {
+                    if !checkpoint_persisted {
+                        best_effort_cancel_upload_session(client, &upload_url, Some(path)).await;
+                    }
+                    return Err(cancel_err);
+                }
                 chunk_attempt += 1;
                 continue;
             }
