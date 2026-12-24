@@ -361,12 +361,23 @@ impl StorageEndpoint for SftpEndpoint {
     }
 
     async fn probe_root(&self) -> Result<RootInfo, StorageError> {
-        let mut guard = self.acquire().await?;
         let root = self.remote_root();
-        verify_root_reachable(&mut guard, &root).await?;
-        let canonical = canonicalize_path(&mut guard, &root).await?;
-        let posix_rename = guard.extensions().contains_key(POSIX_RENAME_EXTENSION);
-        drop(guard);
+        let (canonical, posix_rename) = self
+            .with_idempotent_session_retry("SFTP probe_root", |mut guard| {
+                let root = root.clone();
+                async move {
+                    let res = async {
+                        verify_root_reachable(&mut guard, &root).await?;
+                        let canonical = canonicalize_path(&mut guard, &root).await?;
+                        let posix_rename = guard.extensions().contains_key(POSIX_RENAME_EXTENSION);
+                        Ok((canonical, posix_rename))
+                    }
+                    .await;
+                    let broken = guard.is_broken();
+                    res.map_err(|err| (broken, err))
+                }
+            })
+            .await?;
 
         let fingerprint = if canonical.trim().is_empty() {
             root.clone()
@@ -407,9 +418,10 @@ impl StorageEndpoint for SftpEndpoint {
         _cursor: Option<&str>,
         options: &ScanOptions,
     ) -> Result<ScanResult, StorageError> {
-        let mut guard = self.acquire().await?;
-        let root = self.remote_root();
-        verify_root_reachable(&mut guard, &root).await?;
+        self.with_idempotent_session_retry("SFTP scan", |mut guard| async move {
+            let res: Result<ScanResult, StorageError> = async {
+                let root = self.remote_root();
+                verify_root_reachable(&mut guard, &root).await?;
 
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
         let canonical_root = if follow {
@@ -789,16 +801,25 @@ impl StorageEndpoint for SftpEndpoint {
             }
         }
 
-        Ok(ScanResult::Full {
-            snapshot,
-            new_cursor: None,
+                Ok(ScanResult::Full {
+                    snapshot,
+                    new_cursor: None,
+                })
+            }
+            .await;
+            let broken = guard.is_broken();
+            res.map_err(|err| (broken, err))
         })
+        .await
     }
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
-        let mut guard = self.acquire().await?;
         let remote = self.remote_path(path);
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
+        self.with_idempotent_session_retry("SFTP stat", |mut guard| {
+            let remote = remote.clone();
+            async move {
+                let res: Result<Option<FileEntry>, StorageError> = async {
         if !follow {
             verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
         }
@@ -869,77 +890,119 @@ impl StorageEndpoint for SftpEndpoint {
         }
 
         Ok(Some(entry))
+                }
+                .await;
+                let broken = guard.is_broken();
+                res.map_err(|err| (broken, err))
+            }
+        })
+        .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
-        let mut guard = self.acquire().await?;
         let remote = self.remote_path(path);
-        if self.symlink_policy != SymlinkPolicy::Follow {
-            verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
-        }
+        let (guard, file_handle) = self
+            .with_idempotent_session_retry("SFTP read_stream", |mut guard| {
+                let remote = remote.clone();
+                async move {
+                    let res: Result<SftpHandle, StorageError> = async {
+                        if self.symlink_policy != SymlinkPolicy::Follow {
+                            verify_ancestors_no_symlink_and_contained(&mut guard, self, path)
+                                .await?;
+                        }
 
-        // Validate the entry exists and resolve the regular file to stream. Under
-        // `SymlinkPolicy::Follow`, a symlink is dereferenced to its root-contained canonical
-        // target (fail closed when the target escapes the root) and THAT regular file is
-        // streamed; a regular file's canonical (ancestor-dereferenced) path is likewise
-        // containment-checked before opening — a regular file beneath an escaping symlink
-        // directory (`escape_dir/secret.txt`) must NEVER be streamed (issue #108). Under any
-        // other policy, symlinks are rejected as non-regular files.
-        let read_remote = match guard.call_raw(|s| Box::pin(s.lstat(remote.clone()))).await {
-            Ok(attr_packet) => match attr_packet.attrs.file_type() {
-                FileType::File if self.symlink_policy == SymlinkPolicy::Follow => {
-                    let canonical_root = canonicalize_path(&mut guard, &self.remote_root()).await?;
-                    let canonical_target = canonicalize_path(&mut guard, &remote).await?;
-                    if !follow_contained(&canonical_root, &canonical_target) {
-                        return Err(StorageError::PermissionDenied(format!(
-                            "read_stream target '{path}' escapes the canonical sync root"
-                        )));
+                        // Validate the entry exists and resolve the regular file to stream. Under
+                        // `SymlinkPolicy::Follow`, a symlink is dereferenced to its root-contained
+                        // canonical target (fail closed when the target escapes the root) and THAT
+                        // regular file is streamed; a regular file's canonical (ancestor-
+                        // dereferenced) path is likewise containment-checked before opening — a
+                        // regular file beneath an escaping symlink directory
+                        // (`escape_dir/secret.txt`) must NEVER be streamed (issue #108). Under any
+                        // other policy, symlinks are rejected as non-regular files.
+                        let read_remote = match guard
+                            .call_raw(|s| Box::pin(s.lstat(remote.clone())))
+                            .await
+                        {
+                            Ok(attr_packet) => match attr_packet.attrs.file_type() {
+                                FileType::File if self.symlink_policy == SymlinkPolicy::Follow => {
+                                    let canonical_root =
+                                        canonicalize_path(&mut guard, &self.remote_root()).await?;
+                                    let canonical_target =
+                                        canonicalize_path(&mut guard, &remote).await?;
+                                    if !follow_contained(&canonical_root, &canonical_target) {
+                                        return Err(StorageError::PermissionDenied(format!(
+                                            "read_stream target '{path}' escapes the canonical sync root"
+                                        )));
+                                    }
+                                    canonical_target
+                                }
+                                FileType::File => remote.clone(),
+                                FileType::Symlink
+                                    if self.symlink_policy == SymlinkPolicy::Follow =>
+                                {
+                                    resolve_follow_read_target(&mut guard, self, path, &remote)
+                                        .await?
+                                }
+                                _ => {
+                                    return Err(StorageError::Permanent(format!(
+                                        "read_stream target '{path}' is not a regular file"
+                                    )));
+                                }
+                            },
+                            Err(SftpError::Status(status))
+                                if status.status_code == StatusCode::NoSuchFile =>
+                            {
+                                return Err(StorageError::Permanent(format!(
+                                    "file not found: '{path}'"
+                                )));
+                            }
+                            Err(err) => return Err(map_sftp_error(&err)),
+                        };
+
+                        // Validate the offset is in range against the resolved regular file.
+                        let size = match guard
+                            .call_raw(|s| Box::pin(s.lstat(read_remote.clone())))
+                            .await
+                        {
+                            Ok(attr_packet) => attr_packet.attrs.size.unwrap_or(0),
+                            Err(SftpError::Status(status))
+                                if status.status_code == StatusCode::NoSuchFile =>
+                            {
+                                return Err(StorageError::Permanent(format!(
+                                    "file not found: '{path}'"
+                                )));
+                            }
+                            Err(err) => return Err(map_sftp_error(&err)),
+                        };
+                        if offset > size {
+                            return Err(StorageError::Permanent(format!(
+                                "read offset {offset} exceeds file length {size} for '{path}'"
+                            )));
+                        }
+
+                        let handle = guard
+                            .call(|s| {
+                                Box::pin(s.open(
+                                    read_remote.clone(),
+                                    OpenFlags::READ,
+                                    FileAttributes::default(),
+                                ))
+                            })
+                            .await?;
+                        Ok(handle.handle)
                     }
-                    canonical_target
+                    .await;
+                    match res {
+                        Ok(file_handle) => Ok((guard, file_handle)),
+                        Err(err) => {
+                            let broken = guard.is_broken();
+                            Err((broken, err))
+                        }
+                    }
                 }
-                FileType::File => remote.clone(),
-                FileType::Symlink if self.symlink_policy == SymlinkPolicy::Follow => {
-                    resolve_follow_read_target(&mut guard, self, path, &remote).await?
-                }
-                _ => {
-                    return Err(StorageError::Permanent(format!(
-                        "read_stream target '{path}' is not a regular file"
-                    )));
-                }
-            },
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                return Err(StorageError::Permanent(format!("file not found: '{path}'")));
-            }
-            Err(err) => return Err(map_sftp_error(&err)),
-        };
-
-        // Validate the offset is in range against the resolved regular file.
-        let size = match guard
-            .call_raw(|s| Box::pin(s.lstat(read_remote.clone())))
-            .await
-        {
-            Ok(attr_packet) => attr_packet.attrs.size.unwrap_or(0),
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                return Err(StorageError::Permanent(format!("file not found: '{path}'")));
-            }
-            Err(err) => return Err(map_sftp_error(&err)),
-        };
-        if offset > size {
-            return Err(StorageError::Permanent(format!(
-                "read offset {offset} exceeds file length {size} for '{path}'"
-            )));
-        }
-
-        let handle = guard
-            .call(|s| {
-                Box::pin(s.open(
-                    read_remote.clone(),
-                    OpenFlags::READ,
-                    FileAttributes::default(),
-                ))
             })
             .await?;
-        let file_handle = handle.handle;
 
         let (tx, rx) = mpsc::channel(READER_CAPACITY);
         let error_path = path.clone();
@@ -1278,74 +1341,87 @@ impl StorageEndpoint for SftpEndpoint {
     }
 
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
-        let mut guard = self.acquire().await?;
-        let mut rel_prefix: Option<RelPath> = None;
+        self.with_idempotent_session_retry("SFTP create_dir_all", |mut guard| async move {
+            let res: Result<(), StorageError> = async {
+                let mut rel_prefix: Option<RelPath> = None;
 
-        for segment in path.segments() {
-            validate_host_segment(segment)?;
-            let seg_rel = RelPath::from_segments([segment]).map_err(|err| {
-                StorageError::Permanent(format!("invalid path segment '{segment}': {err}"))
-            })?;
-            let step_rel = match rel_prefix {
-                Some(ref prev) => prev.join_path(&seg_rel),
-                None => seg_rel.clone(),
-            };
-            let step_remote = self.remote_path(&step_rel);
+                for segment in path.segments() {
+                    validate_host_segment(segment)?;
+                    let seg_rel = RelPath::from_segments([segment]).map_err(|err| {
+                        StorageError::Permanent(format!("invalid path segment '{segment}': {err}"))
+                    })?;
+                    let step_rel = match rel_prefix {
+                        Some(ref prev) => prev.join_path(&seg_rel),
+                        None => seg_rel.clone(),
+                    };
+                    let step_remote = self.remote_path(&step_rel);
 
-            match guard
-                .call_raw(|s| Box::pin(s.lstat(step_remote.clone())))
-                .await
-            {
-                Ok(attr_packet) if matches!(attr_packet.attrs.file_type(), FileType::Dir) => {
-                    // Existing directory: continue.
-                }
-                Ok(attr_packet) if matches!(attr_packet.attrs.file_type(), FileType::Symlink) => {
-                    return Err(StorageError::PermissionDenied(format!(
-                        "refusing to traverse a symlink while creating directory '{path}'"
-                    )));
-                }
-                Ok(_) => {
-                    return Err(StorageError::PreconditionFailed {
-                        path: step_rel.clone(),
-                        reason: format!(
-                            "non-directory entry exists at segment '{segment}' of '{path}'"
-                        ),
-                    });
-                }
-                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                    let mkdir_result = guard
-                        .call(|s| {
-                            Box::pin({
-                                s.mkdir(
-                                    step_remote.clone(),
-                                    FileAttributes {
-                                        permissions: Some(0o755 | 0x4000),
-                                        ..FileAttributes::default()
-                                    },
-                                )
-                            })
-                        })
-                        .await;
-                    match mkdir_result {
-                        Ok(_) => {}
-                        Err(err) => {
-                            // Race: another creator won. Re-lstat to confirm it is now a directory.
-                            if let Some(entry) =
-                                lstat_entry(&mut guard, &step_rel, &step_remote).await?
-                                && entry.kind == EntryKind::Directory
-                            {
-                                rel_prefix = Some(step_rel);
-                                continue;
-                            }
-                            return Err(err);
+                    match guard
+                        .call_raw(|s| Box::pin(s.lstat(step_remote.clone())))
+                        .await
+                    {
+                        Ok(attr_packet)
+                            if matches!(attr_packet.attrs.file_type(), FileType::Dir) =>
+                        {
+                            // Existing directory: continue.
                         }
+                        Ok(attr_packet)
+                            if matches!(attr_packet.attrs.file_type(), FileType::Symlink) =>
+                        {
+                            return Err(StorageError::PermissionDenied(format!(
+                                "refusing to traverse a symlink while creating directory '{path}'"
+                            )));
+                        }
+                        Ok(_) => {
+                            return Err(StorageError::PreconditionFailed {
+                                path: step_rel.clone(),
+                                reason: format!(
+                                    "non-directory entry exists at segment '{segment}' of '{path}'"
+                                ),
+                            });
+                        }
+                        Err(SftpError::Status(status))
+                            if status.status_code == StatusCode::NoSuchFile =>
+                        {
+                            let mkdir_result = guard
+                                .call(|s| {
+                                    Box::pin({
+                                        s.mkdir(
+                                            step_remote.clone(),
+                                            FileAttributes {
+                                                permissions: Some(0o755 | 0x4000),
+                                                ..FileAttributes::default()
+                                            },
+                                        )
+                                    })
+                                })
+                                .await;
+                            match mkdir_result {
+                                Ok(_) => {}
+                                Err(err) => {
+                                    // Race: another creator won. Re-lstat to confirm it is now a directory.
+                                    if let Some(entry) =
+                                        lstat_entry(&mut guard, &step_rel, &step_remote).await?
+                                        && entry.kind == EntryKind::Directory
+                                    {
+                                        rel_prefix = Some(step_rel);
+                                        continue;
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Err(err) => return Err(map_sftp_error(&err)),
                     }
+                    rel_prefix = Some(step_rel);
                 }
-                Err(err) => return Err(map_sftp_error(&err)),
+                Ok(())
             }
-            rel_prefix = Some(step_rel);
-        }
-        Ok(())
+            .await;
+            let broken = guard.is_broken();
+            res.map_err(|err| (broken, err))
+        })
+        .await
     }
 
     async fn create_symlink(
@@ -1644,22 +1720,34 @@ impl StorageEndpoint for SftpEndpoint {
         // backs `VerifyPolicy::VerifyReadBack` (pre-rename temp read-back) and startup
         // reconciliation / diagnostics of uncommitted `.sumsync.tmp.<job8>.<op_id>` files.
         let temp_remote = self.temp_remote_path(path, op_id)?;
-        let mut guard = self.acquire().await?;
-        verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
-        // Fail closed when the staged temp is absent (never hash a missing entry).
-        match guard
-            .call_raw(|s| Box::pin(s.lstat(temp_remote.clone())))
-            .await
-        {
-            Ok(_) => {}
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                return Err(StorageError::Permanent(format!(
-                    "temp file '{temp_remote}' (op '{op_id}' for '{path}') does not exist"
-                )));
+        self.with_idempotent_session_retry("SFTP compute_temp_hash", |mut guard| {
+            let temp_remote = temp_remote.clone();
+            async move {
+                let res: Result<ContentHash, StorageError> = async {
+                    verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
+                    // Fail closed when the staged temp is absent (never hash a missing entry).
+                    match guard
+                        .call_raw(|s| Box::pin(s.lstat(temp_remote.clone())))
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(SftpError::Status(status))
+                            if status.status_code == StatusCode::NoSuchFile =>
+                        {
+                            return Err(StorageError::Permanent(format!(
+                                "temp file '{temp_remote}' (op '{op_id}' for '{path}') does not exist"
+                            )));
+                        }
+                        Err(err) => return Err(map_sftp_error(&err)),
+                    }
+                    hash_remote_file(&mut guard, &temp_remote, alg).await
+                }
+                .await;
+                let broken = guard.is_broken();
+                res.map_err(|err| (broken, err))
             }
-            Err(err) => return Err(map_sftp_error(&err)),
-        }
-        hash_remote_file(&mut guard, &temp_remote, alg).await
+        })
+        .await
     }
 }
 

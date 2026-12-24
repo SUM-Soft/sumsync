@@ -30,12 +30,21 @@ use opendal::raw::oio::Read as _;
 use opendal::raw::{HttpBody, HttpFetch};
 
 use super::list_guard::{extract_complete_multipart_etag, validate_list_v2_page};
+use crate::common::{
+    RetryPolicy, is_cancel_active, is_retryable_http_status, sleep_backoff_cancellable,
+};
 use crate::webdav::parse_retry_after_secs;
 
 /// Maximum `ListObjectsV2` single-page XML body inspected in memory (`32 MiB`).
 const MAX_LIST_PAGE_XML_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum `CompleteMultipartUpload` XML body inspected in memory (`1 MiB`).
 const MAX_COMPLETE_XML_BYTES: usize = 1024 * 1024;
+/// Maximum cumulative backoff sleep allowed when replaying a pre-signed `SigV4` request inside
+/// [`S3HttpFetch`]. AWS S3 / `MinIO` / R2 / B2 reject `x-amz-date` skew beyond 15 minutes (900 s)
+/// with non-retryable `403 RequestTimeTooSkewed`; capping replay sleep at 10 minutes (600 s)
+/// preserves ample drift margin and surfaces long `Retry-After` throttles cleanly as
+/// `StorageError::Throttled`.
+pub(crate) const MAX_SIGV4_REPLAY_BUDGET: Duration = Duration::from_secs(600);
 
 /// Per-call HTTP header overrides injected by [`S3HttpFetch`].
 #[derive(Debug, Clone, Default)]
@@ -45,6 +54,10 @@ pub(crate) struct S3HttpRequestOverrides {
     pub delete_if_match: Option<String>,
     /// Optional `If-Match` header value sent on `GET` object requests (never on bucket listings).
     pub get_if_match: Option<String>,
+    /// When `true`, disables automatic retries inside [`S3HttpFetch`] so mutations lacking a
+    /// verified server-enforced precondition header cannot silently overwrite or delete
+    /// concurrently modified objects after backoff (**I2** / **I12**).
+    pub disable_retry: bool,
 }
 
 /// Raw HTTP response metadata captured by [`S3HttpFetch`] for the most recent request
@@ -153,18 +166,30 @@ fn percent_decode_lossy(input: &str) -> String {
 }
 
 /// `opendal::raw::HttpFetch` adapter wrapping a timeout-configured `reqwest 0.12` + `rustls`
-/// (`ring`) client.
+/// (`ring`) client with bounded, cancellation-aware [`RetryPolicy`] retries on transient HTTP
+/// statuses (`408`/`429`/`500`/`502`/`503`/`504`) and transport errors (§8.3.5, §8.4.3).
 #[derive(Clone)]
 pub(crate) struct S3HttpFetch {
     inner: crate::common::TimeoutHttpFetch,
+    retry_policy: RetryPolicy,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl S3HttpFetch {
-    /// Creates a new adapter with explicit `connect_timeout` and per-read idle `read_timeout`
-    /// after ensuring the `rustls` `ring` provider is initialized.
-    pub(crate) fn new(connect_timeout: Duration, read_timeout: Duration) -> opendal::Result<Self> {
+    /// Creates a new adapter with explicit `connect_timeout`, per-read idle `read_timeout`,
+    /// bounded `retry_policy`, and optional cooperative cancel signal after ensuring the
+    /// `rustls` `ring` provider is initialized.
+    pub(crate) fn new(
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        retry_policy: RetryPolicy,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> opendal::Result<Self> {
         Ok(Self {
-            inner: crate::common::TimeoutHttpFetch::new(connect_timeout, read_timeout, true)?,
+            inner: crate::common::TimeoutHttpFetch::new(connect_timeout, read_timeout, true)?
+                .with_cancel_signal(cancel.clone()),
+            retry_policy,
+            cancel,
         })
     }
 }
@@ -187,10 +212,12 @@ impl HttpFetch for S3HttpFetch {
         let has_upload_id = has_query_key(query.as_deref(), "uploadId");
         let is_list_uploads = has_query_key(query.as_deref(), "uploads");
 
+        let mut disable_retry = false;
         let overrides = S3_HTTP_CALL_STATE
             .try_with(|cell| cell.borrow().overrides.clone())
             .ok();
         if let Some(overrides) = overrides {
+            disable_retry = overrides.disable_retry;
             if method == "DELETE"
                 && !has_upload_id
                 && let Some(ref etag) = overrides.delete_if_match
@@ -208,7 +235,100 @@ impl HttpFetch for S3HttpFetch {
             }
         }
 
-        let resp = self.inner.fetch(req).await?;
+        let (parts, body) = req.into_parts();
+        let req_method = parts.method;
+        let req_uri = parts.uri;
+        let req_version = parts.version;
+        let req_headers = parts.headers;
+        let signed_started = std::time::Instant::now();
+
+        let mut attempt = 0_u32;
+        let resp = loop {
+            let mut builder = Request::builder()
+                .method(req_method.clone())
+                .uri(req_uri.clone())
+                .version(req_version);
+            if let Some(h) = builder.headers_mut() {
+                *h = req_headers.clone();
+            }
+            let attempt_req = builder.body(body.clone()).map_err(|_| {
+                opendal::Error::new(
+                    opendal::ErrorKind::Unexpected,
+                    "failed to build S3 HTTP request for retry",
+                )
+            })?;
+
+            match self.inner.fetch(attempt_req).await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    // Never retry `CompleteMultipartUpload` on potentially post-commit gateway
+                    // errors (`502`/`504`) so lost-response commits surface as `Transient` and
+                    // trigger Case A Startup Reconciliation instead of a bogus `412`/`404` (**I3**/**I4**).
+                    let retryable_status = if is_complete_multipart {
+                        matches!(status, 408 | 429 | 500 | 503)
+                    } else {
+                        is_retryable_http_status(status)
+                    };
+                    if !disable_retry
+                        && retryable_status
+                        && !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let retry_after = resp
+                            .headers()
+                            .get(RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_retry_after_secs)
+                            .map(Duration::from_secs);
+                        let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                        // Refuse to sleep and replay stale SigV4 `x-amz-date` past the safe
+                        // clock-skew budget; surface the raw 429/503 instead of triggering a
+                        // non-retryable `403 RequestTimeTooSkewed`.
+                        if signed_started.elapsed().saturating_add(delay) > MAX_SIGV4_REPLAY_BUDGET
+                        {
+                            break resp;
+                        }
+                        attempt = attempt.saturating_add(1);
+                        drop(resp);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(opendal::Error::new(
+                                opendal::ErrorKind::Unexpected,
+                                "S3 HTTP request cancelled during retry backoff",
+                            )
+                            .set_temporary());
+                        }
+                        continue;
+                    }
+                    break resp;
+                }
+                Err(err) => {
+                    // Never retry `CompleteMultipartUpload` after a transport error/drop: the
+                    // object may already be committed with its `uploadId` consumed (**I3**/**I4**).
+                    if !disable_retry
+                        && !is_complete_multipart
+                        && err.is_temporary()
+                        && !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        if signed_started.elapsed().saturating_add(delay) > MAX_SIGV4_REPLAY_BUDGET
+                        {
+                            return Err(err);
+                        }
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(opendal::Error::new(
+                                opendal::ErrorKind::Unexpected,
+                                "S3 HTTP request cancelled during retry backoff",
+                            )
+                            .set_temporary());
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        };
 
         let status = resp.status().as_u16();
         let retry_after_secs = resp

@@ -480,57 +480,64 @@ impl SmbEndpoint {
     /// Executes an SMB operation with bounded retry backoff on [`StorageError::TargetLocked`]
     /// (`STATUS_SHARING_VIOLATION` / `STATUS_FILE_LOCK_CONFLICT` per §8.3.5 / §8.4.4).
     ///
-    /// Never skips the initial `attempt == 0` call (preserving non-atomic `delete -> rename`
-    /// commits and post-cancel victim restore / swap rollback per **I2/I3**). Only checks/races
-    /// the cooperative cancel signal after a `TargetLocked` error before/during retry backoff
-    /// sleep (and skips cancellation inside [`sumsync_storage::with_uncancellable_cleanup`]).
-    pub(crate) async fn with_lock_retry<T, F, Fut>(&self, mut op: F) -> Result<T, StorageError>
+    /// Delegates to the shared cancellation-aware [`RetryPolicy::retry_with_cancel_if`] helper
+    /// (skipping cancellation inside [`sumsync_storage::with_uncancellable_cleanup`]).
+    pub(crate) async fn with_lock_retry<T, F, Fut>(&self, op: F) -> Result<T, StorageError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, StorageError>>,
     {
-        let mut attempt = 0u32;
+        self.retry_policy
+            .retry_with_cancel_if(
+                "SMB operation",
+                self.cancel.as_ref(),
+                |err| matches!(err, StorageError::TargetLocked(_)),
+                op,
+            )
+            .await
+    }
+
+    /// Executes a safe, idempotent SMB operation with bounded reconnect retries on
+    /// [`StorageError::Transient`] (§8.3.5, §8.4.4), evicting the broken session before each
+    /// retry so the next attempt reconnects through `factory.connect()` (re-enforcing
+    /// `require_signing` / `require_encryption`).
+    ///
+    /// Never retries `RootUnavailable`, `PermissionDenied`, `PreconditionFailed`, `Permanent`,
+    /// `VerificationMismatch`, or `Unsupported`.
+    pub(crate) async fn with_session_retry<T, F, Fut>(&self, mut op: F) -> Result<T, StorageError>
+    where
+        F: FnMut(Arc<dyn SmbSessionOps>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, StorageError>>,
+    {
+        let mut attempt = 0_u32;
         loop {
-            match op().await {
+            let res = match self.get_session().await {
+                Ok(session) => {
+                    let out = op(Arc::clone(&session)).await;
+                    if let Err(ref err) = out {
+                        self.evict_session_if_disconnected(&session, err).await;
+                    }
+                    out
+                }
+                Err(err) => Err(err),
+            };
+            match res {
                 Ok(val) => return Ok(val),
-                Err(err @ StorageError::TargetLocked(_)) => {
-                    if !self.retry_policy.should_retry(attempt, true) {
+                Err(err) => {
+                    if !matches!(err, StorageError::Transient(_))
+                        || !self.retry_policy.should_retry(attempt, true)
+                        || crate::common::is_cancel_active(self.cancel.as_ref())
+                    {
                         return Err(err);
                     }
-                    let cancellable = !sumsync_storage::is_in_cleanup_scope();
-                    if cancellable && self.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    let delay = self.retry_policy.jittered_delay(attempt, None);
+                    attempt = attempt.saturating_add(1);
+                    if crate::common::sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
                         return Err(StorageError::Transient(
-                            "SMB operation cancelled during lock retry backoff".to_owned(),
+                            "SMB session operation cancelled during retry backoff".to_owned(),
                         ));
                     }
-                    let delay = self.retry_policy.backoff_delay(attempt);
-                    attempt = attempt.saturating_add(1);
-                    if !delay.is_zero() {
-                        if cancellable && let Some(ref cancel) = self.cancel {
-                            let mut rx = cancel.clone();
-                            let cancelled = tokio::select! {
-                                biased;
-                                () = async {
-                                    while !*rx.borrow_and_update() {
-                                        if rx.changed().await.is_err() {
-                                            std::future::pending::<()>().await;
-                                            return;
-                                        }
-                                    }
-                                } => true,
-                                () = tokio::time::sleep(delay) => false,
-                            };
-                            if cancelled {
-                                return Err(StorageError::Transient(
-                                    "SMB operation cancelled during lock retry backoff".to_owned(),
-                                ));
-                            }
-                        } else {
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
                 }
-                Err(err) => return Err(err),
             }
         }
     }

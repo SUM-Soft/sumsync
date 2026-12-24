@@ -35,7 +35,8 @@ use sumsync_model::{
 use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::common::{
-    RemoteProtocol, RemoteSecretField, remote_secret_key, validate_remote_base_path,
+    RemoteProtocol, RemoteSecretField, RetryPolicy, is_cancel_active, remote_secret_key,
+    sleep_backoff_cancellable, validate_remote_base_path,
 };
 
 mod connect;
@@ -127,6 +128,8 @@ pub struct SftpEndpoint {
     pub(crate) state: Arc<RwLock<RuntimeState>>,
     pub(crate) force_non_atomic: bool,
     pub(crate) max_concurrency: usize,
+    pub(crate) retry_policy: RetryPolicy,
+    pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl fmt::Debug for SftpEndpoint {
@@ -239,6 +242,8 @@ impl SftpEndpoint {
             })),
             force_non_atomic: false,
             max_concurrency,
+            retry_policy: RetryPolicy::bounded_defaults(),
+            cancel: None,
         })
     }
 
@@ -284,6 +289,22 @@ impl SftpEndpoint {
         let spec = Arc::new(spec);
         self.pool = SftpPool::new(Arc::clone(&spec), self.max_concurrency);
         self.spec = spec;
+        self
+    }
+
+    /// Overrides the bounded retry/backoff policy used for transient connect and idempotent
+    /// session reconnect retries.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Attaches a cooperative cancel signal (`true` when cancelled) so reconnect retry backoff
+    /// sleeps stop promptly on shutdown.
+    #[must_use]
+    pub fn with_cancel_signal(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -504,9 +525,89 @@ impl SftpEndpoint {
         }
     }
 
-    /// Acquires a leased session from the bounded pool.
+    /// Returns `true` when an SFTP `acquire()` error is a retryable transient connect drop
+    /// (excluding end-to-end `connect_timeout` expirations so stalled handshakes/auth never
+    /// multiply the configured timeout by `1 + max_retries`).
+    fn is_retryable_sftp_connect_err(err: &StorageError) -> bool {
+        match err {
+            StorageError::Transient(msg) => !msg.contains("timed out after"),
+            _ => false,
+        }
+    }
+
+    /// Acquires a leased session from the bounded pool, retrying bounded transient connect errors
+    /// (§8.3.5, §8.4.1). Never retries `PermissionDenied`, `RootUnavailable`, `Permanent`, or
+    /// end-to-end `connect_timeout` expirations.
     pub(crate) async fn acquire(&self) -> Result<SessionGuard, StorageError> {
-        self.pool.acquire().await
+        self.retry_policy
+            .retry_with_cancel_if(
+                "SFTP connect",
+                self.cancel.as_ref(),
+                Self::is_retryable_sftp_connect_err,
+                || self.pool.acquire(),
+            )
+            .await
+    }
+
+    /// Runs a safe, idempotent SFTP operation with bounded reconnect retries when either
+    /// `pool.acquire()` fails with a retryable `Transient` connect drop OR the operation fails
+    /// with `Transient` on a broken session (`guard.is_broken() == true`).
+    ///
+    /// The broken `SessionGuard` is dropped (closing/evicting it) before sleeping and retrying
+    /// with a fresh session. Never retries protocol-level errors on healthy sessions,
+    /// `connect_timeout` expirations, `PermissionDenied`, `PreconditionFailed`,
+    /// `RootUnavailable`, or `Permanent`.
+    pub(crate) async fn with_idempotent_session_retry<T, F, Fut>(
+        &self,
+        op_label: &str,
+        mut op: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnMut(SessionGuard) -> Fut,
+        Fut: std::future::Future<Output = Result<T, (bool, StorageError)>>,
+    {
+        let mut attempt = 0_u32;
+        loop {
+            let guard = match self.pool.acquire().await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    if !Self::is_retryable_sftp_connect_err(&err)
+                        || is_cancel_active(self.cancel.as_ref())
+                        || !self.retry_policy.should_retry(attempt, true)
+                    {
+                        return Err(err);
+                    }
+                    let delay = self.retry_policy.jittered_delay(attempt, None);
+                    attempt = attempt.saturating_add(1);
+                    if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                        return Err(StorageError::Transient(format!(
+                            "{op_label} cancelled during reconnect backoff"
+                        )));
+                    }
+                    continue;
+                }
+            };
+
+            match op(guard).await {
+                Ok(val) => return Ok(val),
+                Err((broken, err)) => {
+                    if !broken
+                        || !matches!(err, StorageError::Transient(_))
+                        || is_cancel_active(self.cancel.as_ref())
+                        || !self.retry_policy.should_retry(attempt, true)
+                    {
+                        return Err(err);
+                    }
+                    let delay = self.retry_policy.jittered_delay(attempt, None);
+                    attempt = attempt.saturating_add(1);
+                    if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                        return Err(StorageError::Transient(format!(
+                            "{op_label} cancelled during reconnect backoff"
+                        )));
+                    }
+                }
+            }
+        }
     }
 }
 

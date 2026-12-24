@@ -354,7 +354,18 @@ async fn i4_s3_multipart_sync_and_failed_upload_leaves_no_leaks() {
         }),
     );
     let left_ep = build_local_ep(local.path(), &job);
-    let right_ep: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, "s3-i4", &job.job_id).await;
+    // Disable retries on this single-fault injection endpoint so the injected UploadPart 500
+    // simulates an unrecovered failure and verifies AbortMultipartUpload + baseline safety (**I4**).
+    let right_ep: Arc<dyn StorageEndpoint> = Arc::new(
+        Arc::into_inner(make_s3_endpoint(&srv, "s3-i4", &job.job_id).await)
+            .expect("sole Arc owner")
+            .with_retry_policy(sumsync_remote::common::RetryPolicy {
+                max_retries: 0,
+                base_delay: std::time::Duration::ZERO,
+                max_delay: std::time::Duration::ZERO,
+                ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+            }),
+    );
 
     // Inject failure on first UploadPart — must abort multipart upload and NOT advance baseline.
     srv.fail_next_upload_part(500).await;
@@ -1007,7 +1018,19 @@ async fn s3_move_recovery_after_500_between_copy_and_delete() {
     let cfg = job_config(VersioningPolicy::default());
     let (state, job) = open_job(&state_dir, left_dir.path(), profile, cfg);
     let left_ep = build_local_ep(left_dir.path(), &job);
-    let right_ep: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, profile, &job.job_id).await;
+    // Disable retries on this single-fault injection endpoint so the injected DeleteObject 500
+    // deterministically leaves a half-completed CopyObject+DeleteObject state for Startup
+    // Reconciliation recovery testing.
+    let right_ep: Arc<dyn StorageEndpoint> = Arc::new(
+        Arc::into_inner(make_s3_endpoint(&srv, profile, &job.job_id).await)
+            .expect("sole Arc owner")
+            .with_retry_policy(sumsync_remote::common::RetryPolicy {
+                max_retries: 0,
+                base_delay: std::time::Duration::ZERO,
+                max_delay: std::time::Duration::ZERO,
+                ..sumsync_remote::common::RetryPolicy::bounded_defaults()
+            }),
+    );
 
     fs::write(left_dir.join("old.txt"), b"payload-move-500").unwrap();
     let r1 = sync_job_with_endpoints(

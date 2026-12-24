@@ -2580,7 +2580,8 @@ fn build_single_endpoint(
                 Some(job),
                 resolved_store,
                 max_concurrency,
-            )?;
+            )?
+            .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
         }
         EndpointConfig::WebDav { profile, root_path } => {
@@ -2611,7 +2612,8 @@ fn build_single_endpoint(
                 Some(job),
                 resolved_store.store.clone(),
                 max_concurrency,
-            )?;
+            )?
+            .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
         }
         EndpointConfig::Smb { profile, root_path } => {

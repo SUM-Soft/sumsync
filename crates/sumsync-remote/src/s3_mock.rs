@@ -91,8 +91,11 @@ struct ServerState {
     forbidden_prefixes: BTreeSet<String>,
     throttle_queue: VecDeque<(u16, Option<u64>)>,
     fail_next_put: Option<u16>,
+    fail_next_get: Option<u16>,
+    fail_next_head: Option<u16>,
     fail_next_upload_part: Option<u16>,
     fail_next_complete: Option<u16>,
+    fail_next_abort: Option<u16>,
     fail_next_delete: Option<u16>,
     fail_next_delete_key: Option<(String, u16)>,
     requests: Vec<RecordedS3Request>,
@@ -141,8 +144,11 @@ impl ServerState {
             forbidden_prefixes: BTreeSet::new(),
             throttle_queue: VecDeque::new(),
             fail_next_put: None,
+            fail_next_get: None,
+            fail_next_head: None,
             fail_next_upload_part: None,
             fail_next_complete: None,
+            fail_next_abort: None,
             fail_next_delete: None,
             fail_next_delete_key: None,
             requests: Vec::new(),
@@ -329,6 +335,21 @@ impl TestS3Server {
     /// Injects a failure HTTP status on the next `PutObject`.
     pub async fn fail_next_put(&self, status: u16) {
         self.state.lock().await.fail_next_put = Some(status);
+    }
+
+    /// Injects a failure HTTP status on the next `GetObject`.
+    pub async fn fail_next_get(&self, status: u16) {
+        self.state.lock().await.fail_next_get = Some(status);
+    }
+
+    /// Injects a failure HTTP status on the next `HeadObject`.
+    pub async fn fail_next_head(&self, status: u16) {
+        self.state.lock().await.fail_next_head = Some(status);
+    }
+
+    /// Injects a failure HTTP status on the next `AbortMultipartUpload`.
+    pub async fn fail_next_abort(&self, status: u16) {
+        self.state.lock().await.fail_next_abort = Some(status);
     }
 
     /// Injects a failure HTTP status on the next `UploadPart`.
@@ -922,97 +943,117 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
         }
 
         // --- Object-level operations ---
-        ("HEAD", false) => match st.objects.get(&key).cloned() {
-            Some(obj) => {
-                let etag = st.override_next_head_etag.take().unwrap_or(obj.etag);
-                HttpResp {
-                    status: 200,
-                    reason: "OK",
-                    headers: vec![
-                        ("Content-Length".to_owned(), obj.data.len().to_string()),
-                        ("ETag".to_owned(), etag),
-                        ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
-                    ],
-                    body: Vec::new(),
-                }
+        ("HEAD", false) => {
+            if let Some(status) = st.fail_next_head.take() {
+                return HttpResp::s3_error(
+                    status,
+                    "Error",
+                    "InternalError",
+                    "injected head failure",
+                );
             }
-            None => HttpResp::s3_error(404, "Not Found", "NoSuchKey", "key not found"),
-        },
-        ("GET", false) => match st.objects.get(&key) {
-            Some(obj) => {
-                if st.config.enforce_conditionals
-                    && let Some(im) = req.headers.get("if-match")
-                    && obj.etag != im.trim()
-                {
-                    return HttpResp::s3_error(
-                        412,
-                        "Precondition Failed",
-                        "PreconditionFailed",
-                        "ETag mismatch on GET",
-                    );
-                }
-                if let Some(range) = req.headers.get("range")
-                    && let Some(spec) = range.strip_prefix("bytes=")
-                    && let Some((start_s, end_s)) = spec.split_once('-')
-                    && let Ok(start) = start_s.parse::<usize>()
-                {
-                    if st.force_next_range_416 {
-                        st.force_next_range_416 = false;
-                        return HttpResp::s3_error(
-                            416,
-                            "Range Not Satisfiable",
-                            "InvalidRange",
-                            "injected mid-stream truncation 416",
-                        );
-                    }
-                    let total = obj.data.len();
-                    if start >= total && total > 0 {
-                        return HttpResp::s3_error(
-                            416,
-                            "Range Not Satisfiable",
-                            "InvalidRange",
-                            "range out of bounds",
-                        );
-                    }
-                    let end = if end_s.is_empty() {
-                        total.saturating_sub(1)
-                    } else {
-                        end_s
-                            .parse::<usize>()
-                            .unwrap_or(total.saturating_sub(1))
-                            .min(total.saturating_sub(1))
-                    };
-                    let slice = if total == 0 {
-                        Vec::new()
-                    } else {
-                        obj.data[start..=end].to_vec()
-                    };
-                    return HttpResp {
-                        status: 206,
-                        reason: "Partial Content",
+            match st.objects.get(&key).cloned() {
+                Some(obj) => {
+                    let etag = st.override_next_head_etag.take().unwrap_or(obj.etag);
+                    HttpResp {
+                        status: 200,
+                        reason: "OK",
                         headers: vec![
-                            (
-                                "Content-Range".to_owned(),
-                                format!("bytes {start}-{end}/{total}"),
-                            ),
+                            ("Content-Length".to_owned(), obj.data.len().to_string()),
+                            ("ETag".to_owned(), etag),
+                            ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
+                        ],
+                        body: Vec::new(),
+                    }
+                }
+                None => HttpResp::s3_error(404, "Not Found", "NoSuchKey", "key not found"),
+            }
+        }
+        ("GET", false) => {
+            if let Some(status) = st.fail_next_get.take() {
+                return HttpResp::s3_error(
+                    status,
+                    "Error",
+                    "InternalError",
+                    "injected get failure",
+                );
+            }
+            match st.objects.get(&key) {
+                Some(obj) => {
+                    if st.config.enforce_conditionals
+                        && let Some(im) = req.headers.get("if-match")
+                        && obj.etag != im.trim()
+                    {
+                        return HttpResp::s3_error(
+                            412,
+                            "Precondition Failed",
+                            "PreconditionFailed",
+                            "ETag mismatch on GET",
+                        );
+                    }
+                    if let Some(range) = req.headers.get("range")
+                        && let Some(spec) = range.strip_prefix("bytes=")
+                        && let Some((start_s, end_s)) = spec.split_once('-')
+                        && let Ok(start) = start_s.parse::<usize>()
+                    {
+                        if st.force_next_range_416 {
+                            st.force_next_range_416 = false;
+                            return HttpResp::s3_error(
+                                416,
+                                "Range Not Satisfiable",
+                                "InvalidRange",
+                                "injected mid-stream truncation 416",
+                            );
+                        }
+                        let total = obj.data.len();
+                        if start >= total && total > 0 {
+                            return HttpResp::s3_error(
+                                416,
+                                "Range Not Satisfiable",
+                                "InvalidRange",
+                                "range out of bounds",
+                            );
+                        }
+                        let end = if end_s.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            end_s
+                                .parse::<usize>()
+                                .unwrap_or(total.saturating_sub(1))
+                                .min(total.saturating_sub(1))
+                        };
+                        let slice = if total == 0 {
+                            Vec::new()
+                        } else {
+                            obj.data[start..=end].to_vec()
+                        };
+                        return HttpResp {
+                            status: 206,
+                            reason: "Partial Content",
+                            headers: vec![
+                                (
+                                    "Content-Range".to_owned(),
+                                    format!("bytes {start}-{end}/{total}"),
+                                ),
+                                ("ETag".to_owned(), obj.etag.clone()),
+                                ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
+                            ],
+                            body: slice,
+                        };
+                    }
+                    HttpResp {
+                        status: 200,
+                        reason: "OK",
+                        headers: vec![
                             ("ETag".to_owned(), obj.etag.clone()),
                             ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
                         ],
-                        body: slice,
-                    };
+                        body: obj.data.clone(),
+                    }
                 }
-                HttpResp {
-                    status: 200,
-                    reason: "OK",
-                    headers: vec![
-                        ("ETag".to_owned(), obj.etag.clone()),
-                        ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
-                    ],
-                    body: obj.data.clone(),
-                }
+                None => HttpResp::s3_error(404, "Not Found", "NoSuchKey", "key not found"),
             }
-            None => HttpResp::s3_error(404, "Not Found", "NoSuchKey", "key not found"),
-        },
+        }
         ("POST", false) if params.contains_key("uploads") => {
             let upload_id = st.next_upload_id();
             st.multiparts.insert(
@@ -1114,6 +1155,14 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
         }
         ("DELETE", false) if params.contains_key("uploadId") => {
             st.abort_count += 1;
+            if let Some(status) = st.fail_next_abort.take() {
+                return HttpResp::s3_error(
+                    status,
+                    "Error",
+                    "InternalError",
+                    "injected abort failure",
+                );
+            }
             let upload_id = &params["uploadId"];
             if st.multiparts.remove(upload_id).is_none() {
                 return HttpResp::s3_error(404, "Not Found", "NoSuchUpload", "upload not found");

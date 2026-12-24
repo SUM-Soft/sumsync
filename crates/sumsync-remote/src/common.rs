@@ -695,13 +695,14 @@ impl RemoteFailureKind {
     }
 
     /// Maps an HTTP-style status code to the canonical failure kind per the §8.3.5 matrix
-    /// (401/403 -> `AuthDenied`, 412 -> `Precondition`, 423 -> `TargetLocked`,
-    /// 429/503 -> `Throttled`, 400/405/413 and all other 4xx -> `InvalidConfig`
-    /// (`Permanent`); 500/502/504 and all other non-4xx -> `Transient`).
+    /// (401/403 -> `AuthDenied`, 408 -> `Transient`, 412 -> `Precondition`,
+    /// 423 -> `TargetLocked`, 429/503 -> `Throttled`, 400/405/413 and all other 4xx ->
+    /// `InvalidConfig` (`Permanent`); 500/502/504 and all other non-4xx -> `Transient`).
     #[must_use]
     pub const fn from_http_status(status: u16) -> Self {
         match status {
             401 | 403 => Self::AuthDenied,
+            408 => Self::Transient,
             412 => Self::Precondition,
             423 => Self::TargetLocked,
             429 | 503 => Self::Throttled,
@@ -790,6 +791,100 @@ pub const DEFAULT_HTTP_READ_TIMEOUT_MS: u64 = 60_000;
 /// Hard cap applied to server-supplied `Retry-After` hints (runaway protection).
 pub const MAX_RETRY_AFTER_CAP: Duration = Duration::from_secs(3_600);
 
+/// Returns `true` when an HTTP status code is transiently retryable per §8.3.5
+/// (`408`, `429`, `500`, `502`, `503`, `504`).
+///
+/// Statuses such as `401`, `403`, `404`, `409`, `412`, `416`, `423`, and all other `4xx`
+/// responses fail fast without retrying through this predicate.
+#[must_use]
+pub(crate) const fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// Returns `true` when `err` is retryable under the shared [`RetryPolicy`] loop (§8.3.5).
+///
+/// Retries only [`StorageError::Throttled`] and [`StorageError::Transient`] (plus
+/// [`StorageError::TargetLocked`] when `retry_target_locked` is explicitly enabled for SMB
+/// sharing-violation backoff). Never retries `PermissionDenied`, `PreconditionFailed`,
+/// `VerificationMismatch`, `Unsupported`, `Permanent`, `RootUnavailable`, or `CursorExpired`.
+#[must_use]
+pub const fn is_retryable_storage_error(err: &StorageError, retry_target_locked: bool) -> bool {
+    match err {
+        StorageError::Throttled { .. } | StorageError::Transient(_) => true,
+        StorageError::TargetLocked(_) => retry_target_locked,
+        StorageError::RootUnavailable(_)
+        | StorageError::CursorExpired
+        | StorageError::PreconditionFailed { .. }
+        | StorageError::VerificationMismatch { .. }
+        | StorageError::Unsupported { .. }
+        | StorageError::PermissionDenied(_)
+        | StorageError::Permanent(_) => false,
+    }
+}
+
+/// Returns `true` when the cooperative cancel signal is active and the current task is NOT
+/// inside [`sumsync_storage::with_uncancellable_cleanup`].
+pub(crate) fn is_cancel_active(cancel: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    !sumsync_storage::is_in_cleanup_scope() && cancel.is_some_and(|rx| *rx.borrow())
+}
+
+/// Computes a positive random jitter duration in `0..=max_jitter` using OS entropy (`getrandom`).
+///
+/// Adding positive jitter guarantees server-supplied `Retry-After` minimums are strictly honored
+/// while desynchronizing concurrent workers (matching `sumsync-onedrive`'s retry helper).
+fn compute_positive_jitter(max_jitter: Duration) -> Duration {
+    if max_jitter.is_zero() {
+        return Duration::ZERO;
+    }
+
+    let max_millis = u64::try_from(max_jitter.as_millis()).unwrap_or(u64::MAX);
+    if max_millis == 0 {
+        let max_micros = u64::try_from(max_jitter.as_micros()).unwrap_or(u64::MAX);
+        if max_micros == 0 {
+            return Duration::ZERO;
+        }
+        return Duration::from_micros(random_u64_inclusive(max_micros));
+    }
+
+    Duration::from_millis(random_u64_inclusive(max_millis))
+}
+
+fn random_u64_inclusive(max_inclusive: u64) -> u64 {
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_err() {
+        return max_inclusive / 2;
+    }
+    let sample = u64::from_le_bytes(buf);
+    match max_inclusive.checked_add(1) {
+        Some(span) => sample % span,
+        None => sample,
+    }
+}
+
+/// Sleeps for `delay`, aborting promptly if `cancel` fires (unless running inside
+/// [`sumsync_storage::with_uncancellable_cleanup`]).
+///
+/// Returns `true` when cancelled before `delay` elapsed, `false` otherwise.
+pub(crate) async fn sleep_backoff_cancellable(
+    delay: Duration,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    if delay.is_zero() {
+        return is_cancel_active(cancel);
+    }
+    if !sumsync_storage::is_in_cleanup_scope()
+        && let Some(rx) = cancel
+    {
+        return tokio::select! {
+            biased;
+            () = wait_for_cancel_watch(Some(rx)) => true,
+            () = tokio::time::sleep(delay) => false,
+        };
+    }
+    tokio::time::sleep(delay).await;
+    false
+}
+
 /// Bounded retry + timeout policy shared by all remote backends (§8.3.5).
 ///
 /// Retries are strictly bounded by [`Self::max_retries`] and exponential backoff capped at
@@ -849,6 +944,114 @@ impl RetryPolicy {
         match retry_after {
             Some(retry_after) => retry_after.min(MAX_RETRY_AFTER_CAP).max(backoff),
             None => backoff,
+        }
+    }
+
+    /// Returns [`Self::effective_delay`] plus bounded positive CSPRNG jitter (desynchronizing
+    /// concurrent workers while strictly honoring `Retry-After` minimums and
+    /// [`MAX_RETRY_AFTER_CAP`]).
+    ///
+    /// When [`Self::base_delay`] is zero, returns the exact unjittered effective delay so
+    /// deterministic zero-delay unit tests stay instant.
+    #[must_use]
+    pub fn jittered_delay(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        let base = self.effective_delay(attempt, retry_after);
+        if self.base_delay.is_zero() || base >= MAX_RETRY_AFTER_CAP {
+            return base.min(MAX_RETRY_AFTER_CAP);
+        }
+        let jitter_cap = match retry_after {
+            Some(_) => self.base_delay.min(Duration::from_secs(1)),
+            None => (base / 4).min(Duration::from_secs(1)),
+        };
+        let combined = base.saturating_add(compute_positive_jitter(jitter_cap));
+        match retry_after {
+            Some(_) => combined.min(MAX_RETRY_AFTER_CAP),
+            None => combined
+                .min(self.max_delay.max(base))
+                .min(MAX_RETRY_AFTER_CAP),
+        }
+    }
+
+    /// Executes `op` with bounded exponential backoff, positive CSPRNG jitter, `Retry-After`
+    /// honoring (capped at [`MAX_RETRY_AFTER_CAP`]), and cancellation-aware sleep respecting
+    /// `cancel` and [`sumsync_storage::is_in_cleanup_scope`].
+    ///
+    /// Never skips attempt `0`. Retries only [`StorageError::Throttled`] and
+    /// [`StorageError::Transient`] (plus [`StorageError::TargetLocked`] when
+    /// `retry_target_locked` is `true`). Never retries `PermissionDenied`, `PreconditionFailed`,
+    /// `VerificationMismatch`, `Unsupported`, `Permanent`, `RootUnavailable`, or `CursorExpired`.
+    ///
+    /// # Errors
+    /// Returns the first non-retryable error, the final retryable error once
+    /// [`Self::max_retries`] is exhausted, or [`StorageError::Transient`] if cancelled during
+    /// retry backoff.
+    pub async fn retry_with_cancel<T, F, Fut>(
+        &self,
+        op_label: &str,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+        retry_target_locked: bool,
+        op: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, StorageError>>,
+    {
+        self.retry_with_cancel_if(
+            op_label,
+            cancel,
+            |err| is_retryable_storage_error(err, retry_target_locked),
+            op,
+        )
+        .await
+    }
+
+    /// Like [`Self::retry_with_cancel`], using a caller-supplied predicate `should_retry_err`
+    /// (for example to exclude HTTP `404` or gate reconnect retries on broken-session flags).
+    ///
+    /// # Errors
+    /// Returns the first non-retryable error, the final retryable error once
+    /// [`Self::max_retries`] is exhausted, or [`StorageError::Transient`] if cancelled during
+    /// retry backoff.
+    pub async fn retry_with_cancel_if<T, F, Fut, P>(
+        &self,
+        op_label: &str,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+        mut should_retry_err: P,
+        mut op: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, StorageError>>,
+        P: FnMut(&StorageError) -> bool,
+    {
+        let mut attempt = 0_u32;
+        loop {
+            match op().await {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    if !should_retry_err(&err) || !self.should_retry(attempt, true) {
+                        return Err(err);
+                    }
+                    if is_cancel_active(cancel) {
+                        return Err(StorageError::Transient(format!(
+                            "{op_label} cancelled during retry backoff"
+                        )));
+                    }
+                    let retry_after = match &err {
+                        StorageError::Throttled { retry_after_secs } => {
+                            Some(Duration::from_secs(*retry_after_secs))
+                        }
+                        _ => None,
+                    };
+                    let delay = self.jittered_delay(attempt, retry_after);
+                    attempt = attempt.saturating_add(1);
+                    if sleep_backoff_cancellable(delay, cancel).await {
+                        return Err(StorageError::Transient(format!(
+                            "{op_label} cancelled during retry backoff"
+                        )));
+                    }
+                }
+            }
         }
     }
 }
@@ -1864,6 +2067,10 @@ mod tests {
             RemoteFailureKind::AuthDenied
         );
         assert_eq!(
+            RemoteFailureKind::from_http_status(408),
+            RemoteFailureKind::Transient
+        );
+        assert_eq!(
             RemoteFailureKind::from_http_status(412),
             RemoteFailureKind::Precondition
         );
@@ -2030,6 +2237,268 @@ mod tests {
             MAX_RETRY_AFTER_CAP
         );
         assert_eq!(policy.effective_delay(0, None), Duration::from_millis(250));
+
+        // Positive jitter bounds.
+        for _ in 0..16 {
+            let d = policy.jittered_delay(0, None);
+            assert!(d >= Duration::from_millis(250));
+            assert!(d <= Duration::from_millis(312));
+
+            let capped = policy.jittered_delay(10, None);
+            assert_eq!(capped, policy.max_delay);
+
+            let ra = policy.jittered_delay(0, Some(Duration::from_secs(60)));
+            assert!(ra >= Duration::from_secs(60));
+            assert!(ra <= Duration::from_millis(60_250));
+
+            assert_eq!(
+                policy.jittered_delay(0, Some(Duration::from_secs(99_999))),
+                MAX_RETRY_AFTER_CAP
+            );
+        }
+
+        // Zero base delay stays unjittered for instant deterministic tests.
+        let zero = RetryPolicy {
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..policy
+        };
+        assert_eq!(zero.jittered_delay(0, None), Duration::ZERO);
+        assert_eq!(
+            zero.jittered_delay(0, Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn retryable_http_status_matrix() {
+        for s in [408, 429, 500, 502, 503, 504] {
+            assert!(is_retryable_http_status(s), "expected {s} retryable");
+        }
+        for s in [
+            200, 201, 204, 301, 400, 401, 403, 404, 405, 409, 412, 413, 416, 423,
+        ] {
+            assert!(!is_retryable_http_status(s), "expected {s} non-retryable");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_with_cancel_retries_throttled_and_transient_then_succeeds() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let policy = RetryPolicy {
+            max_retries: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        };
+        let calls = AtomicU32::new(0);
+        let value = policy
+            .retry_with_cancel("test-op", None, false, || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => Err(StorageError::Throttled {
+                            retry_after_secs: 0,
+                        }),
+                        1 => Err(StorageError::Transient("502 bad gateway".to_owned())),
+                        _ => Ok("ok"),
+                    }
+                }
+            })
+            .await
+            .expect("should succeed on attempt 3");
+        assert_eq!(value, "ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_with_cancel_honors_retry_after_and_max_cap() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let policy = RetryPolicy {
+            max_retries: 1,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        };
+
+        // Honors Retry-After (1 s real wait, proving sleep honors the server hint).
+        let started = std::time::Instant::now();
+        let calls = AtomicU32::new(0);
+        let res = policy
+            .retry_with_cancel("test-ra", None, false, || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err(StorageError::Throttled {
+                            retry_after_secs: 1,
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            .await;
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "expected Retry-After >= 1s to wait, elapsed {:?}",
+            started.elapsed()
+        );
+
+        // Caps runaway Retry-After at MAX_RETRY_AFTER_CAP without sleeping 1 hour.
+        assert_eq!(
+            policy.jittered_delay(0, Some(Duration::from_secs(99_999))),
+            MAX_RETRY_AFTER_CAP
+        );
+        assert_eq!(
+            policy.effective_delay(0, Some(Duration::from_secs(99_999))),
+            MAX_RETRY_AFTER_CAP
+        );
+        let capped_err =
+            classify_remote_failure(RemoteFailureKind::Throttled, "429", None, Some(99_999));
+        assert!(matches!(
+            capped_err,
+            StorageError::Throttled {
+                retry_after_secs
+            } if retry_after_secs == MAX_RETRY_AFTER_CAP.as_secs()
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_with_cancel_fails_fast_on_non_retryable_errors() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let policy = RetryPolicy {
+            max_retries: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        };
+        let p = RelPath::new("a/b.txt").unwrap();
+
+        let make_non_retryable = || -> Vec<StorageError> {
+            vec![
+                StorageError::PermissionDenied("401".to_owned()),
+                StorageError::PreconditionFailed {
+                    path: p.clone(),
+                    reason: "412".to_owned(),
+                },
+                StorageError::VerificationMismatch {
+                    path: p.clone(),
+                    expected: "a".to_owned(),
+                    actual: "b".to_owned(),
+                },
+                StorageError::Unsupported {
+                    endpoint: "e".to_owned(),
+                    op: "op".to_owned(),
+                },
+                StorageError::Permanent("400".to_owned()),
+                StorageError::RootUnavailable("missing".to_owned()),
+                StorageError::CursorExpired,
+                StorageError::TargetLocked(p.clone()),
+            ]
+        };
+
+        for err in make_non_retryable() {
+            let calls = AtomicU32::new(0);
+            let mut slot = Some(err);
+            let out: Result<(), StorageError> = policy
+                .retry_with_cancel("fail-fast", None, false, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let e = slot.take().expect("called once");
+                    async move { Err(e) }
+                })
+                .await;
+            assert!(out.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        // TargetLocked IS retried when explicitly opted in.
+        let calls = AtomicU32::new(0);
+        let ok = policy
+            .retry_with_cancel("lock-opt-in", None, true, || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let p = p.clone();
+                async move {
+                    if n == 0 {
+                        Err(StorageError::TargetLocked(p))
+                    } else {
+                        Ok("unlocked")
+                    }
+                }
+            })
+            .await
+            .expect("lock retry opt-in succeeds");
+        assert_eq!(ok, "unlocked");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_with_cancel_aborts_promptly_on_cancel_during_backoff() {
+        let policy = RetryPolicy {
+            max_retries: 3,
+            base_delay: Duration::from_secs(30),
+            max_delay: Duration::from_secs(60),
+            ..RetryPolicy::bounded_defaults()
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+
+        let started = std::time::Instant::now();
+        let err = policy
+            .retry_with_cancel("cancel-sleep", Some(&rx), false, || async {
+                Err::<(), _>(StorageError::Throttled {
+                    retry_after_secs: 300,
+                })
+            })
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, StorageError::Transient(_)));
+        assert!(err.to_string().contains("cancelled"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "retry backoff sleep did not abort promptly on cancel: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_with_cancel_skips_cancel_inside_cleanup_scope() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let policy = RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let calls = AtomicU32::new(0);
+        let res = sumsync_storage::with_uncancellable_cleanup(policy.retry_with_cancel(
+            "cleanup-op",
+            Some(&rx),
+            false,
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err(StorageError::Transient("transient".to_owned()))
+                    } else {
+                        Ok("cleaned")
+                    }
+                }
+            },
+        ))
+        .await;
+        assert_eq!(res.unwrap(), "cleaned");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     // ------------------------------------------------------------------------

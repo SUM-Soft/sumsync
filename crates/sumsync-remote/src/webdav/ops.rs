@@ -37,8 +37,9 @@ use super::{
     split_url_origin_and_path, strong_if_match_value, verify_expected_state,
 };
 use crate::common::{
-    format_http_transport_error, is_system_scan_entry, normalize_sibling_names,
-    probe_case_sensitivity,
+    RetryPolicy, format_http_transport_error, is_cancel_active, is_retryable_http_status,
+    is_retryable_storage_error, is_system_scan_entry, normalize_sibling_names,
+    probe_case_sensitivity, sleep_backoff_cancellable,
 };
 
 /// Bounded streaming chunk size (`64 KiB`).
@@ -245,6 +246,7 @@ struct PropfindSession {
     normalized_root: String,
     connect_timeout: Duration,
     read_timeout: Duration,
+    retry_policy: RetryPolicy,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -260,6 +262,7 @@ impl PropfindSession {
             normalized_root: endpoint.normalized_root.clone(),
             connect_timeout: endpoint.connect_timeout,
             read_timeout: endpoint.read_timeout,
+            retry_policy: endpoint.retry_policy.clone(),
             cancel: endpoint.cancel.clone(),
         })
     }
@@ -302,20 +305,6 @@ impl PropfindSession {
         let url = self.full_url_for_wire(wire_path);
         let method = reqwest::Method::from_bytes(b"PROPFIND")
             .map_err(|e| StorageError::Permanent(format!("invalid PROPFIND method: {e}")))?;
-
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header(reqwest::header::CONTENT_TYPE, "application/xml")
-            .header("Depth", depth)
-            .body(PROPFIND_BODY);
-        if let Some(ref auth_val) = self.auth {
-            req = req.header(
-                reqwest::header::AUTHORIZATION,
-                WebDavEndpoint::sensitive_auth_header(auth_val)?,
-            );
-        }
-
         let op_label = format!("PROPFIND '{wire_path}'");
         let map_cancel = |msg: &str| {
             if is_root_op {
@@ -324,90 +313,152 @@ impl PropfindSession {
                 StorageError::Transient(msg.to_owned())
             }
         };
-        let effective_cancel = !sumsync_storage::is_in_cleanup_scope();
-        if effective_cancel && self.is_cancelled() {
-            return Err(map_cancel(&format!("WebDAV {op_label} cancelled")));
-        }
-        let send_res = if effective_cancel {
-            tokio::select! {
-                biased;
-                () = self.wait_for_cancel() => {
-                    return Err(map_cancel(&format!("WebDAV {op_label} cancelled in flight")));
+        let mut attempt = 0_u32;
+
+        loop {
+            let mut req = self
+                .client
+                .request(method.clone(), &url)
+                .header(reqwest::header::CONTENT_TYPE, "application/xml")
+                .header("Depth", depth)
+                .body(PROPFIND_BODY);
+            if let Some(ref auth_val) = self.auth {
+                req = req.header(
+                    reqwest::header::AUTHORIZATION,
+                    WebDavEndpoint::sensitive_auth_header(auth_val)?,
+                );
+            }
+
+            let effective_cancel = !sumsync_storage::is_in_cleanup_scope();
+            if effective_cancel && self.is_cancelled() {
+                return Err(map_cancel(&format!("WebDAV {op_label} cancelled")));
+            }
+            let send_res = if effective_cancel {
+                tokio::select! {
+                    biased;
+                    () = self.wait_for_cancel() => {
+                        return Err(map_cancel(&format!("WebDAV {op_label} cancelled in flight")));
+                    }
+                    res = req.send() => res,
                 }
-                res = req.send() => res,
-            }
-        } else {
-            req.send().await
-        };
-        let resp = send_res.map_err(|err| {
-            let msg = format_http_transport_error(
-                err,
-                &op_label,
-                self.connect_timeout,
-                self.read_timeout,
-            );
-            if is_root_op {
-                StorageError::RootUnavailable(msg)
             } else {
-                StorageError::Transient(msg)
-            }
-        })?;
-
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 307 | 308) {
-            return Ok(RawPropfindResult::Redirect);
-        }
-        if status >= 400 {
-            let retry_after_secs = retry_after_from_reqwest(&resp);
-            return Ok(RawPropfindResult::HttpError {
-                status,
-                retry_after_secs,
-                detail: format!("PROPFIND '{wire_path}' returned HTTP {status}"),
-            });
-        }
-
-        if let Some(len) = resp.content_length()
-            && len > MAX_PROPFIND_XML_BYTES as u64
-        {
-            return Err(StorageError::Transient(format!(
-                "PROPFIND '{wire_path}' response exceeds {MAX_PROPFIND_XML_BYTES} bytes"
-            )));
-        }
-        let body_res = if sumsync_storage::is_in_cleanup_scope() {
-            resp.bytes().await
-        } else {
-            tokio::select! {
-                biased;
-                () = self.wait_for_cancel() => {
-                    let msg = format!("WebDAV PROPFIND '{wire_path}' cancelled while reading body");
+                req.send().await
+            };
+            let resp = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let msg = format_http_transport_error(
+                        err,
+                        &op_label,
+                        self.connect_timeout,
+                        self.read_timeout,
+                    );
+                    if !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(map_cancel(&format!(
+                                "WebDAV {op_label} cancelled during retry backoff"
+                            )));
+                        }
+                        continue;
+                    }
                     return Err(if is_root_op {
                         StorageError::RootUnavailable(msg)
                     } else {
                         StorageError::Transient(msg)
                     });
                 }
-                res = resp.bytes() => res,
+            };
+
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 307 | 308) {
+                return Ok(RawPropfindResult::Redirect);
             }
-        };
-        let body = body_res.map_err(|err| {
-            let msg = format_http_transport_error(
-                err,
-                &format!("reading PROPFIND '{wire_path}' body"),
-                self.connect_timeout,
-                self.read_timeout,
-            );
-            if is_root_op {
-                StorageError::RootUnavailable(msg)
+            if status >= 400 {
+                let retry_after_secs = retry_after_from_reqwest(&resp);
+                if is_retryable_http_status(status)
+                    && !is_cancel_active(self.cancel.as_ref())
+                    && self.retry_policy.should_retry(attempt, true)
+                {
+                    let retry_after = retry_after_secs.map(Duration::from_secs);
+                    let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                    attempt = attempt.saturating_add(1);
+                    drop(resp);
+                    if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                        return Err(map_cancel(&format!(
+                            "WebDAV {op_label} cancelled during retry backoff"
+                        )));
+                    }
+                    continue;
+                }
+                return Ok(RawPropfindResult::HttpError {
+                    status,
+                    retry_after_secs,
+                    detail: format!("PROPFIND '{wire_path}' returned HTTP {status}"),
+                });
+            }
+
+            if let Some(len) = resp.content_length()
+                && len > MAX_PROPFIND_XML_BYTES as u64
+            {
+                return Err(StorageError::Transient(format!(
+                    "PROPFIND '{wire_path}' response exceeds {MAX_PROPFIND_XML_BYTES} bytes"
+                )));
+            }
+            let body_res = if sumsync_storage::is_in_cleanup_scope() {
+                resp.bytes().await
             } else {
-                StorageError::Transient(msg)
-            }
-        })?;
-        let entries = parse_multistatus(&body).map_err(|err| {
-            StorageError::Transient(format!(
-                "invalid PROPFIND XML for '{wire_path}' (fail closed): {err}"
-            ))
-        })?;
-        Ok(RawPropfindResult::Ok(entries))
+                tokio::select! {
+                    biased;
+                    () = self.wait_for_cancel() => {
+                        let msg = format!("WebDAV PROPFIND '{wire_path}' cancelled while reading body");
+                        return Err(if is_root_op {
+                            StorageError::RootUnavailable(msg)
+                        } else {
+                            StorageError::Transient(msg)
+                        });
+                    }
+                    res = resp.bytes() => res,
+                }
+            };
+            let body = match body_res {
+                Ok(body) => body,
+                Err(err) => {
+                    let msg = format_http_transport_error(
+                        err,
+                        &format!("reading PROPFIND '{wire_path}' body"),
+                        self.connect_timeout,
+                        self.read_timeout,
+                    );
+                    if !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(map_cancel(&format!(
+                                "WebDAV {op_label} cancelled during retry backoff"
+                            )));
+                        }
+                        continue;
+                    }
+                    return Err(if is_root_op {
+                        StorageError::RootUnavailable(msg)
+                    } else {
+                        StorageError::Transient(msg)
+                    });
+                }
+            };
+            let entries = parse_multistatus(&body).map_err(|err| {
+                StorageError::Transient(format!(
+                    "invalid PROPFIND XML for '{wire_path}' (fail closed): {err}"
+                ))
+            })?;
+            return Ok(RawPropfindResult::Ok(entries));
+        }
     }
 
     async fn propfind_entries(
@@ -653,7 +704,7 @@ struct MoveRawResponse {
     meta: DavResponseMeta,
 }
 
-async fn send_move_raw(
+async fn send_move_once(
     endpoint: &WebDavEndpoint,
     from_wire: &str,
     to_wire: &str,
@@ -667,33 +718,209 @@ async fn send_move_raw(
     let dst_url = endpoint.full_url_for_wire(to_wire);
     let method = reqwest::Method::from_bytes(b"MOVE")
         .map_err(|e| StorageError::Permanent(format!("invalid MOVE method: {e}")))?;
+    let if_hdr = dest_if_etag.map(|dst_etag| format_rfc4918_if_header(&dst_url, dst_etag));
+    let op_label = format!("MOVE '{from_wire}' -> '{to_wire}'");
 
     let mut req = client
         .request(method, &src_url)
         .header("Destination", &dst_url)
         .header("Overwrite", overwrite);
-    if let Some(auth_val) = auth {
+    if let Some(ref auth_val) = auth {
         req = req.header(
             reqwest::header::AUTHORIZATION,
-            WebDavEndpoint::sensitive_auth_header(&auth_val)?,
+            WebDavEndpoint::sensitive_auth_header(auth_val)?,
         );
     }
     if let Some(etag) = if_match {
         req = req.header(reqwest::header::IF_MATCH, etag);
     }
-    if let Some(dst_etag) = dest_if_etag {
-        let if_hdr = format_rfc4918_if_header(&dst_url, dst_etag);
-        req = req.header("If", if_hdr);
+    if let Some(ref if_val) = if_hdr {
+        req = req.header("If", if_val);
+    }
+
+    let resp = send_dav_request(endpoint, req, &op_label, false, true).await?;
+    let status = resp.status().as_u16();
+    let retry_after_secs = retry_after_from_reqwest(&resp);
+    let meta = DavResponseMeta::from_reqwest(&resp);
+    Ok(MoveRawResponse {
+        status,
+        retry_after_secs,
+        meta,
+    })
+}
+
+async fn send_move_raw(
+    endpoint: &WebDavEndpoint,
+    from_wire: &str,
+    to_wire: &str,
+    overwrite: &'static str,
+    if_match: Option<&str>,
+    dest_if_etag: Option<&str>,
+) -> Result<MoveRawResponse, StorageError> {
+    let op_label = format!("MOVE '{from_wire}' -> '{to_wire}'");
+    let mut attempt = 0_u32;
+
+    loop {
+        let resp = match send_move_once(
+            endpoint,
+            from_wire,
+            to_wire,
+            overwrite,
+            if_match,
+            dest_if_etag,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !is_retryable_storage_error(&err, false)
+                    || is_cancel_active(endpoint.cancel.as_ref())
+                    || !endpoint.retry_policy.should_retry(attempt, true)
+                {
+                    return Err(err);
+                }
+                let delay = endpoint.retry_policy.jittered_delay(attempt, None);
+                attempt = attempt.saturating_add(1);
+                if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV {op_label} cancelled during retry backoff"
+                    )));
+                }
+                continue;
+            }
+        };
+        if is_retryable_http_status(resp.status)
+            && !is_cancel_active(endpoint.cancel.as_ref())
+            && endpoint.retry_policy.should_retry(attempt, true)
+        {
+            let retry_after = resp.retry_after_secs.map(Duration::from_secs);
+            let delay = endpoint.retry_policy.jittered_delay(attempt, retry_after);
+            attempt = attempt.saturating_add(1);
+            if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV {op_label} cancelled during retry backoff"
+                )));
+            }
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
+/// Sends a `MOVE` with bounded `RetryPolicy` retries, re-verifying source/destination via
+/// `stat_wire` + `verify_expected_state` whenever the corresponding strong server-side
+/// precondition header (`If-Match` / RFC 4918 `If:`) is absent (**I2** / **I12**).
+///
+/// When `verify_before_first` is `true`, also verifies `reverify_src`/`reverify_dst` strictly
+/// before the initial `MOVE` attempt (used by atomic `write_stream` after `before_commit` and
+/// by missing-parent `404`/`409` replays after `ensure_parent_dirs`).
+#[allow(clippy::too_many_arguments)]
+async fn send_move_reverified(
+    endpoint: &WebDavEndpoint,
+    from_wire: &str,
+    to_wire: &str,
+    overwrite: &'static str,
+    if_match: Option<&str>,
+    dest_if_etag: Option<&str>,
+    reverify_src: Option<(
+        &RelPath,
+        &ExpectedEntryState,
+        &sumsync_model::EndpointCapabilities,
+    )>,
+    reverify_dst: Option<(
+        &RelPath,
+        &ExpectedEntryState,
+        &sumsync_model::EndpointCapabilities,
+    )>,
+    verify_before_first: bool,
+) -> Result<MoveRawResponse, StorageError> {
+    if reverify_src.is_none() && reverify_dst.is_none() {
+        return send_move_raw(
+            endpoint,
+            from_wire,
+            to_wire,
+            overwrite,
+            if_match,
+            dest_if_etag,
+        )
+        .await;
+    }
+
+    if verify_before_first {
+        if let Some((src_path, expected_src, caps)) = reverify_src {
+            let actual_src = stat_wire(endpoint, src_path, from_wire, false).await?;
+            verify_expected_state(src_path, expected_src, actual_src.as_ref(), caps)?;
+        }
+        if let Some((dst_path, expected_dst, caps)) = reverify_dst {
+            let actual_final = stat_wire(endpoint, dst_path, to_wire, false).await?;
+            verify_expected_state(dst_path, expected_dst, actual_final.as_ref(), caps)?;
+        }
     }
 
     let op_label = format!("MOVE '{from_wire}' -> '{to_wire}'");
-    let resp = send_dav_request(endpoint, req, &op_label, false, true).await?;
-    let meta = DavResponseMeta::from_reqwest(&resp);
-    Ok(MoveRawResponse {
-        status: resp.status().as_u16(),
-        retry_after_secs: retry_after_from_reqwest(&resp),
-        meta,
-    })
+    let mut attempt = 0_u32;
+
+    loop {
+        let resp = match send_move_once(
+            endpoint,
+            from_wire,
+            to_wire,
+            overwrite,
+            if_match,
+            dest_if_etag,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !is_retryable_storage_error(&err, false)
+                    || is_cancel_active(endpoint.cancel.as_ref())
+                    || !endpoint.retry_policy.should_retry(attempt, true)
+                {
+                    return Err(err);
+                }
+                let delay = endpoint.retry_policy.jittered_delay(attempt, None);
+                attempt = attempt.saturating_add(1);
+                if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV {op_label} cancelled during retry backoff"
+                    )));
+                }
+                if let Some((src_path, expected_src, caps)) = reverify_src {
+                    let actual_src = stat_wire(endpoint, src_path, from_wire, false).await?;
+                    verify_expected_state(src_path, expected_src, actual_src.as_ref(), caps)?;
+                }
+                if let Some((dst_path, expected_dst, caps)) = reverify_dst {
+                    let actual_dst = stat_wire(endpoint, dst_path, to_wire, false).await?;
+                    verify_expected_state(dst_path, expected_dst, actual_dst.as_ref(), caps)?;
+                }
+                continue;
+            }
+        };
+        if is_retryable_http_status(resp.status)
+            && !is_cancel_active(endpoint.cancel.as_ref())
+            && endpoint.retry_policy.should_retry(attempt, true)
+        {
+            let retry_after = resp.retry_after_secs.map(Duration::from_secs);
+            let delay = endpoint.retry_policy.jittered_delay(attempt, retry_after);
+            attempt = attempt.saturating_add(1);
+            if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV {op_label} cancelled during retry backoff"
+                )));
+            }
+            if let Some((src_path, expected_src, caps)) = reverify_src {
+                let actual_src = stat_wire(endpoint, src_path, from_wire, false).await?;
+                verify_expected_state(src_path, expected_src, actual_src.as_ref(), caps)?;
+            }
+            if let Some((dst_path, expected_dst, caps)) = reverify_dst {
+                let actual_dst = stat_wire(endpoint, dst_path, to_wire, false).await?;
+                verify_expected_state(dst_path, expected_dst, actual_dst.as_ref(), caps)?;
+            }
+            continue;
+        }
+        return Ok(resp);
+    }
 }
 
 /// Validates that a mutating WebDAV HTTP response (`PUT` / `MOVE` / `DELETE`) returned `2xx`.
@@ -1078,6 +1305,93 @@ async fn send_put_raw(
     })
 }
 
+/// Sends a buffered `PUT` (`<= 8 MiB`) with bounded `RetryPolicy` retries on transient HTTP
+/// statuses (`408`/`429`/`500`/`502`/`503`/`504`) and transport errors (§8.3.5, §8.4.2).
+///
+/// **Precondition re-verification after backoff (I2 / I4 / I12):**
+/// - For `If-None-Match: *` on servers where `!endpoint.supports_if_none_match()`, sleeps FIRST
+///   and then re-runs `stat_wire` immediately before EVERY retry (including `429`/`503` retries),
+///   failing closed with `PreconditionFailed` if the resource now exists.
+/// - For unconditional overwrite `PUT`s (`if_match == None && if_none_match == None`) when
+///   `expected_unconditional` is provided, sleeps FIRST and then re-verifies `stat_wire` +
+///   `verify_expected_state` immediately before EVERY retry.
+async fn send_put_with_retry(
+    endpoint: &WebDavEndpoint,
+    wire_path: &str,
+    path_for_err: &RelPath,
+    payload: Bytes,
+    if_match: Option<&str>,
+    if_none_match: Option<&'static str>,
+    expected_unconditional: Option<(&ExpectedEntryState, &sumsync_model::EndpointCapabilities)>,
+) -> Result<PutRawResponse, StorageError> {
+    let op_label = format!("PUT '{wire_path}'");
+    let mut attempt = 0_u32;
+
+    loop {
+        let res = send_put_raw(
+            endpoint,
+            wire_path,
+            payload.clone(),
+            if_match,
+            if_none_match,
+        )
+        .await;
+
+        let retry_after = match res {
+            Ok(resp) => {
+                if !is_retryable_http_status(resp.status) {
+                    return Ok(resp);
+                }
+                if is_cancel_active(endpoint.cancel.as_ref())
+                    || !endpoint.retry_policy.should_retry(attempt, true)
+                {
+                    return Ok(resp);
+                }
+                resp.retry_after_secs.map(Duration::from_secs)
+            }
+            Err(err) => {
+                if !is_retryable_storage_error(&err, false)
+                    || is_cancel_active(endpoint.cancel.as_ref())
+                    || !endpoint.retry_policy.should_retry(attempt, true)
+                {
+                    return Err(err);
+                }
+                None
+            }
+        };
+
+        // Sleep FIRST so re-verification reflects state immediately before the retry attempt.
+        let delay = endpoint.retry_policy.jittered_delay(attempt, retry_after);
+        attempt = attempt.saturating_add(1);
+        if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+            return Err(StorageError::Transient(format!(
+                "WebDAV {op_label} cancelled during retry backoff"
+            )));
+        }
+
+        if if_none_match == Some("*") && !endpoint.supports_if_none_match() {
+            match stat_wire(endpoint, path_for_err, wire_path, false).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path_for_err.clone(),
+                        reason: format!(
+                            "resource exists at '{wire_path}' before If-None-Match: * PUT retry on unverified server; refusing to clobber"
+                        ),
+                    });
+                }
+                Err(stat_err) => return Err(stat_err),
+            }
+        } else if if_match.is_none()
+            && if_none_match.is_none()
+            && let Some((expected, caps)) = expected_unconditional
+        {
+            let actual = stat_wire(endpoint, path_for_err, wire_path, false).await?;
+            verify_expected_state(path_for_err, expected, actual.as_ref(), caps)?;
+        }
+    }
+}
+
 async fn send_put_bytes(
     endpoint: &WebDavEndpoint,
     wire_path: &str,
@@ -1086,7 +1400,16 @@ async fn send_put_bytes(
     if_match: Option<&str>,
     if_none_match: Option<&'static str>,
 ) -> Result<DavResponseMeta, StorageError> {
-    let resp = send_put_raw(endpoint, wire_path, payload, if_match, if_none_match).await?;
+    let resp = send_put_with_retry(
+        endpoint,
+        wire_path,
+        path_for_err,
+        payload,
+        if_match,
+        if_none_match,
+        None,
+    )
+    .await?;
     check_dav_2xx_status(
         "PUT",
         resp.status,
@@ -1111,21 +1434,58 @@ async fn send_mkcol_raw(
     let url = endpoint.full_url_for_wire(dir_wire);
     let method = reqwest::Method::from_bytes(b"MKCOL")
         .map_err(|e| StorageError::Permanent(format!("invalid MKCOL method: {e}")))?;
-
-    let mut req = client.request(method, &url);
-    if let Some(auth_val) = auth {
-        req = req.header(
-            reqwest::header::AUTHORIZATION,
-            WebDavEndpoint::sensitive_auth_header(&auth_val)?,
-        );
-    }
-
     let op_label = format!("MKCOL '{dir_wire}'");
-    let resp = send_dav_request(endpoint, req, &op_label, false, true).await?;
-    Ok(MkcolRawResponse {
-        status: resp.status().as_u16(),
-        retry_after_secs: retry_after_from_reqwest(&resp),
-    })
+    let mut attempt = 0_u32;
+
+    loop {
+        let mut req = client.request(method.clone(), &url);
+        if let Some(ref auth_val) = auth {
+            req = req.header(
+                reqwest::header::AUTHORIZATION,
+                WebDavEndpoint::sensitive_auth_header(auth_val)?,
+            );
+        }
+
+        let resp = match send_dav_request(endpoint, req, &op_label, false, true).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !is_cancel_active(endpoint.cancel.as_ref())
+                    && endpoint.retry_policy.should_retry(attempt, true)
+                {
+                    let delay = endpoint.retry_policy.jittered_delay(attempt, None);
+                    attempt = attempt.saturating_add(1);
+                    if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+                        return Err(StorageError::Transient(format!(
+                            "WebDAV {op_label} cancelled during retry backoff"
+                        )));
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status().as_u16();
+        let retry_after_secs = retry_after_from_reqwest(&resp);
+        if is_retryable_http_status(status)
+            && !is_cancel_active(endpoint.cancel.as_ref())
+            && endpoint.retry_policy.should_retry(attempt, true)
+        {
+            let retry_after = retry_after_secs.map(Duration::from_secs);
+            let delay = endpoint.retry_policy.jittered_delay(attempt, retry_after);
+            attempt = attempt.saturating_add(1);
+            drop(resp);
+            if sleep_backoff_cancellable(delay, endpoint.cancel.as_ref()).await {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV {op_label} cancelled during retry backoff"
+                )));
+            }
+            continue;
+        }
+        return Ok(MkcolRawResponse {
+            status,
+            retry_after_secs,
+        });
+    }
 }
 
 struct DeleteRawResponse {
@@ -1133,7 +1493,7 @@ struct DeleteRawResponse {
     retry_after_secs: Option<u64>,
 }
 
-async fn send_delete_raw(
+async fn send_delete_once(
     endpoint: &WebDavEndpoint,
     wire_path: &str,
     if_match: Option<&str>,
@@ -1142,22 +1502,74 @@ async fn send_delete_raw(
     let client = endpoint.stream_client().await?;
     let auth = endpoint.basic_auth_header().await?;
     let url = endpoint.full_url_for_wire(wire_path);
+    let op_label = format!("DELETE '{wire_path}'");
     let mut req = client.delete(&url);
-    if let Some(auth_val) = auth {
+    if let Some(ref auth_val) = auth {
         req = req.header(
             reqwest::header::AUTHORIZATION,
-            WebDavEndpoint::sensitive_auth_header(&auth_val)?,
+            WebDavEndpoint::sensitive_auth_header(auth_val)?,
         );
     }
     if let Some(etag) = if_match {
         req = req.header(reqwest::header::IF_MATCH, etag);
     }
-    let op_label = format!("DELETE '{wire_path}'");
     let resp = send_dav_request(endpoint, req, &op_label, false, cancellable).await?;
     Ok(DeleteRawResponse {
         status: resp.status().as_u16(),
         retry_after_secs: retry_after_from_reqwest(&resp),
     })
+}
+
+async fn send_delete_raw(
+    endpoint: &WebDavEndpoint,
+    wire_path: &str,
+    if_match: Option<&str>,
+    cancellable: bool,
+) -> Result<DeleteRawResponse, StorageError> {
+    let op_label = format!("DELETE '{wire_path}'");
+    let cancel_opt = if cancellable {
+        endpoint.cancel.as_ref()
+    } else {
+        None
+    };
+    let mut attempt = 0_u32;
+
+    loop {
+        let resp = match send_delete_once(endpoint, wire_path, if_match, cancellable).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !is_retryable_storage_error(&err, false)
+                    || is_cancel_active(cancel_opt)
+                    || !endpoint.retry_policy.should_retry(attempt, true)
+                {
+                    return Err(err);
+                }
+                let delay = endpoint.retry_policy.jittered_delay(attempt, None);
+                attempt = attempt.saturating_add(1);
+                if sleep_backoff_cancellable(delay, cancel_opt).await {
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV {op_label} cancelled during retry backoff"
+                    )));
+                }
+                continue;
+            }
+        };
+        if is_retryable_http_status(resp.status)
+            && !is_cancel_active(cancel_opt)
+            && endpoint.retry_policy.should_retry(attempt, true)
+        {
+            let retry_after = resp.retry_after_secs.map(Duration::from_secs);
+            let delay = endpoint.retry_policy.jittered_delay(attempt, retry_after);
+            attempt = attempt.saturating_add(1);
+            if sleep_backoff_cancellable(delay, cancel_opt).await {
+                return Err(StorageError::Transient(format!(
+                    "WebDAV {op_label} cancelled during retry backoff"
+                )));
+            }
+            continue;
+        }
+        return Ok(resp);
+    }
 }
 
 /// Dynamically probes:
@@ -1690,24 +2102,60 @@ impl StorageEndpoint for WebDavEndpoint {
         let auth = self.basic_auth_header().await?;
         let url = self.full_url_for_wire(&wire);
 
-        let mut req = client.get(&url);
-        if let Some(auth_val) = auth {
-            req = req.header(
-                reqwest::header::AUTHORIZATION,
-                WebDavEndpoint::sensitive_auth_header(&auth_val)?,
-            );
-        }
-        if let Some(ref etag) = strong_etag {
-            req = req.header(reqwest::header::IF_MATCH, etag);
-        }
-        if offset > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-        }
-
         let op_label = format!("GET '{wire}'");
-        let mut resp = send_dav_request(self, req, &op_label, false, true).await?;
-        let status = resp.status().as_u16();
-        let retry_after_secs = retry_after_from_reqwest(&resp);
+        let mut attempt = 0_u32;
+        let (mut resp, status, retry_after_secs) = loop {
+            let mut req = client.get(&url);
+            if let Some(ref auth_val) = auth {
+                req = req.header(
+                    reqwest::header::AUTHORIZATION,
+                    WebDavEndpoint::sensitive_auth_header(auth_val)?,
+                );
+            }
+            if let Some(ref etag) = strong_etag {
+                req = req.header(reqwest::header::IF_MATCH, etag);
+            }
+            if offset > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+            }
+
+            let resp = match send_dav_request(self, req, &op_label, false, true).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(StorageError::Transient(format!(
+                                "WebDAV {op_label} cancelled during retry backoff"
+                            )));
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            let status = resp.status().as_u16();
+            let retry_after_secs = retry_after_from_reqwest(&resp);
+            if is_retryable_http_status(status)
+                && !is_cancel_active(self.cancel.as_ref())
+                && self.retry_policy.should_retry(attempt, true)
+            {
+                let retry_after = retry_after_secs.map(Duration::from_secs);
+                let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                attempt = attempt.saturating_add(1);
+                drop(resp);
+                if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                    return Err(StorageError::Transient(format!(
+                        "WebDAV {op_label} cancelled during retry backoff"
+                    )));
+                }
+                continue;
+            }
+            break (resp, status, retry_after_secs);
+        };
 
         if status == 416 {
             return Err(StorageError::PreconditionFailed {
@@ -1967,26 +2415,45 @@ impl StorageEndpoint for WebDavEndpoint {
         let used_dir_cache = ensure_parent_dirs(self, &target_wire, path, bypass_dir_cache).await?;
 
         let (bytes_written, stream_hash, commit_meta) = if caps.supports_atomic_rename {
-            // --- Atomic path: exclusive stream PUT temp (<= 256 KiB in flight) -> before_commit -> MOVE ---
-            let (bytes_written, stream_hash, _hook_hash, _temp_meta) = match stream_put_with_hash(
-                self,
-                &temp_wire,
-                path,
-                total_size,
-                stream,
-                None,
-                Some("*"),
-                None,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(err) => {
+            // --- Atomic path: exclusive temp PUT (buffered & retryable <= 8 MiB; streaming > 8 MiB) -> before_commit -> MOVE ---
+            let (bytes_written, stream_hash) = if total_size <= WEBDAV_STREAM_BUFFER_BYTES as u64 {
+                let (payload, stream_hash) =
+                    read_bounded_with_hash(self, stream, path, total_size).await?;
+                let bytes_written = payload.len() as u64;
+                if let Err(err) =
+                    send_put_bytes(self, &temp_wire, path, payload, None, Some("*")).await
+                {
                     // Do not unlink a pre-existing temp file rejected by `If-None-Match: *` (412).
                     if !matches!(err, StorageError::PreconditionFailed { .. }) {
                         let _ = send_delete_raw(self, &temp_wire, None, false).await;
                     }
                     return Err(err);
+                }
+                (bytes_written, stream_hash)
+            } else {
+                // Large streaming temp PUT (> 8 MiB): never retry already-consumed body mid-stream (**I4**).
+                match stream_put_with_hash(
+                    self,
+                    &temp_wire,
+                    path,
+                    total_size,
+                    stream,
+                    None,
+                    Some("*"),
+                    None,
+                )
+                .await
+                {
+                    Ok((bytes_written, stream_hash, _hook_hash, _temp_meta)) => {
+                        (bytes_written, stream_hash)
+                    }
+                    Err(err) => {
+                        // Do not unlink a pre-existing temp file rejected by `If-None-Match: *` (412).
+                        if !matches!(err, StorageError::PreconditionFailed { .. }) {
+                            let _ = send_delete_raw(self, &temp_wire, None, false).await;
+                        }
+                        return Err(err);
+                    }
                 }
             };
 
@@ -2024,30 +2491,25 @@ impl StorageEndpoint for WebDavEndpoint {
             } else {
                 None
             };
+            let needs_dest_reverify =
+                overwrite == "T" && dest_if_etag.is_none() && expected_target.is_some();
             // When overwriting without a strong ETag (weak/absent ETag servers cannot enforce
             // RFC 4918 `If:` on `MOVE`), re-stat `target_wire` strictly after `before_commit`
-            // and verification before committing (**I12**).
-            if overwrite == "T"
-                && dest_if_etag.is_none()
-                && let Some(expected) = expected_target
-            {
-                let final_check: Result<(), StorageError> = async {
-                    let actual_final = stat_wire(self, path, &target_wire, false).await?;
-                    verify_expected_state(path, expected, actual_final.as_ref(), &caps)
-                }
-                .await;
-                if let Err(err) = final_check {
-                    let _ = send_delete_raw(self, &temp_wire, None, false).await;
-                    return Err(err);
-                }
-            }
-            let mut mv = match send_move_raw(
+            // and verification before committing (**I12**), and again after every backoff sleep.
+            let mut mv = match send_move_reverified(
                 self,
                 &temp_wire,
                 &target_wire,
                 overwrite,
                 None,
                 dest_if_etag,
+                None,
+                if needs_dest_reverify {
+                    expected_target.map(|exp| (path, exp, &caps))
+                } else {
+                    None
+                },
+                true,
             )
             .await
             {
@@ -2064,13 +2526,20 @@ impl StorageEndpoint for WebDavEndpoint {
                     let _ = send_delete_raw(self, &temp_wire, None, false).await;
                     return Err(err);
                 }
-                mv = match send_move_raw(
+                mv = match send_move_reverified(
                     self,
                     &temp_wire,
                     &target_wire,
                     overwrite,
                     None,
                     dest_if_etag,
+                    None,
+                    if needs_dest_reverify {
+                        expected_target.map(|exp| (path, exp, &caps))
+                    } else {
+                        None
+                    },
+                    true,
                 )
                 .await
                 {
@@ -2113,21 +2582,42 @@ impl StorageEndpoint for WebDavEndpoint {
                     .run()
                     .await?
                     .unwrap_or_else(|| stream_hash.clone());
-                let put_resp = sumsync_storage::with_uncancellable_cleanup(async {
-                    let first =
-                        send_put_raw(self, &target_wire, payload.clone(), if_match, if_none_match)
-                            .await?;
+                // Keep retry backoff outside `with_uncancellable_cleanup` so cooperative cancel
+                // aborts Retry-After/backoff sleeps promptly instead of blocking up to 3,600 s.
+                let expected_unconditional = if !expect_absent && if_match.is_none() {
+                    expected_target.map(|exp| (exp, &caps))
+                } else {
+                    None
+                };
+                let first = send_put_with_retry(
+                    self,
+                    &target_wire,
+                    path,
+                    payload.clone(),
+                    if_match,
+                    if_none_match,
+                    expected_unconditional,
+                )
+                .await?;
+                let put_resp =
                     if used_dir_cache && matches!(first.status, 404 | 409) && parent_dir != "/" {
                         // Cached parent dir was removed concurrently; invalidate, recreate,
                         // and replay the buffered PUT once without re-running `before_commit`.
                         self.invalidate_dir_cache(&parent_dir);
                         ensure_parent_dirs(self, &target_wire, path, true).await?;
-                        send_put_raw(self, &target_wire, payload, if_match, if_none_match).await
+                        send_put_with_retry(
+                            self,
+                            &target_wire,
+                            path,
+                            payload,
+                            if_match,
+                            if_none_match,
+                            expected_unconditional,
+                        )
+                        .await?
                     } else {
-                        Ok(first)
-                    }
-                })
-                .await?;
+                        first
+                    };
                 check_dav_2xx_status(
                     "PUT",
                     put_resp.status,
@@ -2261,25 +2751,42 @@ impl StorageEndpoint for WebDavEndpoint {
             None
         };
 
-        let mut mv = send_move_raw(
+        let reverify_src = if src_if_match.is_none() {
+            Some((from, expected_source, &caps))
+        } else {
+            None
+        };
+        let reverify_dst =
+            if !caps.supports_atomic_rename || (expected_target.exists && dst_if_etag.is_none()) {
+                Some((to, expected_target, &caps))
+            } else {
+                None
+            };
+        let mut mv = send_move_reverified(
             self,
             &move_from,
             &move_to,
             overwrite,
             src_if_match.as_deref(),
             dst_if_etag.as_deref(),
+            reverify_src,
+            reverify_dst,
+            false,
         )
         .await?;
         if used_dir_cache && matches!(mv.status, 404 | 409) && to_parent != "/" {
             self.invalidate_dir_cache(&to_parent);
             ensure_parent_dirs(self, &to_wire, to, true).await?;
-            mv = send_move_raw(
+            mv = send_move_reverified(
                 self,
                 &move_from,
                 &move_to,
                 overwrite,
                 src_if_match.as_deref(),
                 dst_if_etag.as_deref(),
+                reverify_src,
+                reverify_dst,
+                reverify_src.is_some() || reverify_dst.is_some(),
             )
             .await?;
         }
@@ -2324,45 +2831,140 @@ impl StorageEndpoint for WebDavEndpoint {
         };
 
         let is_dir = entry.kind == EntryKind::Directory;
-        let delete_wire = if is_dir {
+        let del = if is_dir {
             let dir_wire = dir_wire_path(&wire);
-            // RFC 4918 §9.6.1 collection DELETE is `Depth: infinity`: verify the directory is
-            // empty first using our panic-free PROPFIND parser so we never delete descendants.
-            let children = webdav_propfind_entries(self, &dir_wire, "1", false, Some(path)).await?;
             let root_abs = self.rooted_abs_path("/");
             let parent_abs = self.rooted_abs_path(&dir_wire);
-            let mut has_child = false;
-            for item in &children {
-                match classify_propfind_href(&item.href_path, &root_abs, &parent_abs) {
-                    Ok(HrefMatch::SelfEntry) => {}
-                    Ok(HrefMatch::Child(_)) => {
-                        has_child = true;
-                        break;
-                    }
-                    Err(err) => {
-                        return Err(StorageError::Transient(format!(
-                            "invalid PROPFIND href while verifying empty dir '{path}': {err}"
-                        )));
+            let mut attempt = 0_u32;
+
+            // RFC 4918 §9.6.1 collection DELETE is `Depth: infinity`: ALWAYS re-verify the
+            // directory is empty via `PROPFIND Depth: 1` immediately before every attempt
+            // (including retries after backoff) so files created concurrently during backoff
+            // are never recursively deleted (**I2**/**I10**).
+            loop {
+                let children =
+                    webdav_propfind_entries(self, &dir_wire, "1", false, Some(path)).await?;
+                let mut has_child = false;
+                for item in &children {
+                    match classify_propfind_href(&item.href_path, &root_abs, &parent_abs) {
+                        Ok(HrefMatch::SelfEntry) => {}
+                        Ok(HrefMatch::Child(_)) => {
+                            has_child = true;
+                            break;
+                        }
+                        Err(err) => {
+                            return Err(StorageError::Transient(format!(
+                                "invalid PROPFIND href while verifying empty dir '{path}': {err}"
+                            )));
+                        }
                     }
                 }
+                if has_child {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: "refusing to delete non-empty WebDAV directory".to_owned(),
+                    });
+                }
+
+                let resp = match send_delete_once(self, &dir_wire, None, true).await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if !is_retryable_storage_error(&err, false)
+                            || is_cancel_active(self.cancel.as_ref())
+                            || !self.retry_policy.should_retry(attempt, true)
+                        {
+                            return Err(err);
+                        }
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(StorageError::Transient(format!(
+                                "WebDAV DELETE '{dir_wire}' cancelled during retry backoff"
+                            )));
+                        }
+                        continue;
+                    }
+                };
+                if is_retryable_http_status(resp.status)
+                    && !is_cancel_active(self.cancel.as_ref())
+                    && self.retry_policy.should_retry(attempt, true)
+                {
+                    let retry_after = resp.retry_after_secs.map(Duration::from_secs);
+                    let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                    attempt = attempt.saturating_add(1);
+                    if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                        return Err(StorageError::Transient(format!(
+                            "WebDAV DELETE '{dir_wire}' cancelled during retry backoff"
+                        )));
+                    }
+                    continue;
+                }
+                break resp;
             }
-            if has_child {
-                return Err(StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: "refusing to delete non-empty WebDAV directory".to_owned(),
-                });
+        } else {
+            let if_match =
+                strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()));
+            if let Some(etag) = if_match {
+                send_delete_raw(self, &wire, Some(&etag), true).await?
+            } else {
+                // Weak/absent-ETag server: re-verify entry state after every backoff sleep
+                // before retrying DELETE so concurrent edits are never silently deleted (**I2**).
+                let mut attempt = 0_u32;
+                loop {
+                    let resp = match send_delete_once(self, &wire, None, true).await {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            if !is_retryable_storage_error(&err, false)
+                                || is_cancel_active(self.cancel.as_ref())
+                                || !self.retry_policy.should_retry(attempt, true)
+                            {
+                                return Err(err);
+                            }
+                            let delay = self.retry_policy.jittered_delay(attempt, None);
+                            attempt = attempt.saturating_add(1);
+                            if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                                return Err(StorageError::Transient(format!(
+                                    "WebDAV DELETE '{wire}' cancelled during retry backoff"
+                                )));
+                            }
+                            let refreshed = stat_wire(self, path, &wire, false).await?;
+                            if refreshed.is_none() {
+                                self.forget_raw_rel(path);
+                                return Ok(());
+                            }
+                            verify_expected_state(path, expected, refreshed.as_ref(), &caps)?;
+                            continue;
+                        }
+                    };
+                    if is_retryable_http_status(resp.status)
+                        && !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let retry_after = resp.retry_after_secs.map(Duration::from_secs);
+                        let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(StorageError::Transient(format!(
+                                "WebDAV DELETE '{wire}' cancelled during retry backoff"
+                            )));
+                        }
+                        let refreshed = stat_wire(self, path, &wire, false).await?;
+                        if refreshed.is_none() {
+                            self.forget_raw_rel(path);
+                            return Ok(());
+                        }
+                        verify_expected_state(path, expected, refreshed.as_ref(), &caps)?;
+                        continue;
+                    }
+                    break resp;
+                }
             }
-            dir_wire
+        };
+        let delete_wire = if is_dir {
+            dir_wire_path(&wire)
         } else {
             wire.clone()
         };
-        let if_match = if is_dir {
-            None
-        } else {
-            strong_if_match_value(expected.etag.as_deref().or(entry.etag.as_deref()))
-        };
-
-        let del = send_delete_raw(self, &delete_wire, if_match.as_deref(), true).await?;
         if del.status == 404 || (200..300).contains(&del.status) {
             self.forget_raw_rel(path);
             if is_dir {

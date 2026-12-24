@@ -2527,3 +2527,48 @@ async fn scan_fails_closed_when_directory_vanishes_between_readdir_and_lstat() {
     );
     env.server.shutdown();
 }
+
+#[tokio::test]
+async fn sftp_idempotent_stat_and_read_stream_reconnect_transparently_on_transport_drop() {
+    use sumsync_remote::common::RetryPolicy;
+
+    let env = TestEnv::new(true).await;
+    env.seed_local("note.txt", b"sftp-retry-ok");
+
+    let ep = env.endpoint().with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        base_delay: std::time::Duration::ZERO,
+        max_delay: std::time::Duration::ZERO,
+        ..RetryPolicy::bounded_defaults()
+    });
+    ep.probe_root().await.expect("probe succeeds");
+
+    // 1. Transport drop during idempotent scan (`readdir`) reconnects automatically on the same call.
+    env.server.faults().arm_drop_next_transport_op();
+    let sumsync_storage::ScanResult::Full { snapshot, .. } = ep
+        .scan(None)
+        .await
+        .expect("scan must reconnect transparently on broken session drop")
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.entries.contains_key(&rel("note.txt")));
+
+    // 2. Subsequent stat and read_stream succeed cleanly on the reconnected pool.
+    let entry = ep
+        .stat(&rel("note.txt"))
+        .await
+        .expect("stat succeeds after reconnect")
+        .expect("note.txt exists");
+    assert_eq!(entry.size, b"sftp-retry-ok".len() as u64);
+
+    let mut rd = ep
+        .read_stream(&rel("note.txt"), 0)
+        .await
+        .expect("read_stream succeeds after reconnect");
+    let mut got = Vec::new();
+    rd.read_to_end(&mut got).await.expect("read payload");
+    assert_eq!(got, b"sftp-retry-ok");
+
+    env.server.shutdown();
+}

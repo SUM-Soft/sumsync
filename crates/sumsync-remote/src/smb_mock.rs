@@ -93,6 +93,10 @@ struct Inner {
     sharing_violation_hits: usize,
     /// Total number of `MockSmbFactory::connect` calls observed.
     connect_calls: usize,
+    /// Remaining simulated transient TCP connect failures before succeeding.
+    transient_connect_failures: usize,
+    /// Remaining simulated transient disconnect errors on idempotent ops before succeeding.
+    transient_disconnect_ops: usize,
 }
 
 impl Inner {
@@ -178,6 +182,8 @@ impl MockSmbBackend {
                 rename_calls: 0,
                 sharing_violation_hits: 0,
                 connect_calls: 0,
+                transient_connect_failures: 0,
+                transient_disconnect_ops: 0,
             })),
         }
     }
@@ -345,6 +351,17 @@ impl MockSmbBackend {
         self.lock().connect_calls
     }
 
+    /// Configures the next `count` `connect()` calls to fail with `StorageError::Transient`.
+    pub fn set_transient_connect_failures(&self, count: usize) {
+        self.lock().transient_connect_failures = count;
+    }
+
+    /// Configures the next `count` idempotent session ops (`stat`, `list_dir`, `create_dir`,
+    /// `read_stream`) to fail with `StorageError::Transient`.
+    pub fn set_transient_disconnect_ops(&self, count: usize) {
+        self.lock().transient_disconnect_ops = count;
+    }
+
     /// Builds an [`SmbEndpoint`] wired to this in-memory backend (zero-delay retries by default).
     ///
     /// # Errors
@@ -398,14 +415,26 @@ impl SmbSessionFactory for MockSmbFactory {
             .secret_store
             .get_secret(&self.password_secret_key)
             .await?;
-        let (expected_pw, share_available) = {
+        let (expected_pw, share_available, fail_transient) = {
             let mut inner = self.backend.lock();
             inner.connect_calls += 1;
+            let fail = if inner.transient_connect_failures > 0 {
+                inner.transient_connect_failures -= 1;
+                true
+            } else {
+                false
+            };
             (
                 inner.config.expected_password.clone(),
                 inner.config.share_available,
+                fail,
             )
         };
+        if fail_transient {
+            return Err(StorageError::Transient(
+                "simulated transient SMB TCP reset during connect".to_owned(),
+            ));
+        }
         if !share_available {
             return Err(map_nt_status(
                 NtStatus::BAD_NETWORK_NAME,
@@ -441,10 +470,16 @@ impl SmbSessionOps for MockSmbBackend {
         path: &str,
         _logical_path: Option<&RelPath>,
     ) -> Result<Option<SmbMeta>, StorageError> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if !inner.config.share_available {
             return Err(StorageError::RootUnavailable(
                 "share unavailable".to_owned(),
+            ));
+        }
+        if inner.transient_disconnect_ops > 0 {
+            inner.transient_disconnect_ops -= 1;
+            return Err(StorageError::Transient(
+                "simulated transient SMB disconnect during stat".to_owned(),
             ));
         }
         let cleaned = path.trim_matches(['/', '\\']).replace('\\', "/");
@@ -476,10 +511,16 @@ impl SmbSessionOps for MockSmbBackend {
     }
 
     async fn list_dir(&self, dir_path: &str) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if !inner.config.share_available {
             return Err(StorageError::RootUnavailable(
                 "share unavailable".to_owned(),
+            ));
+        }
+        if inner.transient_disconnect_ops > 0 {
+            inner.transient_disconnect_ops -= 1;
+            return Err(StorageError::Transient(
+                "simulated transient SMB disconnect during list_dir".to_owned(),
             ));
         }
         let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");

@@ -44,8 +44,9 @@ use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::common::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HTTP_READ_TIMEOUT_MS, RemoteFailureKind, RemoteProtocol,
-    RemoteSecretField, build_http_client, classify_remote_failure, extract_opendal_transport_error,
-    remote_secret_key, validate_remote_base_path, validate_remote_endpoint_url,
+    RemoteSecretField, RetryPolicy, build_http_client, classify_remote_failure,
+    extract_opendal_transport_error, remote_secret_key, validate_remote_base_path,
+    validate_remote_endpoint_url,
 };
 
 mod http;
@@ -161,6 +162,8 @@ pub struct S3Endpoint {
     pub(crate) connect_timeout: Duration,
     pub(crate) read_timeout: Duration,
     pub(crate) normalized_root: String,
+    pub(crate) retry_policy: RetryPolicy,
+    pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) operator: tokio::sync::OnceCell<Operator>,
     pub(crate) copy_client: tokio::sync::OnceCell<reqwest::Client>,
     pub(crate) state: RwLock<RuntimeState>,
@@ -227,6 +230,8 @@ impl S3Endpoint {
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             read_timeout: Duration::from_millis(DEFAULT_HTTP_READ_TIMEOUT_MS),
             normalized_root,
+            retry_policy: RetryPolicy::bounded_defaults(),
+            cancel: None,
             operator: tokio::sync::OnceCell::new(),
             copy_client: tokio::sync::OnceCell::new(),
             state: RwLock::new(RuntimeState::default()),
@@ -264,6 +269,21 @@ impl S3Endpoint {
     #[must_use]
     pub const fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
         self.read_timeout = read_timeout;
+        self
+    }
+
+    /// Overrides the bounded retry/backoff policy used for transient HTTP and transport retries.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Attaches a cooperative cancel signal (`true` when cancelled) so in-flight S3 HTTP
+    /// requests and retry backoff sleeps stop promptly on shutdown.
+    #[must_use]
+    pub fn with_cancel_signal(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -352,12 +372,17 @@ impl S3Endpoint {
                     builder = builder.enable_virtual_host_style();
                 }
 
-                let fetch =
-                    S3HttpFetch::new(self.connect_timeout, self.read_timeout).map_err(|err| {
-                        StorageError::Transient(format!(
-                            "failed to initialize pure-Rust HTTP/TLS client for S3: {err}"
-                        ))
-                    })?;
+                let fetch = S3HttpFetch::new(
+                    self.connect_timeout,
+                    self.read_timeout,
+                    self.retry_policy.clone(),
+                    self.cancel.clone(),
+                )
+                .map_err(|err| {
+                    StorageError::Transient(format!(
+                        "failed to initialize pure-Rust HTTP/TLS client for S3: {err}"
+                    ))
+                })?;
                 let op = Operator::new(builder)
                     .map_err(|err| StorageError::Permanent(format!("invalid S3 config: {err}")))?
                     .layer(HttpClientLayer::new(HttpClient::with(fetch)))
