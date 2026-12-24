@@ -1628,7 +1628,11 @@ async fn cleanup_unused_restore_backup_copy(
         || expected_original
             .mtime_ms
             .is_some_and(|m| m != live.mtime_ms)
-        || (expected_original.etag.is_some() && expected_original.etag != live.etag)
+        || (expected_original.etag.is_some()
+            && !crate::executor::etag_matches_or_graduated(
+                expected_original.etag.as_deref(),
+                live.etag.as_deref(),
+            ))
         || (expected_original.ctag.is_some() && expected_original.ctag != live.ctag)
         || (expected_original.file_id.is_some() && expected_original.file_id != live.file_id)
     {
@@ -2866,7 +2870,7 @@ fn source_stable_across_read(before: &FileEntry, after: &FileEntry) -> bool {
         && before.size == after.size
         && before.mtime_ms == after.mtime_ms
         && before.file_id == after.file_id
-        && before.etag == after.etag
+        && crate::executor::etag_matches_or_graduated(before.etag.as_deref(), after.etag.as_deref())
         && before.ctag == after.ctag
 }
 

@@ -2549,6 +2549,7 @@ impl WorkerEnv {
         let source_mutated = Arc::new(AtomicBool::new(false));
         let commit_started = Arc::new(AtomicBool::new(false));
         let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
+        let source_post_etag_cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let before_commit = {
             let src_ep = Arc::clone(&source_ep);
             let src_path = path.clone();
@@ -2557,6 +2558,7 @@ impl WorkerEnv {
             let mutated_flag = Arc::clone(&source_mutated);
             let commit_started_hook = Arc::clone(&commit_started);
             let hash_out = Arc::clone(&source_hash_cell);
+            let post_etag_out = Arc::clone(&source_post_etag_cell);
             let cancel_tok = self.cancel.clone();
             let lease_store = Arc::clone(&self.store);
             let lease_mon = self.lease_monitor.clone();
@@ -2644,6 +2646,12 @@ impl WorkerEnv {
                 {
                     let mut guard = hash_out.lock().unwrap_or_else(PoisonError::into_inner);
                     (*guard).clone_from(&computed);
+                }
+                if let Some(ref post) = post_stat
+                    && post.etag != src_pre.etag
+                {
+                    let mut guard = post_etag_out.lock().unwrap_or_else(PoisonError::into_inner);
+                    (*guard).clone_from(&post.etag);
                 }
                 // Record that `before_commit` approved target commit so any subsequent failure
                 // under cancellation transitions the journal row to `ReconcileRequired` rather
@@ -2886,6 +2894,13 @@ impl WorkerEnv {
             .or_else(|| receipt.entry.hash.clone());
 
         let mut updated_source = source_pre;
+        if let Some(graduated_etag) = source_post_etag_cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            updated_source.etag = Some(graduated_etag);
+        }
         if updated_source.hash.is_none() {
             updated_source.hash.clone_from(&verified_hash);
         }
@@ -5755,7 +5770,9 @@ fn entry_matches_snapshot_state(actual: &FileEntry, expected: &FileEntry) -> boo
     if expected.file_id.is_some() && actual.file_id != expected.file_id {
         return false;
     }
-    if expected.etag.is_some() && actual.etag != expected.etag {
+    if expected.etag.is_some()
+        && !etag_matches_or_graduated(expected.etag.as_deref(), actual.etag.as_deref())
+    {
         return false;
     }
     if expected.ctag.is_some() && actual.ctag != expected.ctag {
@@ -6179,6 +6196,36 @@ fn select_transfer_hash_alg(
     }
 }
 
+/// Compares an earlier `expected` `ETag` against a later `actual` `ETag`, permitting exact
+/// equality or a strictly one-way RFC 9110 weak-to-strong graduation (`W/<tag>` / `w/<tag>`
+/// -> strong `<tag>`, as Apache `mod_dav_fs` performs once a file's mtime passes the 1-second
+/// granularity window). Strong-to-weak downgrades and differing tags are always rejected.
+pub(crate) fn etag_matches_or_graduated(expected: Option<&str>, actual: Option<&str>) -> bool {
+    if expected == actual {
+        return true;
+    }
+    match (expected, actual) {
+        (Some(prev), Some(curr)) => {
+            let prev_t = prev.trim();
+            let curr_t = curr.trim();
+            if prev_t == curr_t {
+                return true;
+            }
+            let Some(inner) = prev_t
+                .strip_prefix("W/")
+                .or_else(|| prev_t.strip_prefix("w/"))
+            else {
+                return false;
+            };
+            !inner.is_empty()
+                && !inner.starts_with("W/")
+                && !inner.starts_with("w/")
+                && inner == curr_t
+        }
+        _ => false,
+    }
+}
+
 fn entry_matches_snapshot(current: &FileEntry, scanned: &FileEntry) -> bool {
     let ctag_matches = match (&scanned.ctag, &current.ctag) {
         (Some(s), Some(c)) => s == c,
@@ -6193,7 +6240,7 @@ fn entry_matches_snapshot(current: &FileEntry, scanned: &FileEntry) -> bool {
         && current.size == scanned.size
         && current.mtime_ms == scanned.mtime_ms
         && current.file_id == scanned.file_id
-        && current.etag == scanned.etag
+        && etag_matches_or_graduated(scanned.etag.as_deref(), current.etag.as_deref())
         && ctag_matches
 }
 
@@ -6202,7 +6249,7 @@ fn source_stable_across_read(before: &FileEntry, after: &FileEntry) -> bool {
         && before.size == after.size
         && before.mtime_ms == after.mtime_ms
         && before.file_id == after.file_id
-        && before.etag == after.etag
+        && etag_matches_or_graduated(before.etag.as_deref(), after.etag.as_deref())
         && before.ctag == after.ctag
 }
 
@@ -6451,3 +6498,84 @@ pub(crate) fn build_conflict_audit_events<'a>(
 
 // Compile-time check that StateError is mapped cleanly.
 const _: fn(StateError) -> RunnerError = RunnerError::from_state;
+
+#[cfg(test)]
+mod etag_graduation_tests {
+    use super::*;
+
+    fn sample_entry(etag: Option<&str>, size: u64, mtime_ms: i64) -> FileEntry {
+        FileEntry {
+            path: RelPath::new("server.txt").expect("valid relpath"),
+            kind: EntryKind::File,
+            size,
+            mtime_ms,
+            hash: None,
+            file_id: None,
+            etag: etag.map(str::to_owned),
+            ctag: None,
+            symlink_target: None,
+            unix_mode: None,
+        }
+    }
+
+    #[test]
+    fn etag_matches_or_graduated_allows_only_one_way_weak_to_strong() {
+        assert!(etag_matches_or_graduated(None, None));
+        assert!(etag_matches_or_graduated(Some("\"abc\""), Some("\"abc\"")));
+        assert!(etag_matches_or_graduated(
+            Some("W/\"abc\""),
+            Some("W/\"abc\"")
+        ));
+        assert!(etag_matches_or_graduated(
+            Some("W/\"abc\""),
+            Some("\"abc\"")
+        ));
+        assert!(etag_matches_or_graduated(
+            Some("w/\"abc\""),
+            Some("\"abc\"")
+        ));
+
+        // Strong -> weak downgrade, double-weak, mismatched tags, or missing tags MUST fail.
+        assert!(!etag_matches_or_graduated(
+            Some("\"abc\""),
+            Some("W/\"abc\"")
+        ));
+        assert!(!etag_matches_or_graduated(
+            Some("W/W/\"abc\""),
+            Some("W/\"abc\"")
+        ));
+        assert!(!etag_matches_or_graduated(
+            Some("W/\"abc\""),
+            Some("\"def\"")
+        ));
+        assert!(!etag_matches_or_graduated(Some("W/\"abc\""), None));
+        assert!(!etag_matches_or_graduated(None, Some("\"abc\"")));
+        assert!(!etag_matches_or_graduated(Some("W/"), Some("")));
+    }
+
+    #[test]
+    fn snapshot_and_source_stability_accept_weak_to_strong_only_when_metadata_matches() {
+        let scanned = sample_entry(Some("W/\"d-61a000\""), 13, 1_700_000_000_000);
+        let graduated = sample_entry(Some("\"d-61a000\""), 13, 1_700_000_000_000);
+        let mutated_size = sample_entry(Some("\"d-61a000\""), 14, 1_700_000_000_000);
+        let mutated_mtime = sample_entry(Some("\"d-61a000\""), 13, 1_700_000_001_000);
+        let mutated_tag = sample_entry(Some("\"d-61a001\""), 13, 1_700_000_000_000);
+
+        assert!(entry_matches_snapshot(&graduated, &scanned));
+        assert!(source_stable_across_read(&scanned, &graduated));
+        assert!(entry_matches_snapshot_state(&graduated, &scanned));
+
+        // Reverse direction (strong -> weak) must fail.
+        assert!(!entry_matches_snapshot(&scanned, &graduated));
+        assert!(!source_stable_across_read(&graduated, &scanned));
+        assert!(!entry_matches_snapshot_state(&scanned, &graduated));
+
+        // Any size, mtime, or tag change must fail.
+        assert!(!entry_matches_snapshot(&mutated_size, &scanned));
+        assert!(!source_stable_across_read(&scanned, &mutated_size));
+        assert!(!entry_matches_snapshot(&mutated_mtime, &scanned));
+        assert!(!source_stable_across_read(&scanned, &mutated_mtime));
+        assert!(!entry_matches_snapshot(&mutated_tag, &scanned));
+        assert!(!source_stable_across_read(&scanned, &mutated_tag));
+    }
+}

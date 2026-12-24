@@ -611,10 +611,23 @@ pub fn strong_if_match_value(etag: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Compares two `ETag`s for equality (exact trimmed match; weak `ETag`s are compared verbatim for
-/// `ExpectedEntryState` / baseline fast-path checks, never as content hashes).
+/// Compares an earlier `expected` `ETag` against a later `actual` `ETag`, permitting exact
+/// trimmed equality or a strictly one-way RFC 9110 weak-to-strong graduation (`W/<tag>` / `w/<tag>`
+/// -> strong `<tag>`, as Apache `mod_dav_fs` performs after its 1-second mtime window). Weak
+/// `ETag`s are never sent in `If-Match` headers or treated as content hashes.
 pub(crate) fn etags_match(expected: &str, actual: &str) -> bool {
-    expected.trim() == actual.trim()
+    let expected_t = expected.trim();
+    let actual_t = actual.trim();
+    if expected_t == actual_t {
+        return true;
+    }
+    let Some(inner) = expected_t
+        .strip_prefix("W/")
+        .or_else(|| expected_t.strip_prefix("w/"))
+    else {
+        return false;
+    };
+    is_strong_etag(inner) && inner == actual_t
 }
 
 /// Normalizes a relative directory wire path for `RuntimeState::ensured_dirs` (e.g. `"a/b/"`,
@@ -839,6 +852,15 @@ mod tests {
         );
         assert_eq!(strong_if_match_value(Some("W/\"abc\"")), None);
         assert_eq!(strong_if_match_value(None), None);
+
+        // One-way weak -> strong graduation is accepted; reverse and mismatched tags fail.
+        assert!(etags_match("\"abc\"", "\"abc\""));
+        assert!(etags_match("W/\"abc\"", "W/\"abc\""));
+        assert!(etags_match("W/\"abc\"", "\"abc\""));
+        assert!(etags_match("w/\"abc\"", "\"abc\""));
+        assert!(!etags_match("\"abc\"", "W/\"abc\""));
+        assert!(!etags_match("W/W/\"abc\"", "W/\"abc\""));
+        assert!(!etags_match("W/\"abc\"", "\"def\""));
     }
 
     #[test]

@@ -4262,8 +4262,8 @@ fn entry_matches_pre_state(actual: &FileEntry, pre: &ExpectedEntryState) -> bool
     {
         return false;
     }
-    if let Some(ref etag) = pre.etag
-        && actual.etag.as_deref() != Some(etag.as_str())
+    if pre.etag.is_some()
+        && !crate::executor::etag_matches_or_graduated(pre.etag.as_deref(), actual.etag.as_deref())
     {
         return false;
     }
