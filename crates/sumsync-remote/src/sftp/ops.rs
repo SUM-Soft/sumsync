@@ -1894,6 +1894,41 @@ impl StorageEndpoint for SftpEndpoint {
         Ok(removed)
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        let temp_remote = self.temp_remote_path(target_path, op_id)?;
+        let mut guard = self.acquire().await?;
+        verify_ancestors_no_symlink_and_contained(&mut guard, self, target_path).await?;
+
+        // Identity / non-symlink guard: refuse to unlink symlinks or non-regular entries.
+        match guard
+            .call_raw(|s| Box::pin(s.lstat(temp_remote.clone())))
+            .await
+        {
+            Ok(attr_packet) if !matches!(attr_packet.attrs.file_type(), FileType::File) => {
+                return Err(StorageError::PermissionDenied(format!(
+                    "refusing to remove non-regular or symlink temp file '{temp_remote}' for '{target_path}'"
+                )));
+            }
+            Ok(_) => {}
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                return Ok(false);
+            }
+            Err(err) => return Err(map_sftp_error(&err)),
+        }
+
+        match guard.call_raw(|s| Box::pin(s.remove(temp_remote))).await {
+            Ok(_) => Ok(true),
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                Ok(false)
+            }
+            Err(err) => Err(map_sftp_error(&err)),
+        }
+    }
+
     async fn compute_hash(
         &self,
         _path: &RelPath,

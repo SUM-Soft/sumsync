@@ -3004,6 +3004,39 @@ impl StorageEndpoint for WebDavEndpoint {
         Ok(removed)
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        _target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        // WebDAV stages temp files at root level (`/.sumsync.tmp.<job8>.<op_id>`).
+        let temp_rel = self.temp_rel_path(op_id)?;
+        let wire = temp_rel.as_str();
+        let Some(entry) = stat_wire(self, &temp_rel, wire, false).await? else {
+            return Ok(false);
+        };
+        if entry.kind != EntryKind::File {
+            return Err(StorageError::PermissionDenied(format!(
+                "refusing to remove non-regular temp entry '{temp_rel}'"
+            )));
+        }
+        let if_match = strong_if_match_value(entry.etag.as_deref());
+        let del = send_delete_raw(self, wire, if_match.as_deref(), false).await?;
+        if (200..300).contains(&del.status) {
+            Ok(true)
+        } else if del.status == 404 {
+            Ok(false)
+        } else {
+            Err(map_webdav_http_status(
+                del.status,
+                &format!("DELETE '{wire}' returned HTTP {}", del.status),
+                Some(&temp_rel),
+                del.retry_after_secs,
+                false,
+            ))
+        }
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,

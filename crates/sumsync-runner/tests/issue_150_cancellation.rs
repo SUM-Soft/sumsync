@@ -237,6 +237,14 @@ impl StorageEndpoint for CancelTriggerEndpoint {
         self.inner.cleanup_temp_files(op_id_filter).await
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.inner.cleanup_temp_file(target_path, op_id).await
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,
@@ -1116,4 +1124,136 @@ async fn cancel_uncheckpointed_copy_cleans_temp_files_and_marks_aborted() {
     );
     let lock = guard.get_job_lock(&job.job_id).unwrap().unwrap();
     assert!(lock.owner_id.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn issue_163_cancel_16_inflight_copies_uses_o1_targeted_cleanup_and_tracks_active() {
+    use std::collections::HashSet;
+    use sumsync_model::ExecutionEvent;
+
+    const NOW_MS: i64 = 1_700_000_000_000;
+    const IN_FLIGHT: usize = 16;
+
+    let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+    let job = store
+        .lock()
+        .unwrap()
+        .create_job(&NewJob {
+            job_id: Uuid::new_v4().to_string(),
+            name: "issue-163-o1-cancel".to_owned(),
+            config: JobConfig {
+                versioning: VersioningPolicy::PermanentDelete,
+                ..JobConfig::default()
+            },
+            left_endpoint_json: r#"{"kind":"local","path":"/mem/left"}"#.to_owned(),
+            right_endpoint_json: r#"{"kind":"local","path":"/mem/right"}"#.to_owned(),
+            now_ms: NOW_MS,
+        })
+        .unwrap();
+
+    let left = Arc::new(
+        MemoryEndpoint::new("left", EndpointCapabilities::linux_ext4()).with_job_id(&job.job_id),
+    );
+    let right_inner = Arc::new(
+        MemoryEndpoint::new("right", EndpointCapabilities::linux_ext4()).with_job_id(&job.job_id),
+    );
+    for i in 0..IN_FLIGHT {
+        left.seed_file(
+            &rp(&format!("dir_{i:02}/file_{i:02}.bin")),
+            vec![0x5Au8; 4096],
+            NOW_MS,
+        )
+        .unwrap();
+    }
+
+    let cancel = CancellationToken::new();
+    let right = Arc::new(CancelTriggerEndpoint {
+        inner: Arc::clone(&right_inner),
+        cancel: cancel.clone(),
+        started_writes: AtomicUsize::new(0),
+        trigger_after_writes: IN_FLIGHT,
+        in_flight_delay: Duration::from_millis(80),
+        checkpoint_before_cancel: None,
+        future_expires_ms: NOW_MS + 3_600_000,
+    });
+
+    // Record events in order to verify `active` stays aligned with `CancellationDraining`.
+    // Reset cleanup call counters once `PlanReady` fires so we measure strictly the execution
+    // + cancellation phase (excluding Startup Reconciliation's single full-root sweep).
+    let events: Arc<Mutex<Vec<ExecutionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let right_for_reset = Arc::clone(&right_inner);
+    let emitter = sumsync_runner::EventEmitter::from_callback(move |ev| {
+        if matches!(ev, ExecutionEvent::PlanReady { .. }) {
+            right_for_reset.reset_cleanup_call_counters();
+        }
+        events_sink.lock().unwrap().push(ev);
+    });
+
+    let err = sync_endpoints(
+        Arc::clone(&store),
+        &job,
+        left as Arc<dyn StorageEndpoint>,
+        right as Arc<dyn StorageEndpoint>,
+        SyncOptions {
+            max_concurrency: IN_FLIGHT,
+            now_ms_override: Some(NOW_MS + 1_000),
+            cancel,
+            emitter,
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .expect_err("cancelling 16 in-flight copies must return Err(Cancelled)");
+    assert!(matches!(err, RunnerError::Cancelled));
+
+    // Must perform ZERO full-tree `cleanup_temp_files` walks during cancellation, and
+    // O(1) targeted `cleanup_temp_file` for each cancelled op (no extra walks).
+    assert_eq!(
+        right_inner.cleanup_temp_files_calls(),
+        0,
+        "cancellation must NOT call full-tree cleanup_temp_files"
+    );
+    assert_eq!(
+        right_inner.cleanup_temp_file_calls(),
+        IN_FLIGHT,
+        "expected exactly one targeted cleanup_temp_file call per cancelled op"
+    );
+    assert_eq!(right_inner.cleanup_temp_files(None).await.unwrap(), 0);
+
+    // Replay events and assert `active` count matches every `CancellationDraining { in_flight }`.
+    let recorded = events.lock().unwrap().clone();
+    let mut active: HashSet<String> = HashSet::new();
+    let mut cancelled_count = 0usize;
+    let mut saw_draining = false;
+    for ev in &recorded {
+        match ev {
+            ExecutionEvent::ActionStarted { op_id, .. } => {
+                active.insert(op_id.clone());
+            }
+            ExecutionEvent::ActionCompleted { op_id, .. }
+            | ExecutionEvent::ActionFailed { op_id, .. }
+            | ExecutionEvent::SkippedConcurrentModification { op_id, .. } => {
+                active.remove(op_id);
+            }
+            ExecutionEvent::ActionCancelled { op_id, .. } => {
+                assert!(active.remove(op_id), "cancelled op {op_id} must be active");
+                cancelled_count += 1;
+            }
+            ExecutionEvent::CancellationDraining { in_flight } => {
+                saw_draining = true;
+                assert_eq!(
+                    active.len(),
+                    *in_flight,
+                    "active ops ({}) must match CancellationDraining.in_flight ({in_flight})",
+                    active.len()
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_draining, "expected CancellationDraining events");
+    assert_eq!(cancelled_count, IN_FLIGHT);
+    assert!(active.is_empty(), "no active ops may remain after drain");
 }

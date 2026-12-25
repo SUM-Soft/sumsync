@@ -237,6 +237,7 @@ impl PhaseTracker {
             | ExecutionEvent::ResumeHashProgress { .. }
             | ExecutionEvent::SkippedConcurrentModification { .. }
             | ExecutionEvent::ActionFailed { .. }
+            | ExecutionEvent::ActionCancelled { .. }
             | ExecutionEvent::VerificationFailed { .. } => {
                 self.action_observed = true;
             }

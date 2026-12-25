@@ -2812,3 +2812,65 @@ async fn case_insensitive_sftp_lost_ack_after_rename_invalidates_case_cache() {
 
     env.server.shutdown();
 }
+
+#[tokio::test]
+async fn cleanup_temp_file_is_o1_without_readdir_and_preserves_swap_case() {
+    use sumsync_storage::{case_file_name, job_prefix, swap_file_name, temp_file_name};
+
+    let env = TestEnv::new(true).await;
+    let job_id = "sftp-o1-cleanup-job";
+    let job8 = job_prefix(job_id);
+    let tmp_name = temp_file_name(&job8, "op-target");
+    let other_tmp = temp_file_name(&job8, "op-other");
+    let swap_name = swap_file_name(&job8, "op-target");
+    let case_name = case_file_name(&job8, "op-target");
+
+    env.seed_local(&format!("a/b/{tmp_name}"), b"partial");
+    env.seed_local(&format!("a/b/{other_tmp}"), b"other");
+    env.seed_local(&format!("a/b/{swap_name}"), b"swap");
+    env.seed_local(&format!("a/b/{case_name}"), b"case");
+    env.seed_local("unrelated/keep.txt", b"keep");
+
+    let ep = env.endpoint_with(|ep| ep.with_job_id(job_id));
+    ep.probe_root().await.expect("probe succeeds");
+
+    // Any `readdir` call will immediately fail the test.
+    env.server.faults().arm_fail_readdir_on_nth_call(1);
+
+    assert!(
+        ep.cleanup_temp_file(&rel("a/b/file.txt"), "op-target")
+            .await
+            .expect("targeted SFTP cleanup succeeds without readdir")
+    );
+    assert!(
+        !ep.cleanup_temp_file(&rel("a/b/file.txt"), "op-target")
+            .await
+            .expect("repeat targeted SFTP cleanup is idempotent")
+    );
+    assert!(
+        !ep.cleanup_temp_file(&rel("missing/file.txt"), "op-target")
+            .await
+            .expect("missing parent returns Ok(false)")
+    );
+    assert!(env.read_local(&format!("a/b/{tmp_name}")).is_none());
+    assert!(env.read_local(&format!("a/b/{other_tmp}")).is_some());
+    assert!(env.read_local(&format!("a/b/{swap_name}")).is_some());
+    assert!(env.read_local(&format!("a/b/{case_name}")).is_some());
+    assert!(env.read_local("unrelated/keep.txt").is_some());
+
+    // Refuse symlink at temp path without deleting its target.
+    let outside = TempDir::new("sftp-clean-outside");
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, b"keep-me").unwrap();
+    let sym_name = temp_file_name(&job8, "op-sym");
+    let sym_path = env.root.join("a/b").join(&sym_name);
+    if try_create_symlink(&secret, &sym_path) {
+        assert!(matches!(
+            ep.cleanup_temp_file(&rel("a/b/file.txt"), "op-sym").await,
+            Err(StorageError::PermissionDenied(_))
+        ));
+        assert_eq!(std::fs::read(&secret).unwrap(), b"keep-me");
+    }
+
+    env.server.shutdown();
+}

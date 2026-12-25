@@ -664,6 +664,108 @@ async fn cleanup_temp_files_only_removes_matching_job_tmp_never_swap_or_case() {
     assert!(ep.read_raw_bytes(&["nested", &case_f]).unwrap().is_some());
 }
 
+#[tokio::test]
+async fn cleanup_temp_file_targeted_safety_and_idempotence() {
+    let job8 = job_prefix("AlphaJob-9999");
+    let other_job8 = job_prefix("OtherJob-1111");
+    let ep = MemoryEndpoint::linux_ext4("local").with_job_id("AlphaJob-9999");
+
+    let tmp_a = temp_file_name(&job8, "op1");
+    let tmp_b = temp_file_name(&job8, "op2");
+    let tmp_other_job = temp_file_name(&other_job8, "op1");
+    let swap_f = swap_file_name(&job8, "op1");
+    let case_f = case_file_name(&job8, "op1");
+    let dir_tmp = temp_file_name(&job8, "dir-op");
+    let sym_tmp = temp_file_name(&job8, "sym-op");
+
+    ep.seed_raw_file(&["nested", &tmp_a], Bytes::from_static(b"1"), 100)
+        .unwrap();
+    ep.seed_raw_file(&["nested", &tmp_b], Bytes::from_static(b"2"), 100)
+        .unwrap();
+    ep.seed_raw_file(&["nested", &tmp_other_job], Bytes::from_static(b"3"), 100)
+        .unwrap();
+    ep.seed_raw_file(&["nested", &swap_f], Bytes::from_static(b"4"), 100)
+        .unwrap();
+    ep.seed_raw_file(&["nested", &case_f], Bytes::from_static(b"5"), 100)
+        .unwrap();
+    ep.create_dir_all(&rel(&format!("nested/{dir_tmp}")))
+        .await
+        .unwrap();
+    ep.create_symlink(
+        &rel(&format!("nested/{sym_tmp}")),
+        "../outside",
+        &ExpectedEntryState::absent(),
+    )
+    .await
+    .unwrap();
+    ep.create_symlink(&rel("sym_parent"), "nested", &ExpectedEntryState::absent())
+        .await
+        .unwrap();
+
+    ep.reset_cleanup_call_counters();
+
+    // Deletes exact nested temp file once, then idempotent Ok(false).
+    assert!(
+        ep.cleanup_temp_file(&rel("nested/target.txt"), "op1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ep.cleanup_temp_file(&rel("nested/target.txt"), "op1")
+            .await
+            .unwrap()
+    );
+    assert!(ep.read_raw_bytes(&["nested", &tmp_a]).unwrap().is_none());
+
+    // Sibling op temp, other job temp, swap, and case files are untouched.
+    assert!(ep.read_raw_bytes(&["nested", &tmp_b]).unwrap().is_some());
+    assert!(
+        ep.read_raw_bytes(&["nested", &tmp_other_job])
+            .unwrap()
+            .is_some()
+    );
+    assert!(ep.read_raw_bytes(&["nested", &swap_f]).unwrap().is_some());
+    assert!(ep.read_raw_bytes(&["nested", &case_f]).unwrap().is_some());
+
+    // Missing parent is idempotent Ok(false).
+    assert!(
+        !ep.cleanup_temp_file(&rel("no_such_dir/file.txt"), "op1")
+            .await
+            .unwrap()
+    );
+
+    // Refuses directory temp, symlink temp, and symlink parent.
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("nested/target.txt"), "dir-op")
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("nested/target.txt"), "sym-op")
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("sym_parent/target.txt"), "op2")
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+
+    // Rejects invalid/traversal op_id segments.
+    for bad in ["", ".", "..", "../escape", "a/b", "a\\b"] {
+        assert!(
+            matches!(
+                ep.cleanup_temp_file(&rel("nested/target.txt"), bad).await,
+                Err(StorageError::Permanent(_))
+            ),
+            "expected Permanent for bad op_id {bad:?}"
+        );
+    }
+
+    assert_eq!(ep.cleanup_temp_files_calls(), 0);
+    assert_eq!(ep.cleanup_temp_file_calls(), 6);
+}
+
 // ============================================================================
 // 6. Raw-Name NFC Resolution, Sparse Exception Map, Collisions, & Case Aliasing
 // ============================================================================

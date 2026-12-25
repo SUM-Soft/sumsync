@@ -1475,6 +1475,16 @@ impl StorageEndpoint for S3Endpoint {
         Ok(removed)
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        _target_path: &RelPath,
+        _op_id: &str,
+    ) -> Result<bool, StorageError> {
+        // S3 `write_stream` uses atomic `PutObject` / multipart upload (aborted via
+        // `AbortMultipartUpload`) and never stages `.sumsync.tmp.*` data objects for `Copy`.
+        Ok(false)
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,

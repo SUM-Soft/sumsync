@@ -5066,6 +5066,174 @@ impl StorageEndpoint for LocalEndpoint {
         .await
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn cleanup_temp_file(
+        &self,
+        target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        let state = self.runtime_state_snapshot();
+        let capabilities = state.capabilities;
+        let trust_dir_stamp = state.platform.emit_file_ids;
+        let guard = self.root_guard();
+        let job8 = self.job8.clone();
+        let path = target_path.clone();
+        let op_id = op_id.to_owned();
+        let cache = self.raw_name_exceptions.clone();
+
+        run_blocking(move || {
+            ensure_root_available(&guard)?;
+            os::validate_host_segment(&op_id)?;
+            let temp_name_str = temp_file_name(&job8, &op_id);
+            os::validate_host_segment(&temp_name_str)?;
+            let temp_name = OsStr::new(&temp_name_str);
+
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let parent_fd = match path.parent() {
+                    Some(parent_rel) => {
+                        let Some(resolved) = resolve::resolve_existing_no_follow_at(
+                            guard.raw_fd(),
+                            &guard.canonical_root,
+                            &parent_rel,
+                            &capabilities,
+                            &cache,
+                            trust_dir_stamp,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        if resolved.leaf.meta.is_symlink() {
+                            return Err(StorageError::PermissionDenied(format!(
+                                "refusing to traverse symlink parent '{parent_rel}' for temp cleanup of '{path}'"
+                            )));
+                        }
+                        if !resolved.leaf.meta.is_dir() {
+                            return Ok(false);
+                        }
+                        match os::open_dir_nofollow_at(
+                            resolved.parent_fd.as_raw_fd(),
+                            &resolved.leaf.raw_name,
+                        ) {
+                            Ok(fd) => fd,
+                            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                                return Err(StorageError::PermissionDenied(format!(
+                                    "refusing to traverse symlink parent '{parent_rel}' for temp cleanup of '{path}'"
+                                )));
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                return Ok(false);
+                            }
+                            Err(err) => return Err(os::map_io_error(&err, &parent_rel)),
+                        }
+                    }
+                    None => os::open_dir_nofollow_segments(guard.raw_fd(), &[])
+                        .map_err(|err| os::map_io_error(&err, guard.canonical_root.display()))?,
+                };
+
+                match os::fstatat_nofollow(parent_fd.as_raw_fd(), temp_name) {
+                    Ok(meta) if !meta.is_file() || meta.is_symlink() => {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "refusing to remove non-regular or symlink temp file '{temp_name_str}' for '{path}'"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(os::map_io_error(&err, &path)),
+                }
+
+                let pre_stamp = capture_dir_stamp_fd(parent_fd.as_raw_fd(), trust_dir_stamp);
+                match os::unlinkat_entry(parent_fd.as_raw_fd(), temp_name, false) {
+                    Ok(()) => {
+                        let post_stamp =
+                            capture_dir_stamp_fd(parent_fd.as_raw_fd(), trust_dir_stamp);
+                        cache.note_dir_mutation(
+                            path.parent().as_ref(),
+                            pre_stamp.as_ref(),
+                            post_stamp,
+                            None,
+                            Some(temp_name),
+                            &capabilities,
+                        );
+                        Ok(true)
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+                    Err(err) => Err(os::map_io_error(&err, &path)),
+                }
+            }
+            #[cfg(windows)]
+            {
+                let parent_dir = match path.parent() {
+                    Some(parent_rel) => {
+                        let Some(resolved) = resolve::resolve_existing_no_follow(
+                            &guard.canonical_root,
+                            &parent_rel,
+                            &capabilities,
+                            &cache,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        if os::is_symlink_or_junction(&resolved.path, &resolved.meta) {
+                            return Err(StorageError::PermissionDenied(format!(
+                                "refusing to traverse symlink/junction parent '{parent_rel}' for temp cleanup of '{path}'"
+                            )));
+                        }
+                        if !resolved.meta.is_dir() {
+                            return Ok(false);
+                        }
+                        resolved.path
+                    }
+                    None => guard.canonical_root.clone(),
+                };
+
+                let expected_temp = os::to_extended_path(&parent_dir.join(temp_name));
+                match fs::symlink_metadata(&expected_temp) {
+                    Ok(meta)
+                        if os::is_symlink_or_junction(&expected_temp, &meta) || !meta.is_file() =>
+                    {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "refusing to remove non-regular or symlink temp file '{}' for '{path}'",
+                            expected_temp.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(os::map_io_error(&err, expected_temp.display())),
+                }
+
+                let pre_stamp = capture_dir_stamp(&parent_dir, trust_dir_stamp);
+                match os::remove_temp_entry_contained(
+                    &expected_temp,
+                    false,
+                    &guard.canonical_root,
+                ) {
+                    Ok(true) => {
+                        let post_stamp = capture_dir_stamp(&parent_dir, trust_dir_stamp);
+                        cache.note_dir_mutation(
+                            path.parent().as_ref(),
+                            pre_stamp.as_ref(),
+                            post_stamp,
+                            None,
+                            Some(temp_name),
+                            &capabilities,
+                        );
+                        Ok(true)
+                    }
+                    Ok(false) => Ok(false),
+                    Err(err) => Err(os::map_io_error(&err, expected_temp.display())),
+                }
+            }
+        })
+        .await
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,

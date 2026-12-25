@@ -1364,3 +1364,83 @@ async fn distinct_non_native_colliding_parent_dirs_and_concurrent_multi_dir_mkdi
         "concurrent multi-dir create_dir_all + 120 uploads must stay cached with 0 list_dir calls"
     );
 }
+
+#[tokio::test]
+async fn cleanup_temp_file_is_o1_without_list_dir_and_preserves_swap_case() {
+    use sumsync_storage::{case_file_name, job_prefix, swap_file_name, temp_file_name};
+
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        supports_atomic_replace: true,
+        ..Default::default()
+    });
+    let job_id = "smb-o1-cleanup-job";
+    let job8 = job_prefix(job_id);
+    let tmp_name = temp_file_name(&job8, "op-target");
+    let other_tmp = temp_file_name(&job8, "op-other");
+    let swap_name = swap_file_name(&job8, "op-target");
+    let case_name = case_file_name(&job8, "op-target");
+
+    backend.seed_file(
+        &format!("a/b/{tmp_name}"),
+        b"partial".to_vec(),
+        1_700_000_000,
+    );
+    backend.seed_file(
+        &format!("a/b/{other_tmp}"),
+        b"other".to_vec(),
+        1_700_000_000,
+    );
+    backend.seed_file(&format!("a/b/{swap_name}"), b"swap".to_vec(), 1_700_000_000);
+    backend.seed_file(&format!("a/b/{case_name}"), b"case".to_vec(), 1_700_000_000);
+    backend.seed_file("unrelated/keep.txt", b"keep".to_vec(), 1_700_000_000);
+
+    let ep = make_endpoint(&backend, "smb-o1-clean", "pw", None)
+        .await
+        .with_job_id(job_id);
+    ep.probe_root().await.expect("probe succeeds");
+    backend.reset_rpc_counters();
+
+    assert!(
+        ep.cleanup_temp_file(&rel("a/b/file.txt"), "op-target")
+            .await
+            .expect("targeted cleanup succeeds")
+    );
+    assert!(
+        !ep.cleanup_temp_file(&rel("a/b/file.txt"), "op-target")
+            .await
+            .expect("repeat targeted cleanup is idempotent")
+    );
+    assert_eq!(
+        backend.list_dir_calls(),
+        0,
+        "cleanup_temp_file must NOT invoke list_dir"
+    );
+    assert!(backend.get_file(&format!("a/b/{tmp_name}")).is_none());
+    assert!(backend.get_file(&format!("a/b/{other_tmp}")).is_some());
+    assert!(backend.get_file(&format!("a/b/{swap_name}")).is_some());
+    assert!(backend.get_file(&format!("a/b/{case_name}")).is_some());
+    assert!(backend.get_file("unrelated/keep.txt").is_some());
+
+    // Missing parent returns Ok(false) with 0 list_dir calls.
+    assert!(
+        !ep.cleanup_temp_file(&rel("missing/file.txt"), "op-target")
+            .await
+            .expect("missing parent is Ok(false)")
+    );
+
+    // Refuse symlink/reparse-point ancestor and non-regular directory at temp path (0 list_dir calls).
+    backend.seed_dir_link("link_parent");
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("link_parent/file.txt"), "op-target")
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    let dir_tmp = temp_file_name(&job8, "op-dir");
+    backend.seed_dir(&format!("a/b/{dir_tmp}"));
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("a/b/file.txt"), "op-dir").await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert_eq!(backend.list_dir_calls(), 0);
+}

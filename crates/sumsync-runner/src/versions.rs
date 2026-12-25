@@ -1109,7 +1109,7 @@ async fn execute_atomic_restore(
                 && verify_restore_lease(store, &job.job_id, active_lease.as_ref()).is_ok()
             {
                 if write_stream_started {
-                    let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
+                    let _ = endpoint.cleanup_temp_file(&dest_path, &restore_op_id).await;
                 }
 
                 if let Some((vpath, _)) = preserved_victim {
@@ -1332,7 +1332,7 @@ async fn copy_existing_to_version_folder(
                 return Err(RunnerError::from_state(state_err));
             }
             if verify_no_active_lease(store, job_id).is_ok() {
-                let _ = endpoint.cleanup_temp_files(Some(op_id)).await;
+                let _ = endpoint.cleanup_temp_file(&vpath, op_id).await;
                 cleanup_empty_restore_parents(
                     store,
                     job_id,

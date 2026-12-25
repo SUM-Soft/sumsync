@@ -2221,3 +2221,75 @@ async fn webdav_unverified_inm_429_retry_rechecks_absence_after_backoff() {
         "no PUT may reach commit handler after concurrent file appears during 429 backoff"
     );
 }
+
+#[tokio::test]
+async fn cleanup_temp_file_is_o1_without_depth1_propfind_and_preserves_swap_case() {
+    use sumsync_storage::{case_file_name, job_prefix, swap_file_name, temp_file_name};
+
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    let job_id = "dav-o1-cleanup-job";
+    let job8 = job_prefix(job_id);
+    let tmp_name = temp_file_name(&job8, "op-target");
+    let other_tmp = temp_file_name(&job8, "op-other");
+    let swap_name = swap_file_name(&job8, "op-target");
+    let case_name = case_file_name(&job8, "op-target");
+
+    srv.seed_file(&tmp_name, b"partial").await;
+    srv.seed_file(&other_tmp, b"other").await;
+    srv.seed_file(&swap_name, b"swap").await;
+    srv.seed_file(&case_name, b"case").await;
+    srv.seed_file("nested/keep.txt", b"keep").await;
+
+    let ep = make_endpoint(
+        &srv,
+        "dav-o1-clean",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .with_job_id(job_id);
+    ep.probe_root().await.expect("probe succeeds");
+    srv.reset_method_counts().await;
+    // Any root `Depth: 1` PROPFIND fallback (e.g., `cleanup_temp_files`) fails immediately.
+    srv.set_propfind_status("/", 500).await;
+
+    assert!(
+        ep.cleanup_temp_file(&rel("nested/target.txt"), "op-target")
+            .await
+            .expect("targeted WebDAV cleanup succeeds without root PROPFIND")
+    );
+    assert!(
+        !ep.cleanup_temp_file(&rel("nested/target.txt"), "op-target")
+            .await
+            .expect("repeat targeted WebDAV cleanup is idempotent")
+    );
+    // At most 1 DELETE (the first call); second call sees 404 from Depth: 0 stat_wire.
+    assert_eq!(srv.method_count("DELETE").await, 1);
+    assert!(srv.read_file(&tmp_name).await.is_none());
+    assert!(srv.read_file(&other_tmp).await.is_some());
+    assert!(srv.read_file(&swap_name).await.is_some());
+    assert!(srv.read_file(&case_name).await.is_some());
+    assert!(srv.read_file("nested/keep.txt").await.is_some());
+
+    // Refuse removing a directory/collection sitting at the temp path.
+    let dir_tmp = temp_file_name(&job8, "op-dir");
+    srv.seed_dir(&dir_tmp).await;
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("nested/target.txt"), "op-dir")
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+
+    // Reject invalid/traversal op_id segments before issuing any HTTP request.
+    srv.reset_method_counts().await;
+    for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "bad\0id"] {
+        assert!(
+            matches!(
+                ep.cleanup_temp_file(&rel("nested/target.txt"), bad).await,
+                Err(StorageError::Permanent(_))
+            ),
+            "expected Permanent for invalid WebDAV op_id {bad:?}"
+        );
+    }
+    assert_eq!(srv.method_count("PROPFIND").await, 0);
+    assert_eq!(srv.method_count("DELETE").await, 0);
+}
