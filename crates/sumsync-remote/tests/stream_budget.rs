@@ -322,3 +322,35 @@ fn smb_streaming_constants_stay_within_per_worker_budget() {
     assert_eq!(SMB_MAX_STREAM_CHUNK_SIZE, 1024 * 1024);
     assert_eq!(SMB_READER_CAPACITY, 4);
 }
+
+#[test]
+fn sftp_streaming_constants_stay_within_per_worker_budget() {
+    use sumsync_remote::sftp::{
+        SFTP_READ_PIPELINE_DEPTH, SFTP_READER_CAPACITY, SFTP_STREAM_CHUNK_SIZE,
+        SFTP_WRITE_PIPELINE_DEPTH,
+    };
+
+    const {
+        assert!(SFTP_STREAM_CHUNK_SIZE == 64 * 1024);
+        assert!(SFTP_WRITE_PIPELINE_DEPTH >= 8);
+        assert!(SFTP_READ_PIPELINE_DEPTH >= 8);
+        assert!(SFTP_READER_CAPACITY >= 1);
+        assert!((SFTP_WRITE_PIPELINE_DEPTH + 2) * SFTP_STREAM_CHUNK_SIZE <= 8 * 1024 * 1024);
+        assert!(
+            (SFTP_WRITE_PIPELINE_DEPTH + 2) * SFTP_STREAM_CHUNK_SIZE
+                <= PER_WORKER_CHUNK_BUDGET_BYTES
+        );
+        assert!(
+            (SFTP_READ_PIPELINE_DEPTH + SFTP_READER_CAPACITY + 2) * SFTP_STREAM_CHUNK_SIZE
+                <= 8 * 1024 * 1024
+        );
+        assert!(
+            (SFTP_READ_PIPELINE_DEPTH + SFTP_READER_CAPACITY + 2) * SFTP_STREAM_CHUNK_SIZE
+                <= PER_WORKER_CHUNK_BUDGET_BYTES
+        );
+    }
+    assert_eq!(SFTP_STREAM_CHUNK_SIZE, 64 * 1024);
+    assert_eq!(SFTP_WRITE_PIPELINE_DEPTH, 16);
+    assert_eq!(SFTP_READ_PIPELINE_DEPTH, 16);
+    assert_eq!(SFTP_READER_CAPACITY, 8);
+}

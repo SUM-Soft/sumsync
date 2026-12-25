@@ -267,6 +267,14 @@ struct ServerShared {
     authorized_keys: StdMutex<Option<Vec<(String, String)>>>,
     /// When non-zero, caps the number of entries returned per `readdir` call (multi-batch test).
     readdir_batch_size: AtomicUsize,
+    /// When non-zero, caps the number of bytes returned per `SSH_FXP_READ` reply (simulating
+    /// short-read SFTP servers, e.g. `32 KiB` caps).
+    max_read_len: AtomicUsize,
+    /// When `true`, `lstat`/`stat`/`fstat` omit `SSH_FILEXFER_ATTR_SIZE` (`size: None`).
+    omit_attr_size: AtomicBool,
+    /// Optional override for the `attrs.size` reported by `lstat` on paths ending with `suffix`
+    /// (simulating mid-read truncation/growth or stale `lstat` size in `compute_temp_hash`).
+    override_lstat_size: StdMutex<Option<(String, u64)>>,
     /// Generation channel incremented to tear down active SSH/TCP sessions immediately.
     drop_sessions_tx: tokio::sync::watch::Sender<u64>,
     /// Extra raw `readdir` listing names per served directory (keyed by the local directory
@@ -313,6 +321,9 @@ impl ServerShared {
             expected_password: StdMutex::new(None),
             authorized_keys: StdMutex::new(None),
             readdir_batch_size: AtomicUsize::new(0),
+            max_read_len: AtomicUsize::new(0),
+            omit_attr_size: AtomicBool::new(false),
+            override_lstat_size: StdMutex::new(None),
             drop_sessions_tx,
             raw_sibling_overlay: StdMutex::new(HashMap::new()),
             faults: MockFaults::default(),
@@ -705,6 +716,24 @@ impl TestSftpServer {
         self.shared
             .readdir_batch_size
             .store(batch_size, Ordering::SeqCst);
+    }
+
+    /// Caps bytes returned per `SSH_FXP_READ` response (`0` = honor full requested length),
+    /// allowing tests to simulate short-read SFTP servers (e.g., `32 KiB` caps).
+    pub fn set_max_read_len(&self, max_len: usize) {
+        self.shared.max_read_len.store(max_len, Ordering::SeqCst);
+    }
+
+    /// Configures whether `lstat`/`stat`/`fstat` omit `SSH_FILEXFER_ATTR_SIZE` (`size: None`).
+    pub fn set_omit_attr_size(&self, omit: bool) {
+        self.shared.omit_attr_size.store(omit, Ordering::SeqCst);
+    }
+
+    /// Overrides `attrs.size` on `lstat` calls whose path ends with `suffix` (`None` clears).
+    pub fn set_override_lstat_size(&self, override_size: Option<(&str, u64)>) {
+        if let Ok(mut slot) = self.shared.override_lstat_size.lock() {
+            *slot = override_size.map(|(suffix, size)| (suffix.to_owned(), size));
+        }
     }
 
     /// Immediately drops all active SSH/TCP sessions (forcing clients to reconnect via pool).
@@ -1246,7 +1275,13 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         };
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| StatusCode::Failure)?;
-        let mut data = vec![0u8; len as usize];
+        let cap = self.shared.max_read_len.load(Ordering::SeqCst);
+        let effective_len = if cap == 0 {
+            len as usize
+        } else {
+            (len as usize).min(cap)
+        };
+        let mut data = vec![0u8; effective_len];
         let mut filled = 0usize;
         while filled < data.len() {
             match file.read(&mut data[filled..]) {
@@ -1298,10 +1333,17 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         let is_symlink = local
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink());
-        Ok(Attrs {
-            id,
-            attrs: attrs_from_metadata(&local, &meta, is_symlink),
-        })
+        let mut attrs = attrs_from_metadata(&local, &meta, is_symlink);
+        if self.shared.omit_attr_size.load(Ordering::SeqCst) {
+            attrs.size = None;
+        }
+        if let Ok(slot) = self.shared.override_lstat_size.lock()
+            && let Some((ref suffix, fake_size)) = *slot
+            && path.replace('\\', "/").ends_with(suffix.as_str())
+        {
+            attrs.size = Some(fake_size);
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {

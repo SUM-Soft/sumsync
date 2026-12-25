@@ -3219,3 +3219,530 @@ async fn scan_concurrent_follow_symlink_realpath_transport_drop_retries_instead_
 
     env.server.shutdown();
 }
+
+// ============================================================================
+// Pipelined SFTP read/write & short-read server coverage (Issue #153)
+// ============================================================================
+
+/// Source reader that emits fixed small chunks (simulating short `AsyncRead::read` returns so we
+/// can verify `write_stream` accumulates up to `64 KiB` before sending each SFTP `WRITE` packet).
+struct ChunkedSourceReader {
+    data: Vec<u8>,
+    pos: usize,
+    max_chunk: usize,
+}
+
+impl tokio::io::AsyncRead for ChunkedSourceReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let remaining = self.data.len().saturating_sub(self.pos);
+        if remaining == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let take = remaining.min(self.max_chunk).min(buf.remaining());
+        let end = self.pos + take;
+        buf.put_slice(&self.data[self.pos..end]);
+        self.pos = end;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn pipelined_payload(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from((i.wrapping_mul(53).wrapping_add(17)) & 0xff).expect("masked"))
+        .collect()
+}
+
+#[tokio::test]
+async fn pipelined_multi_mib_upload_download_and_verify_read_back_match_blake3() {
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+
+    // 4 MiB + 13 bytes spans > 4 full 16-request pipeline windows with a partial tail chunk.
+    let payload = pipelined_payload(4 * 1024 * 1024 + 13);
+    let expected_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+
+    // 1. StreamHash upload + pipelined read_stream download.
+    let receipt_sh = endpoint
+        .write_stream(
+            "op-pipe-sh",
+            &rel("multi-sh.bin"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            stream_of(payload.clone()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(expected_hash.clone()),
+        )
+        .await
+        .expect("multi-MiB StreamHash upload");
+    assert_eq!(receipt_sh.bytes_written, payload.len() as u64);
+    assert_eq!(receipt_sh.verified_hash, Some(expected_hash.clone()));
+
+    let mut downloaded = Vec::new();
+    let mut reader = endpoint
+        .read_stream(&rel("multi-sh.bin"), 0)
+        .await
+        .expect("read_stream open");
+    reader.read_to_end(&mut downloaded).await.expect("read all");
+    assert_eq!(downloaded, payload);
+
+    // 2. VerifyReadBack exercises pipelined `hash_remote_file` before commit.
+    let receipt_vrb = endpoint
+        .write_stream(
+            "op-pipe-vrb",
+            &rel("multi-vrb.bin"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            stream_of(payload.clone()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(expected_hash.clone()),
+        )
+        .await
+        .expect("multi-MiB VerifyReadBack upload");
+    assert_eq!(receipt_vrb.bytes_written, payload.len() as u64);
+    assert_eq!(receipt_vrb.verified_hash, Some(expected_hash));
+    assert_no_temp_leftovers(&env, "");
+
+    // 3. Exact-EOF read_stream returns 0 bytes cleanly.
+    let mut eof_buf = Vec::new();
+    let reads_before_eof = env.server.read_count();
+    let mut eof_reader = endpoint
+        .read_stream(&rel("multi-sh.bin"), payload.len() as u64)
+        .await
+        .expect("read_stream at exact EOF");
+    eof_reader
+        .read_to_end(&mut eof_buf)
+        .await
+        .expect("read EOF");
+    assert_eq!(eof_buf, [] as [u8; 0]);
+    assert_eq!(
+        env.server.read_count(),
+        reads_before_eof,
+        "exact-EOF read_stream must not issue wasted SFTP READ RPCs"
+    );
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn pipelined_write_accumulates_short_source_reads_to_64k() {
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+
+    // 1 MiB delivered in 4 KiB AsyncRead returns must produce exactly 16 x 64 KiB WRITE RPCs.
+    let payload = pipelined_payload(1024 * 1024);
+    let expected_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+    let writes_before = env.server.write_count();
+
+    let source: BoxAsyncRead = Box::pin(ChunkedSourceReader {
+        data: payload.clone(),
+        pos: 0,
+        max_chunk: 4 * 1024,
+    });
+    let receipt = endpoint
+        .write_stream(
+            "op-accum",
+            &rel("accum.bin"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            source,
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(expected_hash),
+        )
+        .await
+        .expect("accumulated upload succeeds");
+    assert_eq!(receipt.bytes_written, payload.len() as u64);
+    assert_eq!(
+        env.server.write_count() - writes_before,
+        16,
+        "short 4 KiB reads must accumulate into 64 KiB SFTP WRITE packets"
+    );
+    assert_eq!(
+        env.read_local("accum.bin").as_deref(),
+        Some(payload.as_slice())
+    );
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn pipelined_read_and_hash_handle_short_sftp_read_caps() {
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+
+    // 1.5 MiB + 777 bytes against servers capping reads at 32 KiB, 17_000 bytes, and 4 KiB.
+    let payload = pipelined_payload(1_572_864 + 777);
+    let expected_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+    env.seed_local("short.bin", &payload);
+
+    for cap in [32 * 1024, 17_000, 4 * 1024] {
+        env.server.set_max_read_len(cap);
+
+        // Full read from offset 0.
+        let mut out = Vec::new();
+        let mut reader = endpoint
+            .read_stream(&rel("short.bin"), 0)
+            .await
+            .expect("open short read");
+        reader.read_to_end(&mut out).await.expect("read all");
+        assert_eq!(
+            out, payload,
+            "short-read cap {cap} must preserve exact bytes from offset 0"
+        );
+
+        // Mid-file read from non-aligned offset.
+        let offset = 123_457u64;
+        let mut tail = Vec::new();
+        let mut tail_reader = endpoint
+            .read_stream(&rel("short.bin"), offset)
+            .await
+            .expect("open mid-file short read");
+        tail_reader.read_to_end(&mut tail).await.expect("read tail");
+        assert_eq!(
+            tail,
+            payload[usize::try_from(offset).expect("fits")..],
+            "short-read cap {cap} must preserve exact bytes from non-zero offset"
+        );
+
+        // VerifyReadBack / compute_temp_hash over short-read server.
+        let receipt = endpoint
+            .write_stream(
+                &format!("op-short-{cap}"),
+                &rel(&format!("vrb-short-{cap}.bin")),
+                payload.len() as u64,
+                1_700_000_000_000,
+                stream_of(payload.clone()),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::VerifyReadBack,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::with_hash(expected_hash.clone()),
+            )
+            .await
+            .expect("VerifyReadBack over short-read server");
+        assert_eq!(receipt.verified_hash, Some(expected_hash.clone()));
+    }
+    assert_no_temp_leftovers(&env, "");
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn pipelined_write_overflow_midstream_fault_and_hook_abort_clean_up_temp() {
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+
+    env.seed_local("target.bin", b"untouched-original");
+    let existing = endpoint
+        .stat(&rel("target.bin"))
+        .await
+        .unwrap()
+        .expect("existing target");
+    let expected_target = ExpectedEntryState::from_entry(&existing);
+
+    // 1. Source yields MORE bytes than `total_size` after filling > 1 pipeline window.
+    let big_payload = pipelined_payload(2 * 1024 * 1024 + 100);
+    let declared_size = 2 * 1024 * 1024u64;
+    let err = endpoint
+        .write_stream(
+            "op-overflow",
+            &rel("target.bin"),
+            declared_size,
+            1_700_000_000_000,
+            stream_of(big_payload.clone()),
+            Some(&expected_target),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::VerificationMismatch { .. }),
+        "expected VerificationMismatch on bytes_written > total_size, got {err:?}"
+    );
+    assert_eq!(
+        env.read_local("target.bin").as_deref(),
+        Some(&b"untouched-original"[..])
+    );
+    assert_no_temp_leftovers(&env, "");
+
+    // 2. Mid-stream write fault inside a multi-MiB pipelined upload (fails on 10th write).
+    env.server.faults().arm_fail_write_on_nth(10);
+    let err = endpoint
+        .write_stream(
+            "op-pipe-fault",
+            &rel("target.bin"),
+            big_payload.len() as u64,
+            1_700_000_000_000,
+            stream_of(big_payload.clone()),
+            Some(&expected_target),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    env.server.faults().disarm_fail_write();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient on mid-stream write failure, got {err:?}"
+    );
+    assert_eq!(
+        env.read_local("target.bin").as_deref(),
+        Some(&b"untouched-original"[..])
+    );
+    assert_no_temp_leftovers(&env, "");
+
+    // 3. PreCommitHook abort after all pipelined writes drained.
+    let err = endpoint
+        .write_stream(
+            "op-pipe-hook-abort",
+            &rel("target.bin"),
+            big_payload.len() as u64,
+            1_700_000_000_000,
+            stream_of(big_payload),
+            Some(&expected_target),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(|| async {
+                Err(StorageError::PreconditionFailed {
+                    path: rel("target.bin"),
+                    reason: "source mutated mid-read".to_owned(),
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed from PreCommitHook abort, got {err:?}"
+    );
+    assert_eq!(
+        env.read_local("target.bin").as_deref(),
+        Some(&b"untouched-original"[..])
+    );
+    assert_no_temp_leftovers(&env, "");
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn verify_read_back_rejects_oversized_temp_including_zero_byte_target() {
+    use std::io::Write;
+
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+    let job8 = endpoint.job8().to_owned();
+
+    // Case 1: declared `total_size == 0`, temp file corrupted with trailing bytes before Phase 5.
+    let empty_hash = sumsync_storage::compute_bytes_hash(&[], HashAlgorithm::Blake3);
+    let temp_zero = env
+        .root
+        .join(&format!(".sumsync.tmp.{job8}.op-zero-corrupt"));
+    let err = endpoint
+        .write_stream(
+            "op-zero-corrupt",
+            &rel("zero.bin"),
+            0,
+            1_700_000_000_000,
+            stream_of(Vec::new()),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new({
+                let temp_zero = temp_zero.clone();
+                let empty_hash = empty_hash.clone();
+                move || {
+                    let temp_zero = temp_zero.clone();
+                    let empty_hash = empty_hash.clone();
+                    async move {
+                        let mut f = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&temp_zero)
+                            .expect("open staged zero temp");
+                        f.write_all(b"trailing-corruption")
+                            .expect("corrupt staged temp");
+                        Ok(Some(empty_hash))
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::VerificationMismatch { .. }),
+        "VerifyReadBack must reject oversized 0-byte temp file, got {err:?}"
+    );
+    assert!(env.read_local("zero.bin").is_none());
+    assert_no_temp_leftovers(&env, "");
+
+    // Case 2: non-empty declared `total_size` (128 KiB), temp file has trailing garbage appended.
+    let payload = pipelined_payload(128 * 1024);
+    let payload_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+    let temp_nonempty = env.root.join(&format!(".sumsync.tmp.{job8}.op-grown-temp"));
+    let err = endpoint
+        .write_stream(
+            "op-grown-temp",
+            &rel("nonempty.bin"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            stream_of(payload),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new({
+                let temp_nonempty = temp_nonempty.clone();
+                let payload_hash = payload_hash.clone();
+                move || {
+                    let temp_nonempty = temp_nonempty.clone();
+                    let payload_hash = payload_hash.clone();
+                    async move {
+                        let mut f = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&temp_nonempty)
+                            .expect("open staged temp");
+                        f.write_all(b"extra-bytes-past-eof")
+                            .expect("append trailing bytes");
+                        Ok(Some(payload_hash))
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::VerificationMismatch { .. }),
+        "VerifyReadBack must reject oversized non-empty temp file, got {err:?}"
+    );
+    assert!(env.read_local("nonempty.bin").is_none());
+    assert_no_temp_leftovers(&env, "");
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn compute_temp_hash_hashes_true_eof_when_lstat_underreports_size() {
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+    let job8 = endpoint.job8().to_owned();
+
+    let payload = pipelined_payload(150_000);
+    let expected_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+    let temp_name = format!(".sumsync.tmp.{job8}.op-stale-temp");
+    env.seed_local(&temp_name, &payload);
+
+    for fake_size in [0u64, 17u64, 64 * 1024] {
+        env.server
+            .set_override_lstat_size(Some((&temp_name, fake_size)));
+        let got = endpoint
+            .compute_temp_hash("op-stale-temp", &rel("file.bin"), HashAlgorithm::Blake3)
+            .await
+            .expect("compute_temp_hash succeeds");
+        assert_eq!(
+            got, expected_hash,
+            "compute_temp_hash must hash to true EOF even when lstat reports {fake_size} bytes"
+        );
+    }
+    env.server.set_override_lstat_size(None);
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn read_stream_handles_omitted_attr_size_and_fails_on_truncation_or_growth() {
+    let env = TestEnv::new(true).await;
+    let endpoint = env.endpoint();
+    endpoint.probe_root().await.expect("probe_root");
+
+    let payload = pipelined_payload(200_000);
+    env.seed_local("dynamic.bin", &payload);
+
+    // 1. Server omits `SSH_FILEXFER_ATTR_SIZE` (`size: None`) -> MUST stream full file to EOF.
+    env.server.set_omit_attr_size(true);
+    let mut out = Vec::new();
+    let mut reader = endpoint
+        .read_stream(&rel("dynamic.bin"), 0)
+        .await
+        .expect("open read_stream without attrs.size");
+    reader
+        .read_to_end(&mut out)
+        .await
+        .expect("read full file without attrs.size");
+    assert_eq!(
+        out, payload,
+        "omitted attrs.size must never truncate read_stream to 0 bytes"
+    );
+    let offset = 70_000usize;
+    let mut tail = Vec::new();
+    let mut tail_reader = endpoint
+        .read_stream(&rel("dynamic.bin"), offset as u64)
+        .await
+        .expect("open offset read_stream without attrs.size");
+    tail_reader
+        .read_to_end(&mut tail)
+        .await
+        .expect("read tail without attrs.size");
+    assert_eq!(tail, payload[offset..]);
+    env.server.set_omit_attr_size(false);
+
+    // 2. Mid-read truncation: `lstat` claims more bytes than exist on disk -> MUST fail closed.
+    env.server
+        .set_override_lstat_size(Some(("dynamic.bin", payload.len() as u64 + 100)));
+    let mut truncated_reader = endpoint
+        .read_stream(&rel("dynamic.bin"), 0)
+        .await
+        .expect("open read_stream");
+    let mut buf = Vec::new();
+    let err = truncated_reader
+        .read_to_end(&mut buf)
+        .await
+        .expect_err("mid-read truncation must fail closed");
+    assert!(
+        err.to_string().contains("truncated"),
+        "expected truncation error, got {err}"
+    );
+
+    // 3. Mid-read growth: `lstat` claims fewer bytes than exist on disk -> MUST fail closed.
+    env.server
+        .set_override_lstat_size(Some(("dynamic.bin", payload.len() as u64 - 100)));
+    let mut grown_reader = endpoint
+        .read_stream(&rel("dynamic.bin"), 0)
+        .await
+        .expect("open read_stream");
+    let mut buf = Vec::new();
+    let err = grown_reader
+        .read_to_end(&mut buf)
+        .await
+        .expect_err("mid-read growth must fail closed");
+    assert!(
+        err.to_string().contains("grew"),
+        "expected growth error, got {err}"
+    );
+    env.server.set_override_lstat_size(None);
+
+    env.server.shutdown();
+}

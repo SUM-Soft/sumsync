@@ -6,6 +6,7 @@
 //! writes (**I4**, **I12**), conditional mutations, temp hygiene, and on-demand hashing.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode};
+use russh_sftp::client::rawsession::PendingWrite;
+use russh_sftp::protocol::{Data, FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode};
 use sumsync_model::{
     CaseFoldingMode, CompiledFilterRules, ContentHash, DirectoryPruneDecision, EndpointSnapshot,
     EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue,
@@ -28,10 +30,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::connect::{POSIX_RENAME_EXTENSION, SessionGuard, SftpPool, map_sftp_error};
+use super::connect::{
+    POSIX_RENAME_EXTENSION, PoisonOnDrop, SessionGuard, SftpPool, map_sftp_error,
+    sftp_error_is_transport,
+};
 use super::{
-    SftpEndpoint, entry_from_attrs, join_server_paths, validate_host_segment,
-    verify_expected_state, write_state,
+    SFTP_READ_PIPELINE_DEPTH, SFTP_READER_CAPACITY, SFTP_STREAM_CHUNK_SIZE,
+    SFTP_WRITE_PIPELINE_DEPTH, SftpEndpoint, entry_from_attrs, join_server_paths,
+    validate_host_segment, verify_expected_state, write_state,
 };
 use crate::case_cache::{CacheEpoch, DirCaseCache};
 use crate::common::{
@@ -39,13 +45,421 @@ use crate::common::{
     probe_case_sensitivity, sleep_backoff_cancellable, sort_scan_issues, wait_for_cancel_watch,
 };
 
-/// Streaming chunk size for uploads and downloads (bounded memory `<= 10 MiB` per worker;
-/// matches `LocalEndpoint`).
-const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-/// Bounded read-ahead chunk size for `read_stream` background pumping.
-const READER_CHUNK_SIZE: u32 = 64 * 1024;
-/// Bounded number of in-flight read chunks (memory budget: `READER_CHUNK_SIZE * READER_CAPACITY`).
-const READER_CAPACITY: usize = 8;
+/// Bounded read-ahead chunk size for `read_stream` and `hash_remote_file` pipelining.
+#[allow(clippy::cast_possible_truncation)]
+const READER_CHUNK_SIZE: u32 = {
+    assert!(SFTP_STREAM_CHUNK_SIZE <= u32::MAX as usize);
+    SFTP_STREAM_CHUNK_SIZE as u32
+};
+
+// Compile-time check that SFTP per-worker streaming buffers stay strictly within the `<= 10 MiB`
+// budget (`docs/SPEC.md` §13).
+const _: () = {
+    const PER_WORKER_BUDGET: usize = 10 * 1024 * 1024;
+    // Write path: up to `SFTP_WRITE_PIPELINE_DEPTH` in-flight packets + accumulation buffer +
+    // framing slack.
+    assert!((SFTP_WRITE_PIPELINE_DEPTH + 2) * SFTP_STREAM_CHUNK_SIZE <= PER_WORKER_BUDGET);
+    // Read path: up to `SFTP_READ_PIPELINE_DEPTH` in-flight reads + channel buffer + active
+    // consumer buffer + slack.
+    assert!(
+        (SFTP_READ_PIPELINE_DEPTH + SFTP_READER_CAPACITY + 2) * SFTP_STREAM_CHUNK_SIZE
+            <= PER_WORKER_BUDGET
+    );
+};
+
+// ============================================================================
+// Pipelined SFTP read & write helpers (§8.3.4 / §8.4.1 / Issue #153)
+// ============================================================================
+
+enum PendingReadState<'a> {
+    Pending {
+        fut: Pin<Box<dyn Future<Output = Result<Data, SftpError>> + Send + 'a>>,
+        started: bool,
+    },
+    Ready(Result<Data, SftpError>),
+}
+
+struct PendingRead<'a> {
+    offset: u64,
+    requested_len: u32,
+    is_eof_probe: bool,
+    state: PendingReadState<'a>,
+}
+
+/// Bounded, offset-ordered SFTP read pipeliner shared by `read_stream` and `hash_remote_file`.
+///
+/// Probes the server's effective read size with a single request first (`chunk_len == None`), then
+/// keeps up to `pipeline_depth` requests in flight concurrently. `size_hint` is strictly a
+/// speculative fan-out cap — NEVER a substitute for real SFTP `StatusCode::Eof` / empty `Data`!
+/// Once queued up to or past `size_hint`, the driver issues a single trailing EOF-confirmation
+/// read (switching to full unbounded pipelining if trailing bytes are unexpectedly present so
+/// oversized/grown files are detected and read completely). Any short read (`< requested_len`)
+/// before EOF discards queued speculative requests past the gap, rewinds `next_offset` to
+/// `req_offset + data.len()`, and either locks the initial cap or resets to a single probe read so
+/// servers capping `SSH_FXP_READ` below `64 KiB` (e.g. `32 KiB`) or emitting transient short reads
+/// never drop gaps, duplicate bytes, or terminate early.
+struct PipelinedReadDriver<'a, F> {
+    issue: F,
+    next_offset: u64,
+    size_hint: Option<u64>,
+    max_chunk_size: u32,
+    pipeline_depth: usize,
+    chunk_len: Option<u32>,
+    trailing_probe_in_flight: bool,
+    eof: bool,
+    pending: VecDeque<PendingRead<'a>>,
+}
+
+impl<'a, F, Fut> PipelinedReadDriver<'a, F>
+where
+    F: FnMut(u64, u32) -> Fut,
+    Fut: Future<Output = Result<Data, SftpError>> + Send + 'a,
+{
+    fn new(
+        start_offset: u64,
+        size_hint: Option<u64>,
+        max_chunk_size: u32,
+        pipeline_depth: usize,
+        issue: F,
+    ) -> Self {
+        Self {
+            issue,
+            next_offset: start_offset,
+            size_hint,
+            max_chunk_size: max_chunk_size.max(1),
+            pipeline_depth: pipeline_depth.max(1),
+            chunk_len: None,
+            trailing_probe_in_flight: false,
+            eof: false,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.trailing_probe_in_flight = false;
+    }
+
+    fn fill_pipeline(&mut self) {
+        if self.eof {
+            return;
+        }
+        let target_depth = if self.chunk_len.is_some() {
+            self.pipeline_depth
+        } else {
+            // Probe the server's effective max read length with a single request before fanning out.
+            1
+        };
+        let desired = self.chunk_len.unwrap_or(self.max_chunk_size).max(1);
+        while self.pending.len() < target_depth {
+            let (len, is_eof_probe) = match self.size_hint {
+                Some(size) if self.next_offset < size => {
+                    let rem = size - self.next_offset;
+                    (u32::try_from(rem).unwrap_or(u32::MAX).min(desired), false)
+                }
+                Some(_) => {
+                    // Already queued up to or past `size_hint`: issue at most one trailing EOF
+                    // confirmation read at a time rather than fanning out speculative past-EOF
+                    // requests on unchanged files.
+                    if self.trailing_probe_in_flight {
+                        break;
+                    }
+                    (desired, true)
+                }
+                None => (desired, false),
+            };
+            let req_offset = self.next_offset;
+            let fut = Box::pin((self.issue)(req_offset, len));
+            self.pending.push_back(PendingRead {
+                offset: req_offset,
+                requested_len: len,
+                is_eof_probe,
+                state: PendingReadState::Pending {
+                    fut,
+                    started: false,
+                },
+            });
+            if is_eof_probe {
+                self.trailing_probe_in_flight = true;
+            }
+            self.next_offset = self.next_offset.saturating_add(u64::from(len));
+        }
+    }
+
+    async fn poll_front(&mut self) -> Option<(u64, u32, bool, Result<Data, SftpError>)> {
+        std::future::poll_fn(|cx| {
+            if self.pending.is_empty() {
+                return Poll::Ready(None);
+            }
+
+            // Ensure every newly queued request is polled once so its wire packet is sent
+            // immediately. Track whether index 0 was already polled in this tick to avoid polling
+            // it twice unnecessarily.
+            let mut polled_front = false;
+            for (idx, entry) in self.pending.iter_mut().enumerate() {
+                if let PendingReadState::Pending { fut, started } = &mut entry.state
+                    && !*started
+                {
+                    *started = true;
+                    if idx == 0 {
+                        polled_front = true;
+                    }
+                    if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                        entry.state = PendingReadState::Ready(res);
+                    }
+                }
+            }
+
+            let front_ready = match self.pending.front_mut() {
+                Some(entry) => match &mut entry.state {
+                    PendingReadState::Ready(_) => true,
+                    PendingReadState::Pending { fut, .. } => {
+                        if polled_front {
+                            false
+                        } else if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                            entry.state = PendingReadState::Ready(res);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                },
+                None => return Poll::Ready(None),
+            };
+
+            if front_ready {
+                let entry = self.pending.pop_front().expect("checked non-empty");
+                if entry.is_eof_probe {
+                    self.trailing_probe_in_flight = false;
+                }
+                let PendingReadState::Ready(res) = entry.state else {
+                    unreachable!("front_ready implies Ready state");
+                };
+                Poll::Ready(Some((
+                    entry.offset,
+                    entry.requested_len,
+                    entry.is_eof_probe,
+                    res,
+                )))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, SftpError> {
+        if self.eof {
+            return Ok(None);
+        }
+        self.fill_pipeline();
+        let Some((req_offset, req_len, is_eof_probe, res)) = self.poll_front().await else {
+            self.eof = true;
+            return Ok(None);
+        };
+        match res {
+            Ok(data) => {
+                if data.data.is_empty() {
+                    self.clear_pending();
+                    self.eof = true;
+                    return Ok(None);
+                }
+                if data.data.len() > req_len as usize {
+                    // Protocol violation: never emit overlapping/duplicated bytes when speculative
+                    // reads may already be queued at `req_offset + req_len`.
+                    self.clear_pending();
+                    self.eof = true;
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "SFTP server returned {} bytes for a {req_len}-byte read at offset {req_offset}",
+                        data.data.len()
+                    )));
+                }
+                let actual_len = data.data.len();
+                let actual_end = req_offset.saturating_add(actual_len as u64);
+                let is_short = actual_len < req_len as usize;
+
+                if is_eof_probe {
+                    // Trailing EOF probe returned actual bytes: the file is larger than
+                    // `size_hint`! Clear the stale hint so remaining reads pipeline to true EOF.
+                    self.size_hint = None;
+                }
+
+                if is_short {
+                    // Discard any speculative requests queued beyond this short read so we never
+                    // skip the gap between `actual_end` and `req_offset + req_len`.
+                    self.clear_pending();
+                    self.next_offset = actual_end;
+                    if self.chunk_len.is_none() {
+                        // Initial probe discovered the server's max read chunk size.
+                        self.chunk_len = Some(u32::try_from(actual_len).unwrap_or(u32::MAX).max(1));
+                    } else {
+                        // Mid-stream short read: re-probe with a single request to adapt to either
+                        // a reduced server cap or a transient short packet.
+                        self.chunk_len = None;
+                    }
+                } else if self.chunk_len.is_none() {
+                    self.chunk_len = Some(req_len);
+                }
+
+                Ok(Some(data.data))
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                self.clear_pending();
+                self.eof = true;
+                Ok(None)
+            }
+            Err(err) => {
+                self.clear_pending();
+                self.eof = true;
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Drains remaining in-flight `PendingWrite` acknowledgements after an error or abort so
+/// concurrent SFTP servers finish processing already-transmitted writes before `close`/`remove`.
+/// Stops immediately and returns `true` (broken) if any reply hits a transport-level failure.
+async fn drain_pending_writes(in_flight: &mut VecDeque<PendingWrite>) -> bool {
+    while let Some(pending) = in_flight.pop_front() {
+        if let Err(err) = pending.await
+            && sftp_error_is_transport(&err)
+        {
+            in_flight.clear();
+            return true;
+        }
+    }
+    false
+}
+
+async fn fail_write_after_drain(
+    in_flight: &mut VecDeque<PendingWrite>,
+    err: &SftpError,
+) -> (bool, StorageError) {
+    let transport_broken = if sftp_error_is_transport(err) {
+        in_flight.clear();
+        true
+    } else {
+        drain_pending_writes(in_flight).await
+    };
+    (transport_broken, map_sftp_error(err))
+}
+
+/// Streams `stream` into `handle` with bounded pipelined `write_nowait` RPCs
+/// (`<= SFTP_WRITE_PIPELINE_DEPTH` in flight), accumulating short source reads up to
+/// `SFTP_STREAM_CHUNK_SIZE` (`64 KiB`), enforcing `bytes_written <= total_size` on every read
+/// return (**I4**), and awaiting every in-flight write ACK before returning (**I12**).
+///
+/// On any write error, source read error, or size overflow, drains remaining in-flight writes
+/// (stopping immediately on transport failure) so `close` and temp cleanup never race with
+/// already-queued packets. Holds [`PoisonOnDrop`] armed until all in-flight writes settle so
+/// future cancellation poisons the pooled session instead of returning it dirty.
+async fn write_stream_pipelined(
+    guard: &mut SessionGuard,
+    handle: &SftpHandle,
+    path: &RelPath,
+    total_size: u64,
+    stream: &mut BoxAsyncRead,
+    hasher: &mut Option<ContentHasher>,
+) -> Result<u64, StorageError> {
+    let (sftp, broken) = guard.sftp_raw_parts();
+    let mut poison = PoisonOnDrop::new(broken);
+    let mut in_flight: VecDeque<PendingWrite> = VecDeque::with_capacity(SFTP_WRITE_PIPELINE_DEPTH);
+    let mut buf = vec![0u8; SFTP_STREAM_CHUNK_SIZE];
+    let mut filled: usize = 0;
+    let mut bytes_written: u64 = 0;
+    let mut offset: u64 = 0;
+    let mut eof = false;
+
+    let res: Result<u64, (bool, StorageError)> = async {
+        loop {
+            while !eof && filled < buf.len() {
+                let n = match stream.read(&mut buf[filled..]).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let transport_broken = drain_pending_writes(&mut in_flight).await;
+                        return Err((
+                            transport_broken,
+                            StorageError::Transient(format!(
+                                "failed reading source stream for '{path}': {err}"
+                            )),
+                        ));
+                    }
+                };
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                let next_total = bytes_written.saturating_add(n as u64);
+                if next_total > total_size {
+                    let transport_broken = drain_pending_writes(&mut in_flight).await;
+                    return Err((
+                        transport_broken,
+                        StorageError::VerificationMismatch {
+                            path: path.clone(),
+                            expected: format!("{total_size} bytes"),
+                            actual: format!("at least {next_total} bytes"),
+                        },
+                    ));
+                }
+                bytes_written = next_total;
+                filled += n;
+            }
+
+            if filled == 0 {
+                break;
+            }
+
+            // Free a pipeline slot after accumulating the next chunk so reading from the source
+            // overlaps with waiting for the oldest SFTP write acknowledgement.
+            if in_flight.len() >= SFTP_WRITE_PIPELINE_DEPTH {
+                let oldest = in_flight.pop_front().expect("checked non-empty");
+                if let Err(err) = oldest.await {
+                    return Err(fail_write_after_drain(&mut in_flight, &err).await);
+                }
+            }
+
+            if let Some(h) = hasher.as_mut() {
+                h.update(&buf[..filled]);
+            }
+            let pending = match sftp.write_nowait(handle.as_bytes(), offset, &buf[..filled]) {
+                Ok(pending) => pending,
+                Err(err) => return Err(fail_write_after_drain(&mut in_flight, &err).await),
+            };
+            in_flight.push_back(pending);
+            offset = offset.saturating_add(filled as u64);
+            filled = 0;
+
+            if eof {
+                break;
+            }
+        }
+
+        // Wait for every pipelined write to succeed cleanly before close / setstat /
+        // before_commit / VerifyReadBack / posix-rename (**I12**).
+        while let Some(pending) = in_flight.pop_front() {
+            if let Err(err) = pending.await {
+                return Err(fail_write_after_drain(&mut in_flight, &err).await);
+            }
+        }
+
+        Ok(bytes_written)
+    }
+    .await;
+
+    match res {
+        Ok(written) => {
+            poison.disarm();
+            Ok(written)
+        }
+        Err((transport_broken, err)) => {
+            if !transport_broken {
+                poison.disarm();
+            }
+            Err(err)
+        }
+    }
+}
 
 // ============================================================================
 // Background SFTP read stream
@@ -1233,11 +1647,11 @@ impl StorageEndpoint for SftpEndpoint {
     #[allow(clippy::too_many_lines)]
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         let remote = self.remote_path(path);
-        let (guard, file_handle) = self
+        let (guard, file_handle, size) = self
             .with_idempotent_session_retry("SFTP read_stream", |mut guard| {
                 let remote = remote.clone();
                 async move {
-                    let res: Result<SftpHandle, StorageError> = async {
+                    let res: Result<(SftpHandle, Option<u64>), StorageError> = async {
                         if self.symlink_policy != SymlinkPolicy::Follow {
                             verify_ancestors_no_symlink_and_contained(&mut guard, self, path)
                                 .await?;
@@ -1291,12 +1705,14 @@ impl StorageEndpoint for SftpEndpoint {
                             Err(err) => return Err(map_sftp_error(&err)),
                         };
 
-                        // Validate the offset is in range against the resolved regular file.
-                        let size = match guard
+                        // Validate the offset is in range when the server supplies `SSH_FILEXFER_ATTR_SIZE`.
+                        // Preserve `None` (never coerce to `Some(0)`) so servers omitting `attrs.size`
+                        // stream until true SFTP `StatusCode::Eof` / empty `Data`.
+                        let size: Option<u64> = match guard
                             .call_raw(|s| Box::pin(s.lstat(read_remote.clone())))
                             .await
                         {
-                            Ok(attr_packet) => attr_packet.attrs.size.unwrap_or(0),
+                            Ok(attr_packet) => attr_packet.attrs.size,
                             Err(SftpError::Status(status))
                                 if status.status_code == StatusCode::NoSuchFile =>
                             {
@@ -1306,9 +1722,11 @@ impl StorageEndpoint for SftpEndpoint {
                             }
                             Err(err) => return Err(map_sftp_error(&err)),
                         };
-                        if offset > size {
+                        if let Some(s) = size
+                            && offset > s
+                        {
                             return Err(StorageError::Permanent(format!(
-                                "read offset {offset} exceeds file length {size} for '{path}'"
+                                "read offset {offset} exceeds file length {s} for '{path}'"
                             )));
                         }
 
@@ -1321,11 +1739,11 @@ impl StorageEndpoint for SftpEndpoint {
                                 ))
                             })
                             .await?;
-                        Ok(handle.handle)
+                        Ok((handle.handle, size))
                     }
                     .await;
                     match res {
-                        Ok(file_handle) => Ok((guard, file_handle)),
+                        Ok((file_handle, size)) => Ok((guard, file_handle, size)),
                         Err(err) => {
                             let broken = guard.is_broken();
                             Err((broken, err))
@@ -1335,34 +1753,66 @@ impl StorageEndpoint for SftpEndpoint {
             })
             .await?;
 
-        let (tx, rx) = mpsc::channel(READER_CAPACITY);
+        let (tx, rx) = mpsc::channel(SFTP_READER_CAPACITY);
         let error_path = path.clone();
+        let expected_len = size.map(|s| s.saturating_sub(offset));
         tokio::spawn(async move {
-            let mut offset = offset;
             let mut guard = guard;
             let mut failure = None;
-            loop {
-                let chunk_handle = file_handle.clone();
-                match guard
-                    .call_raw(move |s| Box::pin(s.read(chunk_handle, offset, READER_CHUNK_SIZE)))
-                    .await
-                {
-                    Ok(packet) => {
-                        if packet.data.is_empty() {
+            // Exact-EOF reads (`offset == size`) return 0 bytes immediately without issuing wasted
+            // `SSH_FXP_READ` RPCs; non-empty ranges confirm true EOF past `size` and verify exact
+            // byte length (**I12**).
+            if expected_len != Some(0) {
+                let (sftp, broken) = guard.sftp_raw_parts();
+                let mut poison = PoisonOnDrop::new(broken);
+                let mut transport_broken = false;
+                let mut bytes_read: u64 = 0;
+                let mut driver = PipelinedReadDriver::new(
+                    offset,
+                    size,
+                    READER_CHUNK_SIZE,
+                    SFTP_READ_PIPELINE_DEPTH,
+                    |req_offset, req_len| sftp.read(file_handle.clone(), req_offset, req_len),
+                );
+                loop {
+                    match driver.next_chunk().await {
+                        Ok(Some(chunk)) => {
+                            let next_total = bytes_read.saturating_add(chunk.len() as u64);
+                            if let Some(expected) = expected_len
+                                && next_total > expected
+                            {
+                                failure = Some(StorageError::Transient(format!(
+                                    "file '{error_path}' grew during read_stream: expected \
+                                     {expected} bytes, received at least {next_total} bytes"
+                                )));
+                                break;
+                            }
+                            bytes_read = next_total;
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                break; // consumer dropped
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(expected) = expected_len
+                                && bytes_read < expected
+                            {
+                                failure = Some(StorageError::Transient(format!(
+                                    "file '{error_path}' was truncated during read_stream: \
+                                     expected {expected} bytes, got {bytes_read} bytes"
+                                )));
+                            }
                             break;
                         }
-                        if tx.send(Ok(packet.data.clone())).await.is_err() {
-                            break; // consumer dropped
+                        Err(err) => {
+                            transport_broken = sftp_error_is_transport(&err);
+                            failure = Some(map_sftp_error(&err));
+                            break;
                         }
-                        offset = offset.saturating_add(packet.data.len() as u64);
                     }
-                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                        break;
-                    }
-                    Err(err) => {
-                        failure = Some(map_sftp_error(&err));
-                        break;
-                    }
+                }
+                drop(driver);
+                if !transport_broken {
+                    poison.disarm();
                 }
             }
             close_if_healthy(&mut guard, file_handle).await;
@@ -1370,7 +1820,6 @@ impl StorageEndpoint for SftpEndpoint {
                 let _ = tx.send(Err(err)).await;
             }
             // `guard` drops here: healthy sessions return to the idle pool, broken ones close.
-            let _ = error_path;
         });
 
         Ok(Box::pin(SftpStreamReader {
@@ -1473,53 +1922,28 @@ impl StorageEndpoint for SftpEndpoint {
             VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => Some(HashAlgorithm::Blake3),
         };
         let mut hasher = streaming_alg.map(ContentHasher::new);
-        let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
-        let mut bytes_written: u64 = 0;
-        let mut offset: u64 = 0;
 
         // From here until the temp is renamed away, EVERY error path MUST delete the staged
         // temp file (no leaks on NAS subvolumes or after crashed/cancelled plans, issue
         // #108). The trailing `match outcome` below guarantees that cleanup on every failure.
         let outcome: Result<WriteReceipt, StorageError> = async {
-            // ---- Phase 2b: bounded streaming upload + streaming hash. ----
-            let stream_result: Result<(), StorageError> = async {
-                loop {
-                    let n = stream.read(&mut chunk).await.map_err(|err| {
-                        StorageError::Transient(format!(
-                            "failed reading source stream for '{path}': {err}"
-                        ))
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    let next_total = bytes_written.saturating_add(n as u64);
-                    if next_total > total_size {
-                        return Err(StorageError::VerificationMismatch {
-                            path: path.clone(),
-                            expected: format!("{total_size} bytes"),
-                            actual: format!("at least {next_total} bytes"),
-                        });
-                    }
-                    let data = chunk[..n].to_vec();
-                    let write_offset = offset;
-                    let write_handle = file_handle.clone();
-                    guard
-                        .call(move |s| Box::pin(s.write(write_handle, write_offset, data)))
-                        .await?;
-                    offset = next_total;
-                    bytes_written = next_total;
-                    if let Some(ref mut h) = hasher {
-                        h.update(&chunk[..n]);
-                    }
+            // ---- Phase 2b: bounded pipelined streaming upload + streaming hash. ----
+            let bytes_written = match write_stream_pipelined(
+                &mut guard,
+                &file_handle,
+                path,
+                total_size,
+                &mut stream,
+                &mut hasher,
+            )
+            .await
+            {
+                Ok(written) => written,
+                Err(err) => {
+                    close_if_healthy(&mut guard, file_handle.clone()).await;
+                    return Err(err);
                 }
-                Ok(())
-            }
-            .await;
-
-            if let Err(err) = stream_result {
-                close_if_healthy(&mut guard, file_handle.clone()).await;
-                return Err(err);
-            }
+            };
             if bytes_written != total_size {
                 close_if_healthy(&mut guard, file_handle.clone()).await;
                 return Err(StorageError::VerificationMismatch {
@@ -1587,7 +2011,15 @@ impl StorageEndpoint for SftpEndpoint {
                     let alg = source_hash
                         .as_ref()
                         .map_or(HashAlgorithm::Blake3, |h| h.alg);
-                    let computed = hash_remote_file(&mut guard, &temp_remote, alg).await?;
+                    let (computed, bytes_hashed) =
+                        hash_remote_file(&mut guard, &temp_remote, alg, Some(total_size)).await?;
+                    if bytes_hashed != total_size {
+                        return Err(StorageError::VerificationMismatch {
+                            path: path.clone(),
+                            expected: format!("{total_size} bytes"),
+                            actual: format!("{bytes_hashed} bytes"),
+                        });
+                    }
                     if let Some(expected) = source_hash
                         && computed != expected
                     {
@@ -2253,11 +2685,11 @@ impl StorageEndpoint for SftpEndpoint {
                 let res: Result<ContentHash, StorageError> = async {
                     verify_ancestors_no_symlink_and_contained(&mut guard, self, path).await?;
                     // Fail closed when the staged temp is absent (never hash a missing entry).
-                    match guard
+                    let temp_size = match guard
                         .call_raw(|s| Box::pin(s.lstat(temp_remote.clone())))
                         .await
                     {
-                        Ok(_) => {}
+                        Ok(attr_packet) => attr_packet.attrs.size,
                         Err(SftpError::Status(status))
                             if status.status_code == StatusCode::NoSuchFile =>
                         {
@@ -2266,8 +2698,10 @@ impl StorageEndpoint for SftpEndpoint {
                             )));
                         }
                         Err(err) => return Err(map_sftp_error(&err)),
-                    }
-                    hash_remote_file(&mut guard, &temp_remote, alg).await
+                    };
+                    let (computed, _bytes_hashed) =
+                        hash_remote_file(&mut guard, &temp_remote, alg, temp_size).await?;
+                    Ok(computed)
                 }
                 .await;
                 let broken = guard.is_broken();
@@ -2468,12 +2902,14 @@ async fn precondition_check(
     Ok(())
 }
 
-/// Streams a remote file into a streaming [`ContentHasher`] in bounded chunks.
+/// Streams a remote file into a streaming [`ContentHasher`] using bounded pipelined SFTP reads
+/// all the way to true SFTP `StatusCode::Eof` / empty `Data`, returning `(hash, bytes_hashed)`.
 async fn hash_remote_file(
     guard: &mut SessionGuard,
     remote: &str,
     alg: HashAlgorithm,
-) -> Result<ContentHash, StorageError> {
+    size_hint: Option<u64>,
+) -> Result<(ContentHash, u64), StorageError> {
     let handle = guard
         .call(|s| {
             Box::pin(s.open(
@@ -2485,30 +2921,44 @@ async fn hash_remote_file(
         .await?;
     let file_handle = handle.handle;
     let mut hasher = ContentHasher::new(alg);
-    let mut offset: u64 = 0;
-    let read_len = u32::try_from(STREAM_CHUNK_SIZE).unwrap_or(u32::MAX);
-    loop {
-        let read_handle = file_handle.clone();
-        match guard
-            .call_raw(move |s| Box::pin(s.read(read_handle, offset, read_len)))
-            .await
-        {
-            Ok(packet) => {
-                if packet.data.is_empty() {
+    let mut bytes_hashed: u64 = 0;
+    let mut read_err: Option<(bool, StorageError)> = None;
+    {
+        let (sftp, broken) = guard.sftp_raw_parts();
+        let mut poison = PoisonOnDrop::new(broken);
+        let mut transport_broken = false;
+        let mut driver = PipelinedReadDriver::new(
+            0,
+            size_hint,
+            READER_CHUNK_SIZE,
+            SFTP_READ_PIPELINE_DEPTH,
+            |req_offset, req_len| sftp.read(file_handle.clone(), req_offset, req_len),
+        );
+        loop {
+            match driver.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
+                    bytes_hashed = bytes_hashed.saturating_add(chunk.len() as u64);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    transport_broken = sftp_error_is_transport(&err);
+                    read_err = Some((transport_broken, map_sftp_error(&err)));
                     break;
                 }
-                hasher.update(&packet.data);
-                offset = offset.saturating_add(packet.data.len() as u64);
-            }
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
-            Err(err) => {
-                close_if_healthy(guard, file_handle).await;
-                return Err(map_sftp_error(&err));
             }
         }
+        drop(driver);
+        if !transport_broken {
+            poison.disarm();
+        }
+    }
+    if let Some((_broken, err)) = read_err {
+        close_if_healthy(guard, file_handle).await;
+        return Err(err);
     }
     guard.call(|s| Box::pin(s.close(file_handle))).await?;
-    Ok(hasher.finalize())
+    Ok((hasher.finalize(), bytes_hashed))
 }
 
 /// Recursively removes ONLY `.sumsync.tmp.<job8>.*` temp files (never `.sumsync.swap.*` /
@@ -2685,5 +3135,296 @@ mod tests {
         assert_eq!(mtime_ms_to_sftp_secs(0), 0);
         assert_eq!(mtime_ms_to_sftp_secs(1_700_000_500), 1_700_000);
         assert_eq!(mtime_ms_to_sftp_secs(i64::MAX), u32::MAX);
+    }
+
+    // ---- PipelinedReadDriver unit & proptest coverage (Issue #153) ----
+
+    fn deterministic_bytes(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(13)) & 0xff).expect("masked"))
+            .collect()
+    }
+
+    fn make_data(data: Vec<u8>) -> russh_sftp::protocol::Data {
+        russh_sftp::protocol::Data { id: 0, data }
+    }
+
+    #[tokio::test]
+    async fn pipelined_read_driver_handles_out_of_order_and_short_read_discard() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::oneshot;
+
+        let payload = Arc::new(deterministic_bytes(64 * 1024 * 4));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let (tx_0, rx_0) = oneshot::channel();
+        let (tx_1, rx_1) = oneshot::channel();
+        let (tx_2, rx_2) = oneshot::channel();
+        let rx_slots = Arc::new(std::sync::Mutex::new(vec![
+            Some(rx_0),
+            Some(rx_1),
+            Some(rx_2),
+        ]));
+
+        let payload_c = Arc::clone(&payload);
+        let in_flight_c = Arc::clone(&in_flight);
+        let peak_c = Arc::clone(&peak_in_flight);
+        let call_idx_c = Arc::clone(&call_idx);
+        let rx_slots_c = Arc::clone(&rx_slots);
+
+        let mut driver = super::PipelinedReadDriver::new(
+            0,
+            Some(payload.len() as u64),
+            64 * 1024,
+            3,
+            move |offset, len| {
+                let idx = call_idx_c.fetch_add(1, Ordering::SeqCst);
+                let cur = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_c.fetch_max(cur, Ordering::SeqCst);
+                let in_flight_inner = Arc::clone(&in_flight_c);
+                let payload_inner = Arc::clone(&payload_c);
+                let rx = if (1..=3).contains(&idx) {
+                    rx_slots_c.lock().expect("lock")[idx - 1].take()
+                } else {
+                    None
+                };
+                async move {
+                    let out = if let Some(rx) = rx {
+                        rx.await.expect("sender delivered")
+                    } else {
+                        let start = usize::try_from(offset).expect("offset fits");
+                        let end = start.saturating_add(len as usize).min(payload_inner.len());
+                        Ok(make_data(payload_inner[start..end].to_vec()))
+                    };
+                    in_flight_inner.fetch_sub(1, Ordering::SeqCst);
+                    out
+                }
+            },
+        );
+
+        // Call 0 probes offset 0 (full 64 KiB).
+        let c0 = driver.next_chunk().await.expect("chunk 0").expect("bytes");
+        assert_eq!(c0, payload[0..64 * 1024]);
+
+        // Now pipeline issues 3 concurrent reads:
+        //   idx=1: offset 64K, len 64K -> SHORT read of 20K (delivered LAST!)
+        //   idx=2: offset 128K, len 64K -> resolved FIRST with STALE/GARBAGE bytes
+        //   idx=3: offset 192K, len 64K -> resolved SECOND with STALE/GARBAGE bytes
+        let next_fut = tokio::spawn({
+            let payload_ref = Arc::clone(&payload);
+            let mut out = c0;
+            async move {
+                while let Some(chunk) = driver.next_chunk().await.expect("read ok") {
+                    out.extend_from_slice(&chunk);
+                }
+                assert_eq!(
+                    out, *payload_ref,
+                    "short read must discard stale later replies"
+                );
+            }
+        });
+
+        // Give the task a moment to queue all 3 requests concurrently.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            call_idx.load(Ordering::SeqCst),
+            4,
+            "probe + 3 pipelined reads"
+        );
+        assert_eq!(
+            peak_in_flight.load(Ordering::SeqCst),
+            3,
+            "must pipeline 3 in flight"
+        );
+
+        // Resolve idx=2 and idx=3 FIRST (out of order) with bogus bytes.
+        tx_1.send(Ok(make_data(vec![0xAA; 64 * 1024])))
+            .expect("send 1");
+        tx_2.send(Ok(make_data(vec![0xBB; 64 * 1024])))
+            .expect("send 2");
+        tokio::task::yield_now().await;
+
+        // Now resolve idx=1 with a short read of 20 KiB — driver must emit it, discard idx=2 and
+        // idx=3, rewind to 64K + 20K, and finish cleanly with exact payload!
+        let short_end = 64 * 1024 + 20 * 1024;
+        tx_0.send(Ok(make_data(payload[64 * 1024..short_end].to_vec())))
+            .expect("send 0");
+
+        next_fut.await.expect("reader task finished cleanly");
+    }
+
+    #[tokio::test]
+    async fn pipelined_read_driver_rejects_oversized_server_reply() {
+        let mut driver = super::PipelinedReadDriver::new(0, Some(1024), 512, 4, |_offset, _len| {
+            std::future::ready(Ok(make_data(vec![0u8; 600])))
+        });
+        let err = driver
+            .next_chunk()
+            .await
+            .expect_err("oversized read reply must fail closed");
+        assert!(matches!(
+            err,
+            russh_sftp::client::error::Error::UnexpectedBehavior(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn pipelined_read_driver_propagates_protocol_and_transport_errors() {
+        // Non-transport status error: Failure must not be classified as transport.
+        let mut proto_driver =
+            super::PipelinedReadDriver::new(0, Some(1024), 512, 4, |_offset, _len| {
+                std::future::ready(Err(russh_sftp::client::error::Error::Status(
+                    russh_sftp::protocol::Status {
+                        id: 1,
+                        status_code: russh_sftp::protocol::StatusCode::Failure,
+                        error_message: "disk error".to_owned(),
+                        language_tag: "en-US".to_owned(),
+                    },
+                )))
+            });
+        let err = proto_driver.next_chunk().await.expect_err("protocol error");
+        assert!(!super::sftp_error_is_transport(&err));
+
+        // Transport error: Timeout must be classified as transport.
+        let mut transport_driver =
+            super::PipelinedReadDriver::new(0, Some(1024), 512, 4, |_offset, _len| {
+                std::future::ready(Err(russh_sftp::client::error::Error::Timeout))
+            });
+        let err = transport_driver
+            .next_chunk()
+            .await
+            .expect_err("transport error");
+        assert!(super::sftp_error_is_transport(&err));
+    }
+
+    #[tokio::test]
+    async fn pipelined_read_driver_confirms_eof_past_size_hint_and_streams_grown_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. At `start_offset == size_hint` (including `0`), a trailing EOF probe MUST be issued
+        //    to confirm true EOF rather than stopping blindly at `size_hint`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let mut empty_driver = super::PipelinedReadDriver::new(0, Some(0), 64, 4, move |_, _| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(russh_sftp::client::error::Error::Status(
+                russh_sftp::protocol::Status {
+                    id: 0,
+                    status_code: russh_sftp::protocol::StatusCode::Eof,
+                    error_message: "Eof".to_owned(),
+                    language_tag: "en-US".to_owned(),
+                },
+            )))
+        });
+        assert!(empty_driver.next_chunk().await.expect("eof").is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "size_hint Some(0) must issue a trailing EOF-confirmation read"
+        );
+
+        // 2. When `size_hint` under-reports actual bytes (e.g. `Some(0)` or truncated `lstat`),
+        //    the trailing EOF probe discovers the extra bytes and continues streaming to true EOF.
+        let payload = Arc::new(deterministic_bytes(100_000));
+        for hint in [Some(0), Some(10), Some(64 * 1024), None] {
+            let p = Arc::clone(&payload);
+            let mut driver =
+                super::PipelinedReadDriver::new(0, hint, 16 * 1024, 4, move |off, len| {
+                    let start = usize::try_from(off).expect("offset fits");
+                    let data = if start >= p.len() {
+                        Vec::new()
+                    } else {
+                        let end = start.saturating_add(len as usize).min(p.len());
+                        p[start..end].to_vec()
+                    };
+                    async move {
+                        if data.is_empty() {
+                            Err(russh_sftp::client::error::Error::Status(
+                                russh_sftp::protocol::Status {
+                                    id: 0,
+                                    status_code: russh_sftp::protocol::StatusCode::Eof,
+                                    error_message: "Eof".to_owned(),
+                                    language_tag: "en-US".to_owned(),
+                                },
+                            ))
+                        } else {
+                            Ok(make_data(data))
+                        }
+                    }
+                });
+            let mut out = Vec::new();
+            while let Some(chunk) = driver.next_chunk().await.expect("read ok") {
+                out.extend_from_slice(&chunk);
+            }
+            assert_eq!(
+                out, *payload,
+                "driver with size_hint={hint:?} must read all bytes to true EOF"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn pipelined_read_driver_preserves_exact_bytes_under_variable_short_reads(
+            file_len in 0usize..200_000usize,
+            start_offset_raw in 0usize..200_000usize,
+            max_chunk in 1usize..70_000usize,
+            depth in 1usize..8usize,
+            cap_pattern in proptest::collection::vec(1usize..70_000usize, 1..16),
+            with_known_size in proptest::bool::ANY,
+        ) {
+            let start_offset = start_offset_raw.min(file_len);
+            let payload = deterministic_bytes(file_len);
+            let expected = payload[start_offset..].to_vec();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build runtime");
+            rt.block_on(async move {
+                let seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let payload_arc = std::sync::Arc::new(payload);
+                let expected_size = with_known_size.then_some(file_len as u64);
+                let mut driver = super::PipelinedReadDriver::new(
+                    start_offset as u64,
+                    expected_size,
+                    u32::try_from(max_chunk).expect("fits u32"),
+                    depth,
+                    move |offset, len| {
+                        let i = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let cap = cap_pattern[i % cap_pattern.len()];
+                        let start = usize::try_from(offset).expect("offset fits usize");
+                        let take = (len as usize).min(cap);
+                        let data = if start >= payload_arc.len() {
+                            Vec::new()
+                        } else {
+                            let end = start.saturating_add(take).min(payload_arc.len());
+                            payload_arc[start..end].to_vec()
+                        };
+                        async move {
+                            if data.is_empty() {
+                                Err(russh_sftp::client::error::Error::Status(
+                                    russh_sftp::protocol::Status {
+                                        id: 0,
+                                        status_code: russh_sftp::protocol::StatusCode::Eof,
+                                        error_message: "Eof".to_owned(),
+                                        language_tag: "en-US".to_owned(),
+                                    },
+                                ))
+                            } else {
+                                Ok(make_data(data))
+                            }
+                        }
+                    },
+                );
+                let mut collected = Vec::new();
+                while let Some(chunk) = driver.next_chunk().await.expect("read succeeds") {
+                    collected.extend_from_slice(&chunk);
+                }
+                assert_eq!(collected, expected);
+            });
+        }
     }
 }
