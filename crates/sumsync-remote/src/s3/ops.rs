@@ -25,21 +25,30 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 
 use super::http::{CapturedS3HttpResponse, S3HttpRequestOverrides, with_s3_http_context};
-use super::sigv4::{SignedCopyObjectParams, build_signed_copy_object_request};
+use super::sigv4::{
+    SignedCopyObjectParams, SignedGetObjectParams, build_signed_copy_object_request,
+    build_signed_get_object_request,
+};
 use super::{
     S3_MULTIPART_PART_SIZE, S3Endpoint, entry_from_metadata, map_s3_error, multipart_part_size_for,
     verify_expected_state,
 };
 use crate::common::{
-    format_http_transport_error, is_cancel_active, is_retryable_http_status, is_system_scan_entry,
-    normalize_sibling_names, sleep_backoff_cancellable,
+    RemoteFailureKind, classify_remote_failure, format_http_transport_error, is_cancel_active,
+    is_retryable_http_status, is_system_scan_entry, normalize_sibling_names,
+    sleep_backoff_cancellable,
 };
-use crate::webdav::{parse_retry_after_secs, strong_if_match_value};
+use crate::webdav::{
+    etags_match, parse_content_range, parse_retry_after_secs, strong_if_match_value,
+};
 
 /// Bounded streaming chunk size (`64 KiB`).
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-/// Bounded in-flight chunk channel capacity for `read_stream`.
+/// Bounded in-flight chunk channel capacity for `read_stream` (`<= 512 KiB` queued in channel,
+/// strictly `<= 10 MiB` per worker per `docs/SPEC.md` §13).
 const READER_CAPACITY: usize = 8;
+
+const _: () = assert!(STREAM_CHUNK_SIZE * READER_CAPACITY <= 10 * 1024 * 1024);
 
 // ============================================================================
 // Bounded streaming reader
@@ -736,55 +745,319 @@ impl StorageEndpoint for S3Endpoint {
             with_s3_http_context(S3HttpRequestOverrides::default(), op.stat(&wire)).await;
         let meta = stat_res.map_err(|err| map_s3_error(&err, &stat_cap, Some(path), false))?;
         let total_size = meta.content_length();
-        let strong_etag = strong_if_match_value(meta.etag().or(stat_cap.last_etag.as_deref()));
+        if offset > total_size {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "requested offset {offset} exceeds remote object size {total_size}"
+                ),
+            });
+        }
+        if offset == total_size {
+            return Ok(Box::pin(S3StreamReader {
+                rx: mpsc::channel(1).1,
+                buf: Bytes::new(),
+                pos: 0,
+                done: true,
+            }));
+        }
 
-        let (reader_res, cap) =
-            with_s3_http_context(S3HttpRequestOverrides::default(), op.reader(&wire)).await;
-        let reader = reader_res.map_err(|err| map_s3_error(&err, &cap, Some(path), false))?;
+        let strong_etag = strong_if_match_value(meta.etag().or(stat_cap.last_etag.as_deref()));
+        let expected_len = total_size - offset;
+        let range_header = (offset > 0).then(|| format!("bytes={offset}-"));
+
+        let secret_key = self.secret_access_key().await?;
+        let bucket_key = self.bucket_relative_key(&wire);
+        let client = self.copy_client().await?;
+        let op_label = format!("S3 GET '{path}'");
+        let mut attempt = 0_u32;
+
+        let (mut resp, status, retry_after_secs) = loop {
+            if is_cancel_active(self.cancel.as_ref()) {
+                return Err(StorageError::Transient(format!("{op_label} cancelled")));
+            }
+            let get_req = build_signed_get_object_request(&SignedGetObjectParams {
+                endpoint_url: self.config.endpoint_url.as_deref(),
+                region: &self.config.region,
+                bucket: &self.config.bucket,
+                path_style: self.config.path_style,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &secret_key,
+                key: &bucket_key,
+                if_match: strong_etag.as_deref(),
+                range: range_header.as_deref(),
+            })
+            .map_err(|err| {
+                StorageError::Permanent(format!("failed to sign S3 GetObject: {err}"))
+            })?;
+
+            let (parts, _) = get_req.into_parts();
+            let get_url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|_| {
+                StorageError::Permanent("failed to parse signed S3 GetObject URL".to_owned())
+            })?;
+            let req = client.request(parts.method, get_url).headers(parts.headers);
+            let send_res = if sumsync_storage::is_in_cleanup_scope() {
+                req.send().await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = crate::common::wait_for_cancel_watch(self.cancel.as_ref()) => {
+                        return Err(StorageError::Transient(format!(
+                            "{op_label} cancelled in flight"
+                        )));
+                    }
+                    res = req.send() => res,
+                }
+            };
+            let resp = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let storage_err = StorageError::Transient(format_http_transport_error(
+                        err,
+                        &op_label,
+                        self.connect_timeout,
+                        self.read_timeout,
+                    ));
+                    if !is_cancel_active(self.cancel.as_ref())
+                        && self.retry_policy.should_retry(attempt, true)
+                    {
+                        let delay = self.retry_policy.jittered_delay(attempt, None);
+                        attempt = attempt.saturating_add(1);
+                        if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                            return Err(StorageError::Transient(format!(
+                                "{op_label} cancelled during retry backoff"
+                            )));
+                        }
+                        continue;
+                    }
+                    return Err(storage_err);
+                }
+            };
+            let status = resp.status().as_u16();
+            let retry_after_secs = resp
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_secs);
+            if is_retryable_http_status(status)
+                && !is_cancel_active(self.cancel.as_ref())
+                && self.retry_policy.should_retry(attempt, true)
+            {
+                let retry_after = retry_after_secs.map(std::time::Duration::from_secs);
+                let delay = self.retry_policy.jittered_delay(attempt, retry_after);
+                attempt = attempt.saturating_add(1);
+                drop(resp);
+                if sleep_backoff_cancellable(delay, self.cancel.as_ref()).await {
+                    return Err(StorageError::Transient(format!(
+                        "{op_label} cancelled during retry backoff"
+                    )));
+                }
+                continue;
+            }
+            break (resp, status, retry_after_secs);
+        };
+
+        if status == 416 {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "HTTP 416 Range Not Satisfiable at offset {offset}/{total_size} (remote object shrank or mutated)"
+                ),
+            });
+        }
+        if status == 412 {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("HTTP 412 Precondition Failed on GET '{path}' (ETag changed)"),
+            });
+        }
+        if status == 404 {
+            return Err(StorageError::Transient(format!(
+                "S3 object not found (HTTP 404): {path}"
+            )));
+        }
+        if status == 409 {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!("HTTP 409 conflict on GET '{path}'"),
+            });
+        }
+        if status >= 400 {
+            return Err(classify_remote_failure(
+                RemoteFailureKind::from_http_status(status),
+                format!("HTTP {status} on S3 GET '{path}'"),
+                Some(path.clone()),
+                retry_after_secs,
+            ));
+        }
+
+        // Reject response ETag mismatch whenever a strong ETag was expected and echoed.
+        if let Some(ref expected_etag) = strong_etag
+            && let Some(actual_etag) = resp
+                .headers()
+                .get(http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+            && !etags_match(expected_etag, actual_etag)
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "ETag mismatch on S3 GET (expected {expected_etag}, found {actual_etag})"
+                ),
+            });
+        }
+
+        // Strictly validate HTTP status, Content-Range, and Content-Length.
+        if offset > 0 {
+            if status != 206 {
+                return Err(StorageError::Transient(format!(
+                    "S3 GET '{path}' with Range bytes={offset}- returned HTTP {status} instead of 206"
+                )));
+            }
+            let Some(cr_raw) = resp
+                .headers()
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(StorageError::Transient(format!(
+                    "S3 GET '{path}' returned 206 without valid Content-Range header"
+                )));
+            };
+            let Some((start, end, cr_total)) = parse_content_range(cr_raw) else {
+                return Err(StorageError::Transient(format!(
+                    "S3 GET '{path}' returned invalid Content-Range '{cr_raw}'"
+                )));
+            };
+            if cr_total != total_size {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!(
+                        "remote object size changed during S3 GET (expected {total_size}, Content-Range total {cr_total})"
+                    ),
+                });
+            }
+            if start != offset || end != total_size - 1 {
+                return Err(StorageError::Transient(format!(
+                    "S3 GET '{path}' returned unexpected Content-Range '{cr_raw}' (expected bytes {offset}-{}/{total_size})",
+                    total_size - 1
+                )));
+            }
+        } else {
+            if !matches!(status, 200 | 206) {
+                return Err(StorageError::Transient(format!(
+                    "S3 GET '{path}' returned unexpected HTTP {status}"
+                )));
+            }
+            if status == 206 {
+                let Some(cr_raw) = resp
+                    .headers()
+                    .get(http::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(StorageError::Transient(format!(
+                        "S3 GET '{path}' returned 206 without valid Content-Range header"
+                    )));
+                };
+                let Some((start, end, cr_total)) = parse_content_range(cr_raw) else {
+                    return Err(StorageError::Transient(format!(
+                        "S3 GET '{path}' returned invalid Content-Range '{cr_raw}'"
+                    )));
+                };
+                if start != 0 || cr_total != total_size || end != total_size - 1 {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path.clone(),
+                        reason: format!(
+                            "S3 GET '{path}' returned mismatched Content-Range '{cr_raw}' (expected bytes 0-{}/{total_size})",
+                            total_size - 1
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(len) = resp.content_length()
+            && len != expected_len
+        {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: format!(
+                    "remote object size changed on S3 GET (expected {expected_len}, Content-Length {len})"
+                ),
+            });
+        }
 
         let (tx, rx) = mpsc::channel::<Result<Bytes, StorageError>>(READER_CAPACITY);
         let path_owned = path.clone();
+        let connect_timeout = self.connect_timeout;
+        let read_timeout = self.read_timeout;
+        let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
-            let mut pos = offset;
-            while pos < total_size {
-                let end = pos.saturating_add(STREAM_CHUNK_SIZE as u64).min(total_size);
-                let overrides = S3HttpRequestOverrides {
-                    get_if_match: strong_etag.clone(),
-                    ..S3HttpRequestOverrides::default()
-                };
-                let (res, cap) = with_s3_http_context(overrides, reader.read(pos..end)).await;
-                match res {
-                    Ok(buf) => {
-                        let bytes = buf.to_bytes();
-                        if bytes.is_empty() {
+            let mut bytes_read: u64 = 0;
+            loop {
+                let chunk_res = if sumsync_storage::is_in_cleanup_scope() {
+                    resp.chunk().await
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = crate::common::wait_for_cancel_watch(cancel.as_ref()) => {
                             let _ = tx
                                 .send(Err(StorageError::Transient(format!(
-                                    "premature empty read on S3 object '{path_owned}' at offset {pos}/{total_size}"
+                                    "S3 GET '{path_owned}' cancelled in flight"
                                 ))))
                                 .await;
-                            break;
+                            return;
                         }
-                        pos = pos.saturating_add(bytes.len() as u64);
-                        if tx.send(Ok(bytes)).await.is_err() {
-                            break;
-                        }
+                        res = resp.chunk() => res,
                     }
-                    Err(err) => {
-                        // Never treat HTTP 416 mid-stream as clean EOF (concurrent truncation!).
-                        if cap.last_status == Some(416) {
+                };
+                match chunk_res {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let next_total = bytes_read.saturating_add(chunk.len() as u64);
+                        if next_total > expected_len {
                             let _ = tx
                                 .send(Err(StorageError::PreconditionFailed {
                                     path: path_owned,
                                     reason: format!(
-                                        "HTTP 416 Range Not Satisfiable at offset {pos}/{total_size} (remote object shrank or mutated)"
+                                        "S3 GET exceeded expected length ({next_total} > {expected_len} bytes)"
                                     ),
                                 }))
                                 .await;
-                            break;
+                            return;
                         }
+                        bytes_read = next_total;
+
+                        // Bound channel item sizes to `STREAM_CHUNK_SIZE` (zero-copy `Bytes::slice`)
+                        // so buffered memory remains strictly <= 10 MiB per worker (`SPEC.md` §13).
+                        let mut pos = 0;
+                        while pos < chunk.len() {
+                            let end = (pos + STREAM_CHUNK_SIZE).min(chunk.len());
+                            if tx.send(Ok(chunk.slice(pos..end))).await.is_err() {
+                                return;
+                            }
+                            pos = end;
+                        }
+                    }
+                    Ok(None) => {
+                        if bytes_read < expected_len {
+                            let _ = tx
+                                .send(Err(StorageError::Transient(format!(
+                                    "premature EOF on S3 object '{path_owned}': read {bytes_read}/{expected_len} bytes"
+                                ))))
+                                .await;
+                        }
+                        break;
+                    }
+                    Err(err) => {
                         let _ = tx
-                            .send(Err(map_s3_error(&err, &cap, Some(&path_owned), false)))
+                            .send(Err(StorageError::Transient(format_http_transport_error(
+                                err,
+                                &op_label,
+                                connect_timeout,
+                                read_timeout,
+                            ))))
                             .await;
                         break;
                     }
@@ -1326,7 +1599,6 @@ impl StorageEndpoint for S3Endpoint {
             S3HttpRequestOverrides {
                 delete_if_match: src_if_match,
                 disable_retry: disable_src_del_retry,
-                ..S3HttpRequestOverrides::default()
             },
             op.delete(&from_wire),
         )
@@ -1430,7 +1702,6 @@ impl StorageEndpoint for S3Endpoint {
             S3HttpRequestOverrides {
                 delete_if_match,
                 disable_retry: disable_del_retry,
-                ..S3HttpRequestOverrides::default()
             },
             op.delete(&wire),
         )

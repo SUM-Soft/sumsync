@@ -58,6 +58,8 @@ pub struct RecordedS3Request {
     pub query: String,
     /// Optional `If-Match` header value.
     pub if_match: Option<String>,
+    /// Optional `Range` header value.
+    pub range: Option<String>,
     /// Optional `If-None-Match` header value.
     pub if_none_match: Option<String>,
     /// Optional `x-amz-copy-source-if-match` header value.
@@ -111,6 +113,15 @@ struct ServerState {
     repeat_continuation_token: bool,
     /// When set, forces the next `HEAD` response to return this `ETag`.
     override_next_head_etag: Option<String>,
+    /// When set, forces the next `GET` response to return this `ETag`.
+    override_next_get_etag: Option<String>,
+    /// When `true`, forces the next `GET` to ignore any `Range` header and return `200 OK`.
+    ignore_next_get_range: bool,
+    /// When set, overrides the `Content-Range` header on the next `206` `GET` response.
+    override_next_get_content_range: Option<String>,
+    /// When set, truncates the next `GET` response body to at most this many bytes while still
+    /// advertising the full `Content-Length` (simulates premature EOF).
+    truncate_next_get_bytes: Option<usize>,
     /// When `true`, forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
     force_next_range_416: bool,
     /// Forces the next `CompleteMultipartUpload` to commit the object and then drop the TCP
@@ -158,6 +169,10 @@ impl ServerState {
             omit_next_continuation_token: false,
             repeat_continuation_token: false,
             override_next_head_etag: None,
+            override_next_get_etag: None,
+            ignore_next_get_range: false,
+            override_next_get_content_range: None,
+            truncate_next_get_bytes: None,
             force_next_range_416: false,
             drop_after_complete: false,
             duplicate_list_boundary_key: false,
@@ -399,6 +414,27 @@ impl TestS3Server {
         self.state.lock().await.override_next_head_etag = Some(etag);
     }
 
+    /// Forces the next `GET` response to report a mismatched `ETag`.
+    pub async fn override_next_get_etag(&self, etag: String) {
+        self.state.lock().await.override_next_get_etag = Some(etag);
+    }
+
+    /// Configures the next `GET` to ignore `Range` headers and return `200 OK`.
+    pub async fn set_ignore_next_get_range(&self, ignore: bool) {
+        self.state.lock().await.ignore_next_get_range = ignore;
+    }
+
+    /// Overrides the `Content-Range` header on the next `206` `GET` response.
+    pub async fn override_next_get_content_range(&self, content_range: String) {
+        self.state.lock().await.override_next_get_content_range = Some(content_range);
+    }
+
+    /// Truncates the next `GET` response body to `max_bytes` while advertising full
+    /// `Content-Length` (simulates premature EOF / mid-stream TCP drop).
+    pub async fn truncate_next_get_bytes(&self, max_bytes: usize) {
+        self.state.lock().await.truncate_next_get_bytes = Some(max_bytes);
+    }
+
     /// Forces the next ranged `GET` to return HTTP `416 Range Not Satisfiable`.
     pub async fn force_next_range_416(&self) {
         self.state.lock().await.force_next_range_416 = true;
@@ -470,7 +506,16 @@ async fn handle_connection(
             .headers
             .get("connection")
             .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
-        let resp = dispatch_request(&req, &state).await;
+        let mut resp = dispatch_request(&req, &state).await;
+        let force_close = resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+        if force_close {
+            resp.headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case("connection"));
+        }
+        let keep_alive = keep_alive && !force_close;
         write_http_response(&mut stream, resp, keep_alive, is_head).await?;
         if !keep_alive {
             return Ok(());
@@ -813,6 +858,7 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
         key: key.clone(),
         query: req.query.clone(),
         if_match: req.headers.get("if-match").cloned(),
+        range: req.headers.get("range").cloned(),
         if_none_match: req.headers.get("if-none-match").cloned(),
         copy_source_if_match: req.headers.get("x-amz-copy-source-if-match").cloned(),
     });
@@ -978,6 +1024,10 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                     "injected get failure",
                 );
             }
+            let override_etag = st.override_next_get_etag.take();
+            let ignore_range = std::mem::take(&mut st.ignore_next_get_range);
+            let override_cr = st.override_next_get_content_range.take();
+            let truncate_bytes = st.truncate_next_get_bytes.take();
             match st.objects.get(&key) {
                 Some(obj) => {
                     if st.config.enforce_conditionals
@@ -991,7 +1041,9 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                             "ETag mismatch on GET",
                         );
                     }
-                    if let Some(range) = req.headers.get("range")
+                    let resp_etag = override_etag.unwrap_or_else(|| obj.etag.clone());
+                    if !ignore_range
+                        && let Some(range) = req.headers.get("range")
                         && let Some(spec) = range.strip_prefix("bytes=")
                         && let Some((start_s, end_s)) = spec.split_once('-')
                         && let Ok(start) = start_s.parse::<usize>()
@@ -1022,33 +1074,49 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                                 .unwrap_or(total.saturating_sub(1))
                                 .min(total.saturating_sub(1))
                         };
-                        let slice = if total == 0 {
+                        let full_len = if total == 0 { 0 } else { end - start + 1 };
+                        let mut slice = if total == 0 {
                             Vec::new()
                         } else {
                             obj.data[start..=end].to_vec()
                         };
+                        let mut headers = vec![
+                            (
+                                "Content-Range".to_owned(),
+                                override_cr
+                                    .unwrap_or_else(|| format!("bytes {start}-{end}/{total}")),
+                            ),
+                            ("ETag".to_owned(), resp_etag),
+                            ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
+                        ];
+                        if let Some(max_bytes) = truncate_bytes {
+                            slice.truncate(max_bytes);
+                            headers.push(("Content-Length".to_owned(), full_len.to_string()));
+                            headers.push(("Connection".to_owned(), "close".to_owned()));
+                        }
                         return HttpResp {
                             status: 206,
                             reason: "Partial Content",
-                            headers: vec![
-                                (
-                                    "Content-Range".to_owned(),
-                                    format!("bytes {start}-{end}/{total}"),
-                                ),
-                                ("ETag".to_owned(), obj.etag.clone()),
-                                ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
-                            ],
+                            headers,
                             body: slice,
                         };
+                    }
+                    let full_len = obj.data.len();
+                    let mut body = obj.data.clone();
+                    let mut headers = vec![
+                        ("ETag".to_owned(), resp_etag),
+                        ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
+                    ];
+                    if let Some(max_bytes) = truncate_bytes {
+                        body.truncate(max_bytes);
+                        headers.push(("Content-Length".to_owned(), full_len.to_string()));
+                        headers.push(("Connection".to_owned(), "close".to_owned()));
                     }
                     HttpResp {
                         status: 200,
                         reason: "OK",
-                        headers: vec![
-                            ("ETag".to_owned(), obj.etag.clone()),
-                            ("Last-Modified".to_owned(), format_http_date(obj.mtime_secs)),
-                        ],
-                        body: obj.data.clone(),
+                        headers,
+                        body,
                     }
                 }
                 None => HttpResp::s3_error(404, "Not Found", "NoSuchKey", "key not found"),
