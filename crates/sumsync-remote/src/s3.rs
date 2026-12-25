@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use opendal::Operator;
 use opendal::layers::HttpClientLayer;
@@ -517,12 +517,27 @@ pub(crate) fn entry_from_metadata(
     }
 }
 
+/// Converts an OpenDAL timestamp into Unix epoch milliseconds floored to whole-second
+/// granularity (`1_000 ms`) so `ListObjectsV2` ISO-8601 `<LastModified>` timestamps (which
+/// include sub-second fractional digits on Cloudflare R2 and other S3-compatible providers) match
+/// `HeadObject` RFC 7231 `Last-Modified` HTTP-date precision and
+/// `EndpointCapabilities::s3_object_store().mtime_granularity_ms = 1_000`
+/// (`docs/specs/remote.md` §8.4.3).
 fn opendal_timestamp_to_ms(ts: opendal::raw::Timestamp) -> i64 {
-    let system: SystemTime = ts.into_inner().into();
-    match system.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
-    }
+    const MAX_EPOCH_SECS: i64 = i64::MAX / 1_000;
+    let inner = ts.into_inner();
+    let secs = inner.as_second();
+    // `jiff::Timestamp::as_second()` truncates toward zero with a negative
+    // `subsec_nanosecond()` for pre-epoch fractional instants (e.g.
+    // `1969-12-31T23:59:59.456Z` -> `secs = 0, subsec_nanosecond = -544_000_000`).
+    // Floor toward -∞ to match RFC 7231 whole-second timestamps across all platforms
+    // without going through Windows' 100ns `SystemTime` rounding.
+    let floor_secs = if inner.subsec_nanosecond() < 0 {
+        secs.saturating_sub(1)
+    } else {
+        secs
+    };
+    floor_secs.clamp(-MAX_EPOCH_SECS, MAX_EPOCH_SECS) * 1_000
 }
 
 /// Maps an `opendal::Error` plus optional captured raw HTTP metadata into the canonical
@@ -803,5 +818,124 @@ mod tests {
                 .root_prefix_len,
             "backups/café".len()
         );
+    }
+
+    #[test]
+    fn opendal_timestamp_to_ms_floors_to_whole_seconds() {
+        use opendal::raw::Timestamp;
+
+        // Cloudflare R2 example: ISO-8601 with .456Z matches RFC 7231 HTTP-date whole second.
+        let iso: Timestamp = "2026-12-25T16:51:12.456Z".parse().unwrap();
+        let http_date = Timestamp::parse_rfc2822("Fri, 25 Dec 2026 16:51:12 GMT").unwrap();
+        assert_eq!(
+            opendal_timestamp_to_ms(iso),
+            opendal_timestamp_to_ms(http_date)
+        );
+        assert_eq!(opendal_timestamp_to_ms(iso) % 1_000, 0);
+
+        // Epoch, exact whole seconds, sub-second positive boundaries (.001 .. .999).
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(0).unwrap()),
+            0
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(1).unwrap()),
+            0
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(999).unwrap()),
+            0
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(1_000).unwrap()),
+            1_000
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(1_001).unwrap()),
+            1_000
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(1_999).unwrap()),
+            1_000
+        );
+
+        // Pre-epoch negative timestamps floor toward -infinity (consistent with RFC 7231 seconds).
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(-1).unwrap()),
+            -1_000
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(-544).unwrap()),
+            -1_000
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(-999).unwrap()),
+            -1_000
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(-1_000).unwrap()),
+            -1_000
+        );
+        assert_eq!(
+            opendal_timestamp_to_ms(Timestamp::from_millisecond(-1_001).unwrap()),
+            -2_000
+        );
+        // Sub-millisecond pre-epoch instants floor toward -infinity on all platforms.
+        let pre_epoch_ns: Timestamp = "1969-12-31T23:59:59.999999999Z".parse().unwrap();
+        assert_eq!(opendal_timestamp_to_ms(pre_epoch_ns), -1_000);
+        let pre_epoch_prev_ns: Timestamp = "1969-12-31T23:59:58.999999999Z".parse().unwrap();
+        assert_eq!(opendal_timestamp_to_ms(pre_epoch_prev_ns), -2_000);
+    }
+
+    #[test]
+    fn entry_from_metadata_preserves_etag_without_populating_hash() {
+        let p = RelPath::new("dir/index.html").unwrap();
+        let mut meta = opendal::Metadata::new(opendal::EntryMode::FILE);
+        meta.set_content_length(42);
+        meta.set_etag("\"abc123def456\"");
+        meta.set_last_modified(
+            "2026-12-25T16:51:12.456Z"
+                .parse::<opendal::raw::Timestamp>()
+                .unwrap(),
+        );
+
+        let entry = entry_from_metadata(&p, &meta, None);
+        assert_eq!(entry.etag.as_deref(), Some("\"abc123def456\""));
+        assert!(entry.hash.is_none());
+        assert_eq!(
+            entry.mtime_ms,
+            opendal_timestamp_to_ms(
+                opendal::raw::Timestamp::parse_rfc2822("Fri, 25 Dec 2026 16:51:12 GMT").unwrap()
+            )
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_opendal_timestamp_to_ms_aligns_is_idempotent_and_monotonic(
+            // Exact valid range for jiff::Timestamp::from_millisecond (-9999..9999),
+            // leaving 1s headroom at the lower bound so floored timestamps remain representable.
+            a_ms in -377_705_023_200_000i64..=253_402_207_200_000i64,
+            b_ms in -377_705_023_200_000i64..=253_402_207_200_000i64,
+        ) {
+            use opendal::raw::Timestamp;
+            let ta = Timestamp::from_millisecond(a_ms).unwrap();
+            let tb = Timestamp::from_millisecond(b_ms).unwrap();
+            let fa = opendal_timestamp_to_ms(ta);
+            let fb = opendal_timestamp_to_ms(tb);
+
+            // Always aligned to 1_000 ms and matches Euclidean floor.
+            proptest::prop_assert_eq!(fa % 1_000, 0);
+            proptest::prop_assert_eq!(fa, a_ms.div_euclid(1_000) * 1_000);
+            // Idempotent.
+            let ta_floored = Timestamp::from_millisecond(fa).unwrap();
+            proptest::prop_assert_eq!(opendal_timestamp_to_ms(ta_floored), fa);
+            // Monotonic.
+            if a_ms <= b_ms {
+                proptest::prop_assert!(fa <= fb);
+            } else {
+                proptest::prop_assert!(fa >= fb);
+            }
+        }
     }
 }

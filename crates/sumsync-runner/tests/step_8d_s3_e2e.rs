@@ -1721,6 +1721,250 @@ async fn s3_i3_fresh_endpoint_i5_i7_i8_empty_i10_i11_i12() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn i1_i12_s3_download_with_subsecond_list_last_modified_and_concurrent_skip() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let state_dir = TempDir::new("r2-ms-state");
+    let local = TempDir::new("r2-ms-local");
+
+    // 2026-12-25T16:51:12Z with sub-second ListObjectsV2 fractional digits (Cloudflare R2).
+    let ts_secs: u64 = 1_798_217_472;
+    let files = [
+        (
+            "DeepSeek V4.1 Flash 1017/index.html",
+            b"<html>r2</html>".as_slice(),
+            456_u16,
+        ),
+        ("nested/a.bin", b"alpha-001".as_slice(), 1_u16),
+        ("nested/b.bin", b"beta-999".as_slice(), 999_u16),
+        ("exact.txt", b"exact-000".as_slice(), 0_u16),
+    ];
+    for (key, data, ms) in files {
+        srv.seed_object_with_mtime(key, data, ts_secs, ms).await;
+    }
+
+    let (state, job) = open_job(
+        &state_dir,
+        local.path(),
+        "s3-r2-ms",
+        job_config(VersioningPolicy::MoveToTrashFolder {
+            folder_name: ".sumsync-versions".to_owned(),
+            retention_days: 30,
+        }),
+    );
+    let left_ep = build_local_ep(local.path(), &job);
+    let right_ep: Arc<dyn StorageEndpoint> = make_s3_endpoint(&srv, "s3-r2-ms", &job.job_id).await;
+
+    // 1. S3 -> Local download completes cleanly with 0 concurrent skips.
+    let outcome = sync_job_with_endpoints(
+        Arc::clone(&state),
+        &job,
+        Arc::clone(&left_ep),
+        Arc::clone(&right_ep),
+        sync_opts(2),
+    )
+    .await
+    .expect("download sync succeeds");
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(
+        outcome.actions_skipped_concurrent, 0,
+        "sub-second ListObjectsV2 LastModified must NOT trigger concurrent skips (issue #171)"
+    );
+    assert_eq!(outcome.actions_failed, 0);
+    assert!(outcome.actions_executed >= files.len());
+    for (key, data, _) in files {
+        assert_eq!(fs::read(local.join(key)).unwrap(), data);
+    }
+
+    // 2. Immediate re-plan produces 0 actions (**I1** idempotency).
+    let plan_store = StateStore::open(state_dir.join("state.db")).unwrap();
+    let cancel = CancellationToken::new();
+    let events = EventEmitter::noop();
+    let replan = plan_job_with_endpoints(
+        &plan_store,
+        &job,
+        left_ep.as_ref(),
+        right_ep.as_ref(),
+        PlanOptions::default(),
+        &cancel,
+        &events,
+    )
+    .await
+    .expect("replan");
+    assert!(
+        replan.diff_plan.actions.is_empty(),
+        "expected 0 actions on immediate re-plan (I1), got {:?}",
+        replan.diff_plan.actions
+    );
+
+    // 3. Real concurrent modification between scan and transfer MUST still trigger
+    //    `actions_skipped_concurrent` (**I12** is not weakened).
+    let i12_srv = TestS3Server::start(MockS3Config::default()).await;
+    let i12_state = TempDir::new("r2-i12-state");
+    let i12_local = TempDir::new("r2-i12-local");
+    i12_srv
+        .seed_object_with_mtime("raced.txt", b"v1-scanned", ts_secs, 456)
+        .await;
+    let (i12_store, i12_job) = open_job(
+        &i12_state,
+        i12_local.path(),
+        "s3-r2-i12",
+        job_config(VersioningPolicy::MoveToTrashFolder {
+            folder_name: ".sumsync-versions".to_owned(),
+            retention_days: 30,
+        }),
+    );
+    let i12_left = build_local_ep(i12_local.path(), &i12_job);
+    let i12_inner: Arc<dyn StorageEndpoint> =
+        make_s3_endpoint(&i12_srv, "s3-r2-i12", &i12_job.job_id).await;
+    let i12_wrapped: Arc<dyn StorageEndpoint> = Arc::new(MutateAfterScanS3 {
+        inner: i12_inner,
+        srv: Arc::new(i12_srv),
+        key: "raced.txt".to_owned(),
+        new_data: b"v2-mutated-after-scan".to_vec(),
+        new_mtime_secs: ts_secs + 1,
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+
+    let i12_outcome = sync_job_with_endpoints(
+        Arc::clone(&i12_store),
+        &i12_job,
+        i12_left,
+        i12_wrapped,
+        sync_opts(1),
+    )
+    .await
+    .expect("concurrent skip completes cleanly");
+    assert_eq!(
+        i12_outcome.actions_skipped_concurrent, 1,
+        "I12 violation: real concurrent source modification must still skip"
+    );
+    assert!(
+        !i12_local.join("raced.txt").exists(),
+        "I12 violation: skipped source must not have been written locally"
+    );
+}
+
+struct MutateAfterScanS3 {
+    inner: Arc<dyn StorageEndpoint>,
+    srv: Arc<TestS3Server>,
+    key: String,
+    new_data: Vec<u8>,
+    new_mtime_secs: u64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl StorageEndpoint for MutateAfterScanS3 {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> sumsync_model::EndpointCapabilities {
+        self.inner.capabilities()
+    }
+    async fn probe_root(&self) -> Result<sumsync_model::RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+    async fn scan(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<sumsync_storage::ScanResult, StorageError> {
+        let res = self.inner.scan(cursor).await?;
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.srv
+                .seed_object_with_mtime(&self.key, &self.new_data, self.new_mtime_secs, 789)
+                .await;
+        }
+        Ok(res)
+    }
+    async fn stat(&self, path: &RelPath) -> Result<Option<sumsync_model::FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn read_stream(
+        &self,
+        path: &RelPath,
+        offset: u64,
+    ) -> Result<sumsync_storage::BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: sumsync_storage::BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<sumsync_storage::ResumeContext>,
+        on_checkpoint: sumsync_storage::CheckpointCallback,
+        before_commit: sumsync_storage::PreCommitHook,
+    ) -> Result<sumsync_storage::WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner.create_symlink(path, target, expected).await
+    }
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        exp_from: &ExpectedEntryState,
+        exp_to: &ExpectedEntryState,
+    ) -> Result<sumsync_model::FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, exp_from, exp_to)
+            .await
+    }
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: sumsync_model::HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        target_path: &RelPath,
+        alg: sumsync_model::HashAlgorithm,
+    ) -> Result<sumsync_model::ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, target_path, alg).await
+    }
+}
+
 struct UsurpLeaseS3 {
     inner: Arc<dyn StorageEndpoint>,
     store: Arc<Mutex<StateStore>>,

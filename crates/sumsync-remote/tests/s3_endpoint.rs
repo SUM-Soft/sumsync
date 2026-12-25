@@ -2001,6 +2001,65 @@ async fn read_stream_excess_bytes_chunked_fails_closed() {
     server_task.abort();
 }
 
+#[tokio::test]
+async fn scan_and_stat_match_with_subsecond_list_last_modified_and_etag() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-r2-ms", "AKIA", "secret", None).await;
+
+    // 2026-12-25T16:51:12Z in Unix epoch seconds.
+    let ts_secs: u64 = 1_798_217_472;
+    let cases = [
+        ("r2/zero.txt", b"zero".as_slice(), 0_u16),
+        ("r2/one-ms.txt", b"one".as_slice(), 1_u16),
+        ("r2/index.html", b"hello r2".as_slice(), 456_u16),
+        ("r2/end-ms.txt", b"end".as_slice(), 999_u16),
+    ];
+
+    let mut expected_etags = std::collections::HashMap::new();
+    for (key, data, subsec_ms) in cases {
+        let etag = srv
+            .seed_object_with_mtime(key, data, ts_secs, subsec_ms)
+            .await;
+        expected_etags.insert(key, etag);
+    }
+
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan") else {
+        panic!("expected full scan");
+    };
+    let expected_ms = i64::try_from(ts_secs).unwrap() * 1_000;
+
+    for (key, data, _) in cases {
+        let p = rel(key);
+        let scanned = snapshot
+            .entries
+            .get(&p)
+            .unwrap_or_else(|| panic!("missing scanned entry {key}"));
+        let statted = ep
+            .stat(&p)
+            .await
+            .expect("stat")
+            .unwrap_or_else(|| panic!("missing stat entry {key}"));
+
+        assert_eq!(scanned.mtime_ms, expected_ms, "scan mtime_ms for {key}");
+        assert_eq!(statted.mtime_ms, expected_ms, "stat mtime_ms for {key}");
+        assert_eq!(scanned.mtime_ms, statted.mtime_ms, "scan vs stat for {key}");
+        assert_eq!(scanned.etag, statted.etag, "scan vs stat ETag for {key}");
+        assert_eq!(
+            scanned.etag.as_deref(),
+            Some(expected_etags[key].as_str()),
+            "decoded XML ETag must match HTTP header ETag for {key}"
+        );
+        assert!(scanned.hash.is_none());
+        assert!(statted.hash.is_none());
+
+        // Download succeeds with matching If-Match from the scanned ETag.
+        let mut reader = ep.read_stream(&p, 0).await.expect("read_stream");
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.expect("read_to_end");
+        assert_eq!(got, data);
+    }
+}
+
 proptest::proptest! {
     #[test]
     fn prop_s3_multipart_part_size_stays_within_10000_parts(size in 0u64..=(5u64 * 1024 * 1024 * 1024 * 1024)) {
