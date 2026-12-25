@@ -1,15 +1,16 @@
 //! Minimal pure-Rust AWS Signature Version 4 (`AWS4-HMAC-SHA256`) signer for S3 `CopyObject`
-//! with signed `x-amz-copy-source-if-match` (`docs/specs/remote.md` §8.4.3, Invariant **I12**).
+//! (with signed `x-amz-copy-source-if-match`) and single-`GET` streaming `GetObject` (with
+//! signed `If-Match` / `Range`) (`docs/specs/remote.md` §8.4.3, Invariant **I12**).
 //!
 //! `opendal 0.57.0`'s `S3Core::s3_copy_object` does not emit `x-amz-copy-source-if-match`, and
-//! injecting any `x-amz-*` header post-signing causes `403 SignatureDoesNotMatch`. Signing the
-//! `CopyObject` request directly here includes `x-amz-copy-source-if-match` in `SignedHeaders`
-//! using `sha2` (zero extra crypto crates, zero OpenSSL / `aws-lc-sys`).
+//! injecting any `x-amz-*` header post-signing causes `403 SignatureDoesNotMatch`. Signing
+//! `CopyObject` and streaming `GetObject` directly here uses `sha2` (zero extra crypto crates,
+//! zero OpenSSL / `aws-lc-sys`).
 
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use http::header::{AUTHORIZATION, HOST, IF_MATCH, IF_NONE_MATCH};
+use http::header::{AUTHORIZATION, HOST, IF_MATCH, IF_NONE_MATCH, RANGE};
 use http::{HeaderName, HeaderValue, Method, Request};
 use opendal::Buffer;
 use secrecy::{ExposeSecret, SecretString};
@@ -45,8 +46,145 @@ pub(crate) struct SignedCopyObjectParams<'a> {
     pub dest_if_not_exists: bool,
 }
 
+/// Parameters for building and signing an S3 `GetObject` HTTP `GET` request.
+pub(crate) struct SignedGetObjectParams<'a> {
+    pub endpoint_url: Option<&'a str>,
+    pub region: &'a str,
+    pub bucket: &'a str,
+    pub path_style: bool,
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a SecretString,
+    /// Bucket-root-relative object key (no leading `/`).
+    pub key: &'a str,
+    /// Optional strong `ETag` precondition (`If-Match`).
+    pub if_match: Option<&'a str>,
+    /// Optional byte range header value (e.g. `"bytes=1024-"`).
+    pub range: Option<&'a str>,
+}
+
+/// Computes `x-amz-date` and the `Authorization` header value for an empty-body S3 request.
+fn sign_s3_request(
+    method: &str,
+    canonical_uri: &str,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &SecretString,
+    mut canonical_headers: Vec<(String, String)>,
+) -> Result<(String, HeaderValue), String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("system clock before Unix epoch: {e}"))?
+        .as_secs();
+    let (amz_date, date_stamp) = format_amz_timestamps(now_secs);
+
+    canonical_headers.push((
+        "x-amz-content-sha256".to_owned(),
+        EMPTY_SHA256_HEX.to_owned(),
+    ));
+    canonical_headers.push(("x-amz-date".to_owned(), amz_date.clone()));
+    canonical_headers.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut canonical_headers_str = String::new();
+    let mut signed_headers_list = Vec::with_capacity(canonical_headers.len());
+    for (k, v) in &canonical_headers {
+        let _ = writeln!(canonical_headers_str, "{k}:{v}");
+        signed_headers_list.push(k.as_str());
+    }
+    let signed_headers = signed_headers_list.join(";");
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers_str}\n{signed_headers}\n{EMPTY_SHA256_HEX}"
+    );
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let secret_key = Zeroizing::new(format!("AWS4{}", secret_access_key.expose_secret()));
+    let k_date = hmac_sha256(secret_key.as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&*k_date, region.as_bytes());
+    let k_service = hmac_sha256(&*k_region, b"s3");
+    let k_signing = hmac_sha256(&*k_service, b"aws4_request");
+    let signature = hex_lower(&*hmac_sha256(&*k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    let mut auth_header = HeaderValue::from_str(&authorization)
+        .map_err(|e| format!("invalid authorization header: {e}"))?;
+    auth_header.set_sensitive(true);
+    Ok((amz_date, auth_header))
+}
+
+/// Builds and SigV4-signs an S3 `GetObject` `GET` request.
+pub(crate) fn build_signed_get_object_request(
+    params: &SignedGetObjectParams<'_>,
+) -> Result<Request<Buffer>, String> {
+    let (scheme, host_port, canonical_uri) = resolve_target_url(
+        params.endpoint_url,
+        params.region,
+        params.bucket,
+        params.path_style,
+        params.key,
+    )?;
+    let full_url = format!("{scheme}://{host_port}{canonical_uri}");
+
+    let mut canonical_headers: Vec<(String, String)> = vec![("host".to_owned(), host_port)];
+    if let Some(etag) = params.if_match {
+        canonical_headers.push(("if-match".to_owned(), etag.trim().to_owned()));
+    }
+    if let Some(range) = params.range {
+        canonical_headers.push(("range".to_owned(), range.trim().to_owned()));
+    }
+
+    let (amz_date, auth_header) = sign_s3_request(
+        "GET",
+        &canonical_uri,
+        params.region,
+        params.access_key_id,
+        params.secret_access_key,
+        canonical_headers,
+    )?;
+
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri(&full_url)
+        .header(
+            HDR_X_AMZ_CONTENT_SHA256.clone(),
+            HeaderValue::from_static(EMPTY_SHA256_HEX),
+        )
+        .header(
+            HDR_X_AMZ_DATE.clone(),
+            HeaderValue::from_str(&amz_date).map_err(|e| format!("invalid amz date: {e}"))?,
+        )
+        .header(AUTHORIZATION, auth_header);
+
+    if let Some(etag) = params.if_match {
+        builder = builder.header(
+            IF_MATCH,
+            HeaderValue::from_str(etag.trim())
+                .map_err(|e| format!("invalid if-match header: {e}"))?,
+        );
+    }
+    if let Some(range) = params.range {
+        builder = builder.header(
+            RANGE,
+            HeaderValue::from_str(range.trim())
+                .map_err(|e| format!("invalid range header: {e}"))?,
+        );
+    }
+
+    // Do NOT attach an explicit `Host` header: `reqwest` derives `Host` from the request URI
+    // automatically and avoids HTTP/2 `PROTOCOL_ERROR` rejections.
+    let _ = HOST;
+
+    builder
+        .body(Buffer::new())
+        .map_err(|e| format!("failed to build signed GetObject request: {e}"))
+}
+
 /// Builds and SigV4-signs an S3 `CopyObject` `PUT` request.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn build_signed_copy_object_request(
     params: &SignedCopyObjectParams<'_>,
 ) -> Result<Request<Buffer>, String> {
@@ -60,20 +198,9 @@ pub(crate) fn build_signed_copy_object_request(
     let full_url = format!("{scheme}://{host_port}{canonical_uri}");
     let copy_source = format!("/{}/{}", params.bucket, encode_s3_path(params.from_key));
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("system clock before Unix epoch: {e}"))?
-        .as_secs();
-    let (amz_date, date_stamp) = format_amz_timestamps(now_secs);
-
     let mut canonical_headers: Vec<(String, String)> = vec![
-        ("host".to_owned(), host_port.clone()),
-        (
-            "x-amz-content-sha256".to_owned(),
-            EMPTY_SHA256_HEX.to_owned(),
-        ),
+        ("host".to_owned(), host_port),
         ("x-amz-copy-source".to_owned(), copy_source.clone()),
-        ("x-amz-date".to_owned(), amz_date.clone()),
     ];
     if let Some(src_etag) = params.copy_source_if_match {
         canonical_headers.push((
@@ -86,39 +213,15 @@ pub(crate) fn build_signed_copy_object_request(
     } else if let Some(dst_etag) = params.dest_if_match {
         canonical_headers.push(("if-match".to_owned(), dst_etag.trim().to_owned()));
     }
-    canonical_headers.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut canonical_headers_str = String::new();
-    let mut signed_headers_list = Vec::with_capacity(canonical_headers.len());
-    for (k, v) in &canonical_headers {
-        let _ = writeln!(canonical_headers_str, "{k}:{v}");
-        signed_headers_list.push(k.as_str());
-    }
-    let signed_headers = signed_headers_list.join(";");
-
-    let canonical_request = format!(
-        "PUT\n{canonical_uri}\n\n{canonical_headers_str}\n{signed_headers}\n{EMPTY_SHA256_HEX}"
-    );
-    let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", params.region);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-        sha256_hex(canonical_request.as_bytes())
-    );
-
-    let secret_key = Zeroizing::new(format!("AWS4{}", params.secret_access_key.expose_secret()));
-    let k_date = hmac_sha256(secret_key.as_bytes(), date_stamp.as_bytes());
-    let k_region = hmac_sha256(&*k_date, params.region.as_bytes());
-    let k_service = hmac_sha256(&*k_region, b"s3");
-    let k_signing = hmac_sha256(&*k_service, b"aws4_request");
-    let signature = hex_lower(&*hmac_sha256(&*k_signing, string_to_sign.as_bytes()));
-
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        params.access_key_id
-    );
-    let mut auth_header = HeaderValue::from_str(&authorization)
-        .map_err(|e| format!("invalid authorization header: {e}"))?;
-    auth_header.set_sensitive(true);
+    let (amz_date, auth_header) = sign_s3_request(
+        "PUT",
+        &canonical_uri,
+        params.region,
+        params.access_key_id,
+        params.secret_access_key,
+        canonical_headers,
+    )?;
 
     let mut builder = Request::builder()
         .method(Method::PUT)
@@ -435,5 +538,42 @@ mod tests {
         assert!(auth.contains("x-amz-copy-source-if-match"));
         assert!(auth.contains("x-amz-copy-source"));
         assert!(auth.contains("if-none-match"));
+    }
+
+    #[test]
+    fn signed_get_object_includes_if_match_and_range_in_signed_headers() {
+        let secret = SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned());
+        let req = build_signed_get_object_request(&SignedGetObjectParams {
+            endpoint_url: Some("http://127.0.0.1:9000"),
+            region: "us-east-1",
+            bucket: "my-bucket",
+            path_style: true,
+            access_key_id: "AKIAEXAMPLE",
+            secret_access_key: &secret,
+            key: "dir/big file.bin",
+            if_match: Some("\"abc-1\""),
+            range: Some("bytes=1024-"),
+        })
+        .expect("build signed get request");
+
+        assert_eq!(req.method(), Method::GET);
+        assert_eq!(
+            req.headers().get(IF_MATCH).and_then(|v| v.to_str().ok()),
+            Some("\"abc-1\"")
+        );
+        assert_eq!(
+            req.headers().get(RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes=1024-")
+        );
+        assert!(req.headers().get(HOST).is_none());
+        let auth = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("authorization header");
+        assert!(auth.contains("if-match"));
+        assert!(auth.contains("range"));
+        assert!(auth.contains("x-amz-content-sha256"));
+        assert!(auth.contains("x-amz-date"));
     }
 }

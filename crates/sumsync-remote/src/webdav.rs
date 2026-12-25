@@ -635,6 +635,20 @@ pub(crate) fn etags_match(expected: &str, actual: &str) -> bool {
     is_strong_etag(inner) && inner == actual_t
 }
 
+/// Parses an RFC 9110 §14.4 `Content-Range` header of the form `"bytes <start>-<end>/<total>"`.
+pub(crate) fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = spec.split_once('/')?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.parse::<u64>().ok()?;
+    let end = end_s.parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
 /// Normalizes a relative directory wire path for `RuntimeState::ensured_dirs` (e.g. `"a/b/"`,
 /// never leading `/`, or `"/"` for the root collection).
 pub(crate) fn normalize_dir_cache_key(dir_wire: &str) -> String {

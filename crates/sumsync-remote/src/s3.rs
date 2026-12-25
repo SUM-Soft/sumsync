@@ -393,7 +393,7 @@ impl S3Endpoint {
     }
 
     /// Lazily initializes and reuses the pure-Rust `reqwest::Client` (`rustls` `ring`) for
-    /// SigV4-signed `CopyObject` requests in `move_entry_if_unchanged`.
+    /// SigV4-signed `CopyObject` and single-`GET` streaming `GetObject` requests.
     ///
     /// Configures explicit `connect_timeout`, per-read idle `read_timeout`, and
     /// `redirect::Policy::none()` (a SigV4-signed `Host` request must not be redirected).
@@ -402,7 +402,7 @@ impl S3Endpoint {
             .get_or_try_init(|| async {
                 build_http_client(self.connect_timeout, self.read_timeout, false).map_err(|err| {
                     StorageError::Transient(format!(
-                        "failed to initialize HTTP/TLS client for S3 CopyObject: {}",
+                        "failed to initialize HTTP/TLS client for S3 SigV4 HTTP requests: {}",
                         err.without_url()
                     ))
                 })

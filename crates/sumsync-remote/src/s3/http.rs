@@ -5,7 +5,7 @@
 //! Wrapping `opendal::raw::HttpClient::new()` in [`S3HttpFetch`] and attaching it via
 //! [`opendal::layers::HttpClientLayer`] solves four gaps without bypassing `opendal`:
 //! 1. Injects non-`x-amz-*` standard `If-Match` on `DELETE` object requests (never on
-//!    `AbortMultipartUpload`) and on `GET` object range requests.
+//!    `AbortMultipartUpload`).
 //! 2. Preserves raw HTTP status, `Retry-After`, `ETag`, and `Last-Modified` metadata.
 //! 3. Guards `ListObjectsV2` pagination against missing/empty or repeated `NextContinuationToken`
 //!    (working around `opendal-service-s3 0.57.0`'s infinite loop in `S3ListerV2`, **I10**).
@@ -13,7 +13,8 @@
 //!    `stat_wire` mismatches fail closed.
 //!
 //! **Never** mutate `x-amz-*` headers here: `S3Core` has already computed AWS `SigV4`.
-//! `CopyObject` with `x-amz-copy-source-if-match` is signed directly by [`super::sigv4`].
+//! `CopyObject` with `x-amz-copy-source-if-match` and single-`GET` streaming `GetObject` with
+//! `If-Match` / `Range` are signed directly by [`super::sigv4`].
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -52,8 +53,6 @@ pub(crate) struct S3HttpRequestOverrides {
     /// Optional `If-Match` header value sent on `DELETE` object requests (never on
     /// `AbortMultipartUpload` which carries `?uploadId=`).
     pub delete_if_match: Option<String>,
-    /// Optional `If-Match` header value sent on `GET` object requests (never on bucket listings).
-    pub get_if_match: Option<String>,
     /// When `true`, disables automatic retries inside [`S3HttpFetch`] so mutations lacking a
     /// verified server-enforced precondition header cannot silently overwrite or delete
     /// concurrently modified objects after backoff (**I2** / **I12**).
@@ -210,7 +209,6 @@ impl HttpFetch for S3HttpFetch {
         let is_complete_multipart = method == "POST" && has_query_key(query.as_deref(), "uploadId");
         let requested_token = query_param_value(query.as_deref(), "continuation-token");
         let has_upload_id = has_query_key(query.as_deref(), "uploadId");
-        let is_list_uploads = has_query_key(query.as_deref(), "uploads");
 
         let mut disable_retry = false;
         let overrides = S3_HTTP_CALL_STATE
@@ -221,14 +219,6 @@ impl HttpFetch for S3HttpFetch {
             if method == "DELETE"
                 && !has_upload_id
                 && let Some(ref etag) = overrides.delete_if_match
-                && let Ok(val) = HeaderValue::from_str(etag)
-            {
-                req.headers_mut().insert(IF_MATCH, val);
-            }
-            if method == "GET"
-                && !is_list_v2
-                && !is_list_uploads
-                && let Some(ref etag) = overrides.get_if_match
                 && let Ok(val) = HeaderValue::from_str(etag)
             {
                 req.headers_mut().insert(IF_MATCH, val);

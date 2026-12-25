@@ -33,7 +33,7 @@ use super::propfind::{
 };
 use super::{
     WEBDAV_STREAM_BUFFER_BYTES, WebDavEndpoint, etags_match, insert_dir_with_ancestors,
-    map_webdav_http_status, parse_retry_after_secs, percent_encode_url_path,
+    map_webdav_http_status, parse_content_range, parse_retry_after_secs, percent_encode_url_path,
     split_url_origin_and_path, strong_if_match_value, verify_expected_state,
 };
 use crate::common::{
@@ -220,20 +220,6 @@ impl DavResponseMeta {
             unix_mode: None,
         })
     }
-}
-
-/// Parses an RFC 9110 §14.4 `Content-Range` header of the form `"bytes <start>-<end>/<total>"`.
-fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
-    let spec = header.trim().strip_prefix("bytes ")?;
-    let (range_part, total_part) = spec.split_once('/')?;
-    let total = total_part.trim().parse::<u64>().ok()?;
-    let (start_s, end_s) = range_part.trim().split_once('-')?;
-    let start = start_s.parse::<u64>().ok()?;
-    let end = end_s.parse::<u64>().ok()?;
-    if start > end || end >= total {
-        return None;
-    }
-    Some((start, end, total))
 }
 
 /// Lightweight cloneable snapshot of `WebDavEndpoint` HTTP settings used by concurrent

@@ -1230,24 +1230,26 @@ async fn post_write_etag_mismatch_and_mid_stream_416_fail_closed() {
         "expected Transient on post-write ETag mismatch, got {err:?}"
     );
 
-    // 2. Mid-stream 416 returns Err instead of clean EOF, and sends GET If-Match.
+    // 2. HTTP 416 returns PreconditionFailed directly from read_stream, and sends If-Match + Range.
     let etag = srv.seed_object("big.dat", &vec![0x55u8; 200 * 1024]).await;
     let _ = srv.take_requests().await;
     srv.force_next_range_416().await;
-    let mut rd = ep.read_stream(&rel("big.dat"), 0).await.unwrap();
-    let mut buf = Vec::new();
-    let err = rd.read_to_end(&mut buf).await.unwrap_err();
+    let Err(err) = ep.read_stream(&rel("big.dat"), 1024).await else {
+        panic!("expected HTTP 416 PreconditionFailed from ranged read_stream");
+    };
     assert!(
-        err.to_string().contains("416") || err.to_string().contains("shrank"),
-        "expected 416 truncation error, got {err}"
+        matches!(err, StorageError::PreconditionFailed { .. })
+            && (err.to_string().contains("416") || err.to_string().contains("shrank")),
+        "expected 416 PreconditionFailed truncation error, got {err:?}"
     );
     let reqs = srv.take_requests().await;
-    assert!(
-        reqs.iter().any(|r| r.method == "GET"
-            && r.key == "big.dat"
-            && r.if_match.as_deref() == Some(etag.as_str())),
-        "expected ranged GET to send If-Match strong ETag, got {reqs:?}"
-    );
+    let gets: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.method == "GET" && r.key == "big.dat")
+        .collect();
+    assert_eq!(gets.len(), 1, "expected 1 ranged GET request, got {gets:?}");
+    assert_eq!(gets[0].if_match.as_deref(), Some(etag.as_str()));
+    assert_eq!(gets[0].range.as_deref(), Some("bytes=1024-"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1599,14 +1601,12 @@ async fn s3_retries_transient_statuses_across_metadata_get_put_multipart_copy_de
     // 9. Fail-fast on non-retryable 412 / 403 (zero retries).
     srv.take_requests().await;
     srv.fail_next_get(412).await;
-    let Ok(mut rd_412) = ep.read_stream(&rel("p0.txt"), 0).await else {
-        panic!("read_stream opens reader before lazy GET");
+    let Err(err) = ep.read_stream(&rel("p0.txt"), 0).await else {
+        panic!("expected 412 PreconditionFailed directly from read_stream");
     };
-    let mut buf_412 = Vec::new();
-    let err = rd_412.read_to_end(&mut buf_412).await.unwrap_err();
     assert!(
-        err.to_string().contains("412") || err.to_string().contains("precondition"),
-        "expected 412 precondition error, got {err}"
+        matches!(err, StorageError::PreconditionFailed { .. }) && err.to_string().contains("412"),
+        "expected 412 PreconditionFailed error, got {err:?}"
     );
     assert_eq!(
         srv.take_requests()
@@ -1620,14 +1620,12 @@ async fn s3_retries_transient_statuses_across_metadata_get_put_multipart_copy_de
 
     srv.take_requests().await;
     srv.fail_next_get(403).await;
-    let Ok(mut rd_403) = ep.read_stream(&rel("p0.txt"), 0).await else {
-        panic!("read_stream opens reader before lazy GET");
+    let Err(err) = ep.read_stream(&rel("p0.txt"), 0).await else {
+        panic!("expected 403 PermissionDenied directly from read_stream");
     };
-    let mut buf_403 = Vec::new();
-    let err = rd_403.read_to_end(&mut buf_403).await.unwrap_err();
     assert!(
-        err.to_string().contains("permission denied") || err.to_string().contains("403"),
-        "expected 403 permission denied error, got {err}"
+        matches!(err, StorageError::PermissionDenied(_)) && err.to_string().contains("403"),
+        "expected 403 PermissionDenied error, got {err:?}"
     );
     assert_eq!(
         srv.take_requests()
@@ -1784,6 +1782,223 @@ async fn cleanup_temp_file_is_zero_rpc_noop() {
         srv.take_requests().await.is_empty(),
         "S3 cleanup_temp_file must issue 0 RPCs"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn read_stream_16mib_and_compute_hash_issue_single_get_and_fail_closed_on_anomalies() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-single-get", "AKIA", "secret", None).await;
+
+    // 16 MiB + 17 bytes (would have issued 257 sequential 64 KiB ranged GETs before #152!).
+    let size = 16 * 1024 * 1024 + 17;
+    let payload: Vec<u8> = (0..size)
+        .map(|i: usize| u8::try_from((i.wrapping_mul(31) + 7) & 0xff).expect("masked to u8"))
+        .collect();
+    let expected_hash = compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+    let etag = srv.seed_object("sixteen-mib.bin", &payload).await;
+    srv.seed_object("empty.bin", b"").await;
+
+    // 1. Full 16 MiB download issues EXACTLY 1 GET request, no Range header, valid If-Match.
+    let _ = srv.take_requests().await;
+    let mut rd = ep
+        .read_stream(&rel("sixteen-mib.bin"), 0)
+        .await
+        .expect("open 16 MiB stream");
+    let mut got = Vec::with_capacity(size);
+    rd.read_to_end(&mut got).await.expect("read 16 MiB stream");
+    assert_eq!(got.len(), size);
+    assert_eq!(
+        compute_bytes_hash(&got, HashAlgorithm::Blake3),
+        expected_hash
+    );
+    let gets: Vec<_> = srv
+        .take_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.key == "sixteen-mib.bin")
+        .collect();
+    assert_eq!(
+        gets.len(),
+        1,
+        "16 MiB S3 read_stream must issue exactly 1 GET request, got {}",
+        gets.len()
+    );
+    assert_eq!(gets[0].range, None, "offset 0 must not send Range header");
+    assert_eq!(gets[0].if_match.as_deref(), Some(etag.as_str()));
+
+    // 2. compute_hash also issues EXACTLY 1 GET request and matches Blake3.
+    let _ = srv.take_requests().await;
+    let hash = ep
+        .compute_hash(&rel("sixteen-mib.bin"), HashAlgorithm::Blake3)
+        .await
+        .expect("compute_hash");
+    assert_eq!(hash, expected_hash);
+    let hash_gets = srv
+        .take_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.key == "sixteen-mib.bin")
+        .count();
+    assert_eq!(
+        hash_gets, 1,
+        "16 MiB S3 compute_hash must issue exactly 1 GET request, got {hash_gets}"
+    );
+
+    // 3. Non-zero offset sends a single `Range: bytes=<offset>-` + `If-Match` GET.
+    let offset = 15 * 1024 * 1024 + 513;
+    let _ = srv.take_requests().await;
+    let mut tail_rd = ep
+        .read_stream(&rel("sixteen-mib.bin"), offset as u64)
+        .await
+        .expect("open ranged stream");
+    let mut tail = Vec::new();
+    tail_rd.read_to_end(&mut tail).await.expect("read tail");
+    assert_eq!(tail, &payload[offset..]);
+    let tail_gets: Vec<_> = srv
+        .take_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.key == "sixteen-mib.bin")
+        .collect();
+    assert_eq!(tail_gets.len(), 1);
+    assert_eq!(
+        tail_gets[0].range.as_deref(),
+        Some(format!("bytes={offset}-").as_str())
+    );
+    assert_eq!(tail_gets[0].if_match.as_deref(), Some(etag.as_str()));
+
+    // 4. offset == total_size (both non-empty and 0-byte objects) returns clean EOF with 0 GETs.
+    let _ = srv.take_requests().await;
+    let mut eof_rd = ep
+        .read_stream(&rel("sixteen-mib.bin"), size as u64)
+        .await
+        .expect("offset == size");
+    let mut eof_buf = Vec::new();
+    eof_rd.read_to_end(&mut eof_buf).await.expect("eof read");
+    assert_eq!(eof_buf, [] as [u8; 0]);
+
+    let mut empty_rd = ep.read_stream(&rel("empty.bin"), 0).await.expect("0-byte");
+    let mut empty_buf = Vec::new();
+    empty_rd
+        .read_to_end(&mut empty_buf)
+        .await
+        .expect("0-byte read");
+    assert_eq!(empty_buf, [] as [u8; 0]);
+    assert_eq!(
+        srv.take_requests()
+            .await
+            .into_iter()
+            .filter(|r| r.method == "GET")
+            .count(),
+        0,
+        "offset == total_size must issue 0 GET requests"
+    );
+
+    // 5. offset > total_size fails closed with PreconditionFailed.
+    let Err(err) = ep
+        .read_stream(&rel("sixteen-mib.bin"), size as u64 + 1)
+        .await
+    else {
+        panic!("expected PreconditionFailed when offset > total_size");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+
+    // 6. Response ETag mismatch fails closed with PreconditionFailed.
+    srv.override_next_get_etag("\"wrong-etag\"".to_owned())
+        .await;
+    let Err(err) = ep.read_stream(&rel("sixteen-mib.bin"), 0).await else {
+        panic!("expected PreconditionFailed on response ETag mismatch");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+
+    // 7. Unexpected 200 OK when offset > 0 fails closed with Transient.
+    srv.set_ignore_next_get_range(true).await;
+    let Err(err) = ep.read_stream(&rel("sixteen-mib.bin"), 1024).await else {
+        panic!("expected Transient when server ignores Range on offset > 0");
+    };
+    assert!(matches!(err, StorageError::Transient(_)));
+
+    // 8. Mismatched Content-Range total fails closed with PreconditionFailed.
+    srv.override_next_get_content_range("bytes 0-10/999999".to_owned())
+        .await;
+    let Err(err) = ep.read_stream(&rel("sixteen-mib.bin"), 1024).await else {
+        panic!("expected PreconditionFailed on mismatched Content-Range total");
+    };
+    assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+
+    // 9. Truncated / premature EOF response body fails closed instead of clean EOF.
+    let small_payload = vec![0x42u8; 128 * 1024];
+    srv.seed_object("trunc.bin", &small_payload).await;
+    srv.truncate_next_get_bytes(1000).await;
+    let mut trunc_rd = ep.read_stream(&rel("trunc.bin"), 0).await.unwrap();
+    let mut trunc_out = Vec::new();
+    let err = trunc_rd.read_to_end(&mut trunc_out).await.unwrap_err();
+    assert!(
+        err.to_string().contains("premature EOF")
+            || err.to_string().contains("EOF")
+            || err.to_string().contains("error decoding response body"),
+        "expected premature EOF / truncated body error, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn read_stream_excess_bytes_chunked_fails_closed() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("HEAD ") {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"e1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("GET ") {
+                // Chunked response with no Content-Length sending 10 bytes when HEAD promised 5.
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"e1\"\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let store = make_store("s3-excess", "secret").await;
+    let ep = S3Endpoint::new(
+        "s3-excess",
+        S3EndpointConfig {
+            profile_name: "s3-excess".to_owned(),
+            endpoint_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+            region: "us-east-1".to_owned(),
+            bucket: "b".to_owned(),
+            base_prefix: None,
+            root_path: None,
+            access_key_id: "AKIA".to_owned(),
+            path_style: true,
+            allow_insecure_http: false,
+            secret_store: store,
+        },
+    )
+    .expect("construct S3Endpoint");
+
+    let mut rd = ep
+        .read_stream(&rel("grow.bin"), 0)
+        .await
+        .expect("open chunked GET");
+    let mut out = Vec::new();
+    let err = rd.read_to_end(&mut out).await.unwrap_err();
+    assert!(
+        err.to_string().contains("exceeded expected length"),
+        "expected excess-byte failure, got {err}"
+    );
+    server_task.abort();
 }
 
 proptest::proptest! {
