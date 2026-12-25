@@ -570,6 +570,15 @@ impl StorageEndpoint for OneDriveEndpoint {
         Err(self.unsupported("cleanup_temp_files"))
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        _target_path: &RelPath,
+        _op_id: &str,
+    ) -> Result<bool, StorageError> {
+        // OneDrive uses Graph upload sessions and never stages `.sumsync.tmp.*` data files.
+        Ok(false)
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,

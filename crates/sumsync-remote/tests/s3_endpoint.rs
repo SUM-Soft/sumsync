@@ -1769,6 +1769,23 @@ async fn s3_unverified_mutation_disables_blind_retry_on_503() {
     );
 }
 
+#[tokio::test]
+async fn cleanup_temp_file_is_zero_rpc_noop() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-o1-clean", "AKIA", "secret", None).await;
+    srv.take_requests().await;
+
+    assert!(
+        !ep.cleanup_temp_file(&rel("deep/nested/file.bin"), "op-123")
+            .await
+            .expect("S3 cleanup_temp_file is an O(1) no-op")
+    );
+    assert!(
+        srv.take_requests().await.is_empty(),
+        "S3 cleanup_temp_file must issue 0 RPCs"
+    );
+}
+
 proptest::proptest! {
     #[test]
     fn prop_s3_multipart_part_size_stays_within_10000_parts(size in 0u64..=(5u64 * 1024 * 1024 * 1024 * 1024)) {

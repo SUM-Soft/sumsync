@@ -475,9 +475,14 @@ impl<'a> ReconcileCtx<'a> {
         });
     }
 
-    async fn cleanup_op_temp(&self, side: Side, op_id: &str) -> Result<(), RunnerError> {
+    async fn cleanup_op_temp(
+        &self,
+        side: Side,
+        path: &RelPath,
+        op_id: &str,
+    ) -> Result<(), RunnerError> {
         self.verify_lease()?;
-        let _ = self.endpoint(side).cleanup_temp_files(Some(op_id)).await;
+        let _ = self.endpoint(side).cleanup_temp_file(path, op_id).await;
         Ok(())
     }
 
@@ -702,7 +707,7 @@ impl<'a> ReconcileCtx<'a> {
             .verify_copy_case_a(op, to, path, target_now.as_ref())
             .await?
         {
-            self.cleanup_op_temp(to, &op.op_id).await?;
+            self.cleanup_op_temp(to, path, &op.op_id).await?;
             let baseline_entry = self
                 .build_copy_baseline_entry(
                     op,
@@ -764,7 +769,7 @@ impl<'a> ReconcileCtx<'a> {
                 )?;
                 self.outcome.resumable += 1;
             } else {
-                self.cleanup_op_temp(to, &op.op_id).await?;
+                self.cleanup_op_temp(to, path, &op.op_id).await?;
                 self.transition_op(
                     &op.op_id,
                     JournalStatus::Aborted,
@@ -779,7 +784,7 @@ impl<'a> ReconcileCtx<'a> {
         if target_caps.supports_atomic_rename {
             // Case B(2): External concurrent edit on an atomic endpoint — never clobber target
             // or update baseline; clean op temp file and let next fresh scan surface a conflict.
-            self.cleanup_op_temp(to, &op.op_id).await?;
+            self.cleanup_op_temp(to, path, &op.op_id).await?;
             self.transition_op(
                 &op.op_id,
                 JournalStatus::Aborted,
@@ -805,7 +810,7 @@ impl<'a> ReconcileCtx<'a> {
         let restore_outcome = self
             .restore_non_atomic_backup(to, prior_ver, &op.op_id, path, target_now)
             .await?;
-        self.cleanup_op_temp(to, &op.op_id).await?;
+        self.cleanup_op_temp(to, path, &op.op_id).await?;
         match restore_outcome {
             CaseCRestoreOutcome::Restored => {
                 self.transition_op(
@@ -1511,8 +1516,8 @@ impl<'a> ReconcileCtx<'a> {
         {
             // Clean any op-scoped temp files for all ops in the group.
             for m in members {
-                if let Action::Copy { to, .. } = &m.action {
-                    self.cleanup_op_temp(*to, &m.op_id).await?;
+                if let Action::Copy { to, path, .. } = &m.action {
+                    self.cleanup_op_temp(*to, path, &m.op_id).await?;
                 }
             }
 
@@ -2202,7 +2207,7 @@ impl<'a> ReconcileCtx<'a> {
                             last_error: "reconciled incomplete group Case B: preserved resumable session",
                         })
                     } else {
-                        self.cleanup_op_temp(*to, &op.op_id).await?;
+                        self.cleanup_op_temp(*to, path, &op.op_id).await?;
                         Ok(DeferredGroupTransition::Transition {
                             op_id: op.op_id.clone(),
                             status: JournalStatus::Aborted,
@@ -2218,7 +2223,7 @@ impl<'a> ReconcileCtx<'a> {
                         .await?
                         .is_some()
                     {
-                        self.cleanup_op_temp(*to, &op.op_id).await?;
+                        self.cleanup_op_temp(*to, path, &op.op_id).await?;
                         Ok(DeferredGroupTransition::Transition {
                             op_id: op.op_id.clone(),
                             status: JournalStatus::Aborted,
@@ -2236,7 +2241,7 @@ impl<'a> ReconcileCtx<'a> {
                                 target_now.as_ref(),
                             )
                             .await?;
-                        self.cleanup_op_temp(*to, &op.op_id).await?;
+                        self.cleanup_op_temp(*to, path, &op.op_id).await?;
                         match restore_outcome {
                             CaseCRestoreOutcome::Restored => {
                                 Ok(DeferredGroupTransition::Transition {
@@ -2284,7 +2289,7 @@ impl<'a> ReconcileCtx<'a> {
                         }
                     }
                 } else {
-                    self.cleanup_op_temp(*to, &op.op_id).await?;
+                    self.cleanup_op_temp(*to, path, &op.op_id).await?;
                     Ok(DeferredGroupTransition::Transition {
                         op_id: op.op_id.clone(),
                         status: JournalStatus::Aborted,

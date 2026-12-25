@@ -480,6 +480,11 @@ impl WebDavEndpoint {
 
     /// Returns the job-scoped temp file path `.sumsync.tmp.<job8>.<op_id>` (relative to root).
     pub(crate) fn temp_rel_path(&self, op_id: &str) -> Result<RelPath, StorageError> {
+        if op_id.is_empty() || op_id == "." || op_id == ".." || op_id.contains(['/', '\\', '\0']) {
+            return Err(StorageError::Permanent(format!(
+                "invalid temp op_id '{op_id}': must be a non-empty single path segment"
+            )));
+        }
         let name = temp_file_name(&self.job8, op_id);
         RelPath::new(name).map_err(|err| {
             StorageError::Permanent(format!("invalid temp file name for op '{op_id}': {err}"))

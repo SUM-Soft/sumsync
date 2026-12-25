@@ -105,9 +105,10 @@ pub fn shows_line(mode: RenderMode, event: &ExecutionEvent) -> bool {
                 | ExecutionEvent::SafetyBlocked { .. }
                 | ExecutionEvent::CancellationDraining { .. }
         ),
-        RenderMode::Plain | RenderMode::Bar => {
-            !matches!(event, ExecutionEvent::ActionCompleted { .. })
-        }
+        RenderMode::Plain | RenderMode::Bar => !matches!(
+            event,
+            ExecutionEvent::ActionCompleted { .. } | ExecutionEvent::ActionCancelled { .. }
+        ),
     }
 }
 
@@ -774,6 +775,9 @@ impl ProgressState {
                 let op = self.remove_op(op_id);
                 self.finish_op(op.as_ref());
             }
+            ExecutionEvent::ActionCancelled { op_id, .. } => {
+                self.remove_op(op_id);
+            }
             ExecutionEvent::RunFinished { .. } => self.enter(Phase::Done, now),
             ExecutionEvent::LeaseLost { .. }
             | ExecutionEvent::VerificationFailed { .. }
@@ -1368,6 +1372,50 @@ mod tests {
                 .unwrap()
                 .starts_with("sync 2/4 (50.0%) | 4.0 MiB/8.0 MiB")
         );
+    }
+
+    #[test]
+    fn action_cancelled_clears_active_without_incrementing_done_ops() {
+        let start = Instant::now();
+        let mut state = ProgressState::new(start, true);
+        state.observe(&plan_ready(16, 16 * 1024), start);
+        for i in 0..16 {
+            let op_id = format!("op-{i}");
+            let p = path(&format!("file_{i}.bin"));
+            state.observe(
+                &ExecutionEvent::ActionStarted {
+                    op_index: i,
+                    op_id: op_id.clone(),
+                    path: p.clone(),
+                },
+                start,
+            );
+        }
+        assert_eq!(state.active.len(), 16);
+        assert!(state.status(start).unwrap().contains("16 active"));
+
+        for i in 0..16 {
+            let cancel_ev = ExecutionEvent::ActionCancelled {
+                op_index: i,
+                op_id: format!("op-{i}"),
+                path: path(&format!("file_{i}.bin")),
+            };
+            assert!(!shows_line(RenderMode::Bar, &cancel_ev));
+            assert!(!shows_line(RenderMode::Plain, &cancel_ev));
+            assert!(!shows_line(RenderMode::Never, &cancel_ev));
+            assert!(!shows_line(RenderMode::Silent, &cancel_ev));
+            state.observe(&cancel_ev, start);
+            let remaining = 15 - i;
+            state.observe(
+                &ExecutionEvent::CancellationDraining {
+                    in_flight: remaining,
+                },
+                start,
+            );
+            assert_eq!(state.active.len(), remaining);
+            assert_eq!(state.done_ops, 0);
+        }
+        assert!(!state.status(start).unwrap().contains("active"));
     }
 
     #[test]

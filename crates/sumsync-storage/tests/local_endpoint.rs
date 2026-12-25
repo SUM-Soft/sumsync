@@ -697,6 +697,111 @@ async fn cleanup_temp_files_only_removes_job_scoped_tmp_never_swap_or_case() {
     assert!(normal_file.exists());
 }
 
+#[tokio::test]
+async fn cleanup_temp_file_targeted_safety_and_idempotence() {
+    let dir = TempDir::new("cleanup_temp_single");
+    let ep = LocalEndpoint::new("local", dir.path())
+        .unwrap()
+        .with_job_id("AlphaJob-9999");
+
+    let job8 = job_prefix("AlphaJob-9999");
+    let other_job8 = job_prefix("OtherJob-1111");
+
+    let nested = dir.path().join("nested");
+    let sibling = dir.path().join("sibling");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+
+    let tmp_op1 = nested.join(temp_file_name(&job8, "op1"));
+    let tmp_op2 = nested.join(temp_file_name(&job8, "op2"));
+    let tmp_sibling = sibling.join(temp_file_name(&job8, "op1"));
+    let tmp_other = nested.join(temp_file_name(&other_job8, "op1"));
+    let swap_file = nested.join(swap_file_name(&job8, "op1"));
+    let case_file = nested.join(case_file_name(&job8, "op1"));
+    let dir_tmp = nested.join(temp_file_name(&job8, "dir-op"));
+
+    for f in [
+        &tmp_op1,
+        &tmp_op2,
+        &tmp_sibling,
+        &tmp_other,
+        &swap_file,
+        &case_file,
+    ] {
+        fs::write(f, b"data").unwrap();
+    }
+    fs::create_dir_all(&dir_tmp).unwrap();
+
+    // Deletes only the exact temp in `nested/`, then idempotent Ok(false).
+    assert!(
+        ep.cleanup_temp_file(&rel("nested/file.txt"), "op1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ep.cleanup_temp_file(&rel("nested/file.txt"), "op1")
+            .await
+            .unwrap()
+    );
+    assert!(!tmp_op1.exists());
+    assert!(tmp_op2.exists());
+    assert!(tmp_sibling.exists());
+    assert!(tmp_other.exists());
+    assert!(swap_file.exists());
+    assert!(case_file.exists());
+
+    // Missing parent returns Ok(false).
+    assert!(
+        !ep.cleanup_temp_file(&rel("missing/file.txt"), "op1")
+            .await
+            .unwrap()
+    );
+
+    // Refuses non-regular directory at temp path.
+    assert!(matches!(
+        ep.cleanup_temp_file(&rel("nested/file.txt"), "dir-op")
+            .await,
+        Err(StorageError::PermissionDenied(_))
+    ));
+    assert!(dir_tmp.exists());
+
+    // Refuses traversal / invalid op_id segments.
+    for bad in ["", ".", "..", "../escape", "a/b"] {
+        assert!(
+            matches!(
+                ep.cleanup_temp_file(&rel("nested/file.txt"), bad).await,
+                Err(StorageError::Permanent(_))
+            ),
+            "expected Permanent for invalid op_id {bad:?}"
+        );
+    }
+
+    // Refuses symlink temp file when the OS permits symlink creation.
+    let outside = TempDir::new("cleanup_temp_outside");
+    let outside_target = outside.path().join("secret.txt");
+    fs::write(&outside_target, b"keep-me").unwrap();
+    let sym_tmp = nested.join(temp_file_name(&job8, "sym-op"));
+    let sym_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_target, &sym_tmp).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&outside_target, &sym_tmp).is_ok()
+        }
+    };
+    if sym_created {
+        assert!(matches!(
+            ep.cleanup_temp_file(&rel("nested/file.txt"), "sym-op")
+                .await,
+            Err(StorageError::PermissionDenied(_))
+        ));
+        assert!(outside_target.exists());
+        assert_eq!(fs::read(&outside_target).unwrap(), b"keep-me");
+    }
+}
+
 // ============================================================================
 // 4. Conditional Preconditions, No-Clobber Move, & Directory Rules
 // ============================================================================

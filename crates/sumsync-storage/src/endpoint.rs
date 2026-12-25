@@ -175,7 +175,30 @@ pub trait StorageEndpoint: Send + Sync {
 
     /// Deletes ONLY `.sumsync.tmp.<job8>.*` partial temp files (never `.sumsync.swap.*` or
     /// `.sumsync.case.*`, which are handled exclusively by Startup Reconciliation).
+    ///
+    /// This may walk the entire endpoint tree; reserve it for startup/post-reconcile sweeps of
+    /// unknown stranded temps and use [`Self::cleanup_temp_file`] whenever `target_path` and
+    /// `op_id` are known (e.g., per-op cancellation or targeted reconciliation).
     async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError>;
+
+    /// Deletes the single job-scoped `.sumsync.tmp.<job8>.<op_id>` partial temp file associated
+    /// with `target_path` and `op_id` in O(1) without walking the directory tree.
+    ///
+    /// Returns `Ok(true)` if the temp file existed and was deleted, or `Ok(false)` if it was
+    /// absent (or if the backend never stages `.sumsync.tmp.*` data files for `Copy`). Never
+    /// deletes `.sumsync.swap.*` or `.sumsync.case.*` entries, and enforces symlink/reparse-point
+    /// no-follow and root containment checks before unlinking.
+    ///
+    /// The default implementation falls back to [`Self::cleanup_temp_files`] for simple test
+    /// wrappers; all production endpoints override this method with a direct O(1) unlink or
+    /// no-op.
+    async fn cleanup_temp_file(
+        &self,
+        _target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self.cleanup_temp_files(Some(op_id)).await? > 0)
+    }
 
     /// Computes a content hash of the committed file at `path` using `alg`.
     async fn compute_hash(

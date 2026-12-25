@@ -3620,11 +3620,11 @@ impl ExecutionContext<'_> {
                 )?;
                 if !preserved_resumable
                     && !force_reconcile
-                    && let Action::Copy { to, .. } = action
+                    && let Action::Copy { to, path, .. } = action
                     && self.verify_lease_held().is_ok()
                 {
                     let _ = sumsync_storage::with_uncancellable_cleanup(
-                        self.endpoint(*to).cleanup_temp_files(Some(op_id)),
+                        self.endpoint(*to).cleanup_temp_file(path, op_id),
                     )
                     .await;
                 }
@@ -3646,6 +3646,11 @@ impl ExecutionContext<'_> {
                     Some(audit_msg),
                     now_ms,
                 );
+                self.options.emitter.emit(ExecutionEvent::ActionCancelled {
+                    op_index,
+                    op_id: op_id.to_owned(),
+                    path: action.primary_path().clone(),
+                });
             }
             Err(err) => {
                 self.actions_failed += 1;

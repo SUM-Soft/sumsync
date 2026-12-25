@@ -329,6 +329,13 @@ pub enum ExecutionEvent {
         op_id: String,
         path: RelPath,
     },
+    /// An in-flight operation finished with cooperative cancellation (neither completed nor
+    /// failed; consumers remove it from active-operation tracking without advancing done counts).
+    ActionCancelled {
+        op_index: usize,
+        op_id: String,
+        path: RelPath,
+    },
     SkippedConcurrentModification {
         op_id: String,
         side: Side,

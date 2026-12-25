@@ -237,8 +237,16 @@ pub trait StorageEndpoint: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Deletes ONLY `.sumsync.tmp.<job8>.*` partial temp files (never `.sumsync.swap.*` or `.sumsync.case.*`,
-    /// which are handled exclusively by Startup Reconciliation).
+    /// which are handled exclusively by Startup Reconciliation). May walk the entire root; reserve for
+    /// startup/post-reconcile sweeps of unknown stranded temps.
     async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError>;
+
+    /// Deletes the single `.sumsync.tmp.<job8>.<op_id>` partial temp file associated with `target_path`
+    /// and `op_id` in O(1) without walking the directory tree. Returns `Ok(true)` if removed, `Ok(false)`
+    /// if absent (or if the backend never stages `.sumsync.tmp.*` data files for `Copy`). Enforces
+    /// symlink/reparse-point no-follow and root containment checks before unlinking and never touches
+    /// `.sumsync.swap.*` or `.sumsync.case.*`.
+    async fn cleanup_temp_file(&self, target_path: &RelPath, op_id: &str) -> Result<bool, StorageError>;
 
     async fn compute_hash(&self, path: &RelPath, alg: HashAlgorithm) -> Result<ContentHash, StorageError>;
 

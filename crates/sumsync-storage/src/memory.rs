@@ -236,6 +236,10 @@ struct InnerState {
     op_counter: usize,
     /// Directories whose children were listed by the most recent full snapshot scan.
     last_scan_dir_count: usize,
+    /// Cumulative number of full-tree `cleanup_temp_files` calls.
+    cleanup_temp_files_calls: usize,
+    /// Cumulative number of targeted O(1) `cleanup_temp_file` calls.
+    cleanup_temp_file_calls: usize,
     delta_seq: u64,
     min_valid_cursor: u64,
     delta_log: Vec<(u64, DeltaItem)>,
@@ -260,6 +264,8 @@ impl InnerState {
             logical_clock_ms: DEFAULT_BASE_CLOCK_MS,
             op_counter: 0,
             last_scan_dir_count: 0,
+            cleanup_temp_files_calls: 0,
+            cleanup_temp_file_calls: 0,
             delta_seq: 0,
             min_valid_cursor: 0,
             delta_log: Vec::new(),
@@ -738,6 +744,30 @@ impl MemoryEndpoint {
             .lock()
             .map(|guard| guard.last_scan_dir_count)
             .unwrap_or_default()
+    }
+
+    /// Returns the cumulative count of full-tree `cleanup_temp_files` calls.
+    pub fn cleanup_temp_files_calls(&self) -> usize {
+        self.state
+            .lock()
+            .map(|guard| guard.cleanup_temp_files_calls)
+            .unwrap_or_default()
+    }
+
+    /// Returns the cumulative count of targeted O(1) `cleanup_temp_file` calls.
+    pub fn cleanup_temp_file_calls(&self) -> usize {
+        self.state
+            .lock()
+            .map(|guard| guard.cleanup_temp_file_calls)
+            .unwrap_or_default()
+    }
+
+    /// Resets the full-tree and targeted temp-cleanup call counters back to `0`.
+    pub fn reset_cleanup_call_counters(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cleanup_temp_files_calls = 0;
+            guard.cleanup_temp_file_calls = 0;
+        }
     }
 
     /// Resets the mutating operation counter back to `0`.
@@ -3076,6 +3106,7 @@ impl StorageEndpoint for MemoryEndpoint {
     async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
         let mut guard = self.lock_state()?;
         self.ensure_root_available(&guard)?;
+        guard.cleanup_temp_files_calls = guard.cleanup_temp_files_calls.saturating_add(1);
 
         let mut removed = 0usize;
         let mut removed_deltas = Vec::new();
@@ -3092,6 +3123,73 @@ impl StorageEndpoint for MemoryEndpoint {
             }
         }
         Ok(removed)
+    }
+
+    async fn cleanup_temp_file(
+        &self,
+        target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        if op_id.is_empty() || op_id == "." || op_id == ".." || op_id.contains(['/', '\\', '\0']) {
+            return Err(StorageError::Permanent(format!(
+                "invalid temp op_id '{op_id}'"
+            )));
+        }
+        let temp_name = temp_file_name(&self.job8, op_id);
+        let mut guard = self.lock_state()?;
+        self.ensure_root_available(&guard)?;
+        guard.cleanup_temp_file_calls = guard.cleanup_temp_file_calls.saturating_add(1);
+        if guard.is_under_denied_dir(target_path) {
+            return Err(StorageError::PermissionDenied(format!(
+                "ancestor directory of '{target_path}' is unreadable"
+            )));
+        }
+
+        let parent_raw = match target_path.parent() {
+            Some(parent) => {
+                let Some(raw_segs) = resolve_existing_path_locked(&mut guard, &parent)? else {
+                    return Ok(false);
+                };
+                match get_node_by_raw_path(&guard.root, &raw_segs)? {
+                    Node::Directory(_) => raw_segs,
+                    Node::Symlink(_) => {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "refusing to traverse symlink parent '{parent}' for temp cleanup of '{target_path}'"
+                        )));
+                    }
+                    Node::File(_) => return Ok(false),
+                }
+            }
+            None => Vec::new(),
+        };
+
+        let removed_delta = {
+            let dir = get_dir_mut_by_raw_path(&mut guard.root, &parent_raw)?;
+            let parent_id = dir.file_id.clone();
+            match dir.children.get(&temp_name) {
+                None => return Ok(false),
+                Some(Node::Symlink(_) | Node::Directory(_)) => {
+                    return Err(StorageError::PermissionDenied(format!(
+                        "refusing to remove non-regular or symlink temp file '{temp_name}' for '{target_path}'"
+                    )));
+                }
+                Some(Node::File(_)) => dir.children.remove(&temp_name).and_then(|node| {
+                    node.file_id().map(|id| DeltaItem {
+                        item_id: id.to_owned(),
+                        parent_id,
+                        name: temp_name.clone(),
+                        deleted: true,
+                        metadata: None,
+                    })
+                }),
+            }
+        };
+        if self.capabilities.supports_delta_scan
+            && let Some(delta_item) = removed_delta
+        {
+            guard.record_delta(delta_item);
+        }
+        Ok(true)
     }
 
     async fn compute_hash(

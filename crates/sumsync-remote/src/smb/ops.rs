@@ -1109,6 +1109,59 @@ impl StorageEndpoint for SmbEndpoint {
         .await
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        let temp_remote = self.temp_remote_path(target_path, op_id)?;
+        let mut anc_remotes = Vec::new();
+        for anc in target_path.ancestors() {
+            anc_remotes.push((anc.clone(), self.remote_path(&anc)?));
+        }
+        self.with_session(|session| async move {
+            // Verify no ancestor is a symlink/reparse point (O(depth), zero `list_dir` calls).
+            for (anc, anc_remote) in anc_remotes {
+                match session.stat(&anc_remote, Some(&anc)).await? {
+                    None => return Ok(false),
+                    Some(meta) if meta.is_link => {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "refusing to traverse symlink/reparse-point ancestor '{anc}' for temp cleanup of '{target_path}'"
+                        )));
+                    }
+                    Some(meta) if !meta.is_directory => return Ok(false),
+                    Some(_) => {}
+                }
+            }
+
+            // Non-symlink / regular-file identity check before removal.
+            match session.stat(&temp_remote, Some(target_path)).await? {
+                None => return Ok(false),
+                Some(meta) if meta.is_link || meta.is_directory => {
+                    return Err(StorageError::PermissionDenied(format!(
+                        "refusing to remove non-regular or symlink temp file '{temp_remote}' for '{target_path}'"
+                    )));
+                }
+                Some(_) => {}
+            }
+            match session.delete_file(&temp_remote, Some(target_path)).await {
+                Ok(()) => Ok(true),
+                Err(StorageError::PreconditionFailed { .. }) => Ok(false),
+                Err(err @ (StorageError::RootUnavailable(_) | StorageError::Transient(_))) => {
+                    Err(err)
+                }
+                Err(err) => {
+                    if matches!(session.stat(&temp_remote, Some(target_path)).await, Ok(None)) {
+                        Ok(false)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        })
+        .await
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,

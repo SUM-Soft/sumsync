@@ -881,7 +881,8 @@ pub fn format_execution_event(event: &ExecutionEvent) -> Option<String> {
         }
         | ExecutionEvent::ActionStarted { .. }
         | ExecutionEvent::TransferProgress { .. }
-        | ExecutionEvent::ResumeHashProgress { .. } => None,
+        | ExecutionEvent::ResumeHashProgress { .. }
+        | ExecutionEvent::ActionCancelled { .. } => None,
         ExecutionEvent::ScanProgress {
             side,
             entries_scanned,

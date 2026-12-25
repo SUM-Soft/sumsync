@@ -1644,6 +1644,21 @@ impl StorageEndpoint for LeaseInjectEndpoint {
         self.inner.cleanup_temp_files(op_id_filter).await
     }
 
+    async fn cleanup_temp_file(
+        &self,
+        target_path: &RelPath,
+        op_id: &str,
+    ) -> Result<bool, StorageError> {
+        if self
+            .lease_injected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mutations_after_lease
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.inner.cleanup_temp_file(target_path, op_id).await
+    }
+
     async fn compute_hash(
         &self,
         path: &RelPath,
