@@ -407,3 +407,134 @@ async fn real_openssh_protocol_probe_known_hosts_rename_and_symlink() {
     delete_live_artifact(&strict_endpoint, &atomic_path).await;
     delete_live_artifact(&nonatomic_endpoint, &na_path).await;
 }
+
+/// Multi-MiB pipelined upload/download, `VerifyReadBack`, exact BLAKE3 equality, mid-stream
+/// overflow (`bytes_written > total_size`), and `PreCommitHook` abort temp cleanup against a real
+/// OpenSSH `sshd` (Issue #153).
+#[tokio::test]
+#[ignore = "opt-in real OpenSSH sshd integration; requires SUMSYNC_OPENSSH_HOST/USER + (KEY|PASSWORD) env vars (see module docs)"]
+#[allow(clippy::too_many_lines)]
+async fn real_openssh_pipelined_multi_mib_and_abort_cleanup() {
+    let Some(settings) = OpenSshSettings::from_env() else {
+        eprintln!(
+            "skipping real OpenSSH pipelined test: set SUMSYNC_OPENSSH_HOST + SUMSYNC_OPENSSH_USER + \
+             (SUMSYNC_OPENSSH_KEY | SUMSYNC_OPENSSH_PASSWORD) — see the module docs"
+        );
+        return;
+    };
+
+    let kh_dir = TempDir::new("kh-pipe");
+    let endpoint = settings
+        .endpoint(
+            kh_dir.join("known_hosts"),
+            KnownHostsPolicy::AcceptNew,
+            false,
+        )
+        .await;
+    endpoint.probe_root().await.expect("probe_root");
+
+    let pipe_path = rel("sumsync-live-pipelined.bin");
+    delete_live_artifact(&endpoint, &pipe_path).await;
+
+    // 3 MiB + 137 bytes spans multiple full 16-request pipeline windows + partial tail chunk.
+    let payload: Vec<u8> = (0usize..(3 * 1024 * 1024 + 137))
+        .map(|i| u8::try_from((i.wrapping_mul(41).wrapping_add(19)) & 0xff).expect("masked"))
+        .collect();
+    let expected_hash = sumsync_storage::compute_bytes_hash(&payload, HashAlgorithm::Blake3);
+
+    // 1. Multi-MiB VerifyReadBack upload (pipelines both write and read-back hash RPCs).
+    let receipt = endpoint
+        .write_stream(
+            "op-live-pipe-vrb",
+            &pipe_path,
+            payload.len() as u64,
+            1_700_000_000_000,
+            Box::pin(std::io::Cursor::new(payload.clone())),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(expected_hash.clone()),
+        )
+        .await
+        .expect("live multi-MiB VerifyReadBack upload");
+    assert_eq!(receipt.bytes_written, payload.len() as u64);
+    assert_eq!(receipt.verified_hash, Some(expected_hash));
+
+    // 2. Multi-MiB pipelined read_stream download matches byte-for-byte.
+    let downloaded = read_file(&endpoint, &pipe_path).await;
+    assert_eq!(downloaded, payload, "live pipelined download mismatch");
+
+    let existing = endpoint
+        .stat(&pipe_path)
+        .await
+        .expect("stat pipelined file")
+        .expect("exists");
+    let expected_existing = ExpectedEntryState::from_entry(&existing);
+
+    // 3. bytes_written > total_size aborts and cleans up temp, leaving target intact.
+    let err = endpoint
+        .write_stream(
+            "op-live-overflow",
+            &pipe_path,
+            (2 * 1024 * 1024) as u64,
+            1_700_000_000_000,
+            Box::pin(std::io::Cursor::new(payload.clone())),
+            Some(&expected_existing),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::VerificationMismatch { .. }),
+        "expected VerificationMismatch on overflow, got {err:?}"
+    );
+    assert_eq!(
+        endpoint
+            .cleanup_temp_files(Some("op-live-overflow"))
+            .await
+            .expect("cleanup overflow"),
+        0,
+        "overflow write must clean up its staged temp file"
+    );
+
+    // 4. PreCommitHook abort leaves target intact and cleans up staged temp.
+    let err = endpoint
+        .write_stream(
+            "op-live-hook-abort",
+            &pipe_path,
+            payload.len() as u64,
+            1_700_000_000_000,
+            Box::pin(std::io::Cursor::new(payload.clone())),
+            Some(&expected_existing),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(|| async {
+                Err(StorageError::PreconditionFailed {
+                    path: rel("sumsync-live-pipelined.bin"),
+                    reason: "simulated mid-read source mutation".to_owned(),
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed from PreCommitHook abort, got {err:?}"
+    );
+    assert_eq!(
+        endpoint
+            .cleanup_temp_files(Some("op-live-hook-abort"))
+            .await
+            .expect("cleanup hook abort"),
+        0,
+        "PreCommitHook abort must clean up its staged temp file"
+    );
+    assert_eq!(read_file(&endpoint, &pipe_path).await, payload);
+
+    delete_live_artifact(&endpoint, &pipe_path).await;
+}

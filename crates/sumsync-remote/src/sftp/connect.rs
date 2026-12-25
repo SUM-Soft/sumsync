@@ -728,6 +728,35 @@ pub(crate) struct SessionGuard {
     broken: bool,
 }
 
+/// RAII guard that marks a [`SessionGuard`]'s `broken` flag `true` if dropped before being
+/// explicitly disarmed (e.g., on task abort, `tokio::select!` cancellation, or early exit after a
+/// transport failure).
+pub(crate) struct PoisonOnDrop<'a> {
+    broken: &'a mut bool,
+    armed: bool,
+}
+
+impl<'a> PoisonOnDrop<'a> {
+    pub(crate) fn new(broken: &'a mut bool) -> Self {
+        Self {
+            broken,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.broken = true;
+        }
+    }
+}
+
 impl SessionGuard {
     /// Returns the server-advertised SFTP v3 extensions negotiated for this session.
     pub fn extensions(&self) -> &HashMap<String, String> {
@@ -742,6 +771,18 @@ impl SessionGuard {
     /// avoid waiting on another request timeout.
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Borrows the underlying [`RawSftpSession`] and this guard's `broken` flag as disjoint
+    /// references so pipelined read/write helpers can multiplex requests while poisoning the
+    /// session on transport errors or future cancellation via [`PoisonOnDrop`].
+    pub(crate) fn sftp_raw_parts(&mut self) -> (&RawSftpSession, &mut bool) {
+        let sftp = self
+            .session
+            .as_ref()
+            .expect("SessionGuard session is active until Drop")
+            .sftp();
+        (sftp, &mut self.broken)
     }
 
     /// Runs one SFTP request on the leased session, automatically marking the session broken and
@@ -767,36 +808,21 @@ impl SessionGuard {
     where
         F: for<'a> FnOnce(&'a RawSftpSession) -> SftpCallFuture<'a, T>,
     {
-        struct PoisonOnDrop<'a> {
-            broken: &'a mut bool,
-            armed: bool,
-        }
-        impl Drop for PoisonOnDrop<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    *self.broken = true;
-                }
-            }
-        }
-
         let sftp = self
             .session
             .as_ref()
             .expect("SessionGuard session is active until Drop")
             .sftp();
-        let mut poison = PoisonOnDrop {
-            broken: &mut self.broken,
-            armed: true,
-        };
+        let mut poison = PoisonOnDrop::new(&mut self.broken);
         let result = f(sftp).await;
         match result {
             Ok(value) => {
-                poison.armed = false;
+                poison.disarm();
                 Ok(value)
             }
             Err(err) => {
                 if !sftp_error_is_transport(&err) {
-                    poison.armed = false;
+                    poison.disarm();
                 }
                 Err(err)
             }

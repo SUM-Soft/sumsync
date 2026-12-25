@@ -55,6 +55,22 @@ use russh_sftp::protocol::{FileAttributes, FileType};
 /// Default maximum number of concurrent SFTP sessions/channels (§8.4.1: bounded `<= 4`).
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 
+/// Streaming chunk size for SFTP uploads and downloads (`64 KiB`, matching `LocalEndpoint` and
+/// well within SFTP v3 interoperability limits).
+pub const SFTP_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Maximum number of concurrent in-flight SFTP `WRITE` requests per worker (`16 × 64 KiB = 1 MiB`
+/// in flight; strictly `<= 10 MiB` per-worker budget per `docs/SPEC.md` §13).
+pub const SFTP_WRITE_PIPELINE_DEPTH: usize = 16;
+
+/// Maximum number of concurrent in-flight SFTP `READ` requests per worker (`16 × 64 KiB = 1 MiB`
+/// in flight; strictly `<= 10 MiB` per-worker budget per `docs/SPEC.md` §13).
+pub const SFTP_READ_PIPELINE_DEPTH: usize = 16;
+
+/// Bounded read-ahead channel depth for `SftpEndpoint::read_stream` (`8 × 64 KiB = 512 KiB`
+/// queued between the background pump and the consumer).
+pub const SFTP_READER_CAPACITY: usize = 8;
+
 /// Non-secret connection metadata plus the [`SecretStore`] resolving a profile's secrets
 /// (`docs/specs/remote.md` §8.2.2). Secret material (passwords, key passphrases) is NEVER stored
 /// here — it is fetched on demand from `secret_store` under the versioned keys
