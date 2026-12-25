@@ -886,6 +886,9 @@ async fn cmd_plan(
     args: PlanArgs,
     cancel: CancellationToken,
 ) -> Result<String, CliError> {
+    if args.concurrency == 0 {
+        return Err(CliError::Usage("--concurrency must be >= 1".to_owned()));
+    }
     let store = StateStore::open(state_db_path)?;
     let job = resolve_job(&store, &args.job)?;
 
@@ -901,7 +904,7 @@ async fn cmd_plan(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         false,
-        None,
+        Some(args.concurrency),
         &cancel,
     )
     .await?;
@@ -986,6 +989,7 @@ async fn cmd_sync(
                 // `cmd_plan` re-derives non-TTY stdin; the flag alone drives rendering.
                 non_interactive: args.non_interactive,
                 progress: args.progress,
+                concurrency: args.concurrency,
                 verbose: args.verbose,
                 vault: args.vault,
                 keyfile: args.keyfile,

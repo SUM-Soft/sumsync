@@ -95,6 +95,9 @@ pub struct MockFaults {
     /// Optional path suffix whose next `lstat` returns `StatusCode::NoSuchFile` (simulating an
     /// entry vanishing between `readdir` and `lstat`, issue #143).
     hide_lstat_suffix_once: std::sync::Mutex<Option<String>>,
+    /// Optional path suffix whose next `realpath` drops the SSH/TCP transport (testing **I2**
+    /// retry/fail-closed behavior instead of silently degrading a followed symlink).
+    drop_realpath_suffix_once: std::sync::Mutex<Option<String>>,
 }
 
 impl MockFaults {
@@ -147,6 +150,28 @@ impl MockFaults {
         };
         if let Some(ref suffix) = *slot
             && path.ends_with(suffix.as_str())
+        {
+            *slot = None;
+            return true;
+        }
+        false
+    }
+
+    /// Arms a one-shot transport drop on the next `realpath` whose path ends with `suffix`.
+    pub fn arm_drop_realpath_suffix_once(&self, suffix: &str) {
+        if let Ok(mut slot) = self.drop_realpath_suffix_once.lock() {
+            *slot = Some(suffix.to_owned());
+        }
+    }
+
+    fn take_drop_realpath_match(&self, path: &str) -> bool {
+        let Ok(mut slot) = self.drop_realpath_suffix_once.lock() else {
+            return false;
+        };
+        let normalized = path.replace('\\', "/");
+        if slot
+            .as_deref()
+            .is_some_and(|suffix| normalized.ends_with(suffix))
         {
             *slot = None;
             return true;
@@ -257,6 +282,19 @@ struct ServerShared {
     writes: AtomicUsize,
     /// Observability: total `OPENDIR` requests served.
     opendirs: AtomicUsize,
+    /// Observability: current concurrent `OPENDIR` calls in flight.
+    opendir_in_flight: AtomicUsize,
+    /// Observability: peak concurrent `OPENDIR` calls observed since last reset.
+    peak_opendir_in_flight: AtomicUsize,
+    /// Optional per-directory delay applied inside `opendir` (relative paths).
+    opendir_delays: StdMutex<HashMap<PathBuf, std::time::Duration>>,
+    /// Optional barrier waited on by matching directories inside `opendir` (relative paths).
+    opendir_barrier: StdMutex<
+        Option<(
+            std::collections::HashSet<PathBuf>,
+            Arc<tokio::sync::Barrier>,
+        )>,
+    >,
     /// Observability: total `READDIR` requests served.
     readdirs: AtomicUsize,
 }
@@ -281,6 +319,10 @@ impl ServerShared {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             opendirs: AtomicUsize::new(0),
+            opendir_in_flight: AtomicUsize::new(0),
+            peak_opendir_in_flight: AtomicUsize::new(0),
+            opendir_delays: StdMutex::new(HashMap::new()),
+            opendir_barrier: StdMutex::new(None),
             readdirs: AtomicUsize::new(0),
         }
     }
@@ -610,6 +652,52 @@ impl TestSftpServer {
             .authorized_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
+    }
+
+    /// Resets the observed peak concurrent `OPENDIR` counter to `0`.
+    pub fn reset_peak_opendir_in_flight(&self) {
+        self.shared
+            .peak_opendir_in_flight
+            .store(0, Ordering::SeqCst);
+    }
+
+    /// Returns the peak number of concurrent `OPENDIR` calls observed since last reset.
+    #[must_use]
+    pub fn peak_opendir_in_flight(&self) -> usize {
+        self.shared.peak_opendir_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Configures an artificial async delay inside `opendir` for `rel_path`.
+    pub fn set_opendir_delay(&self, rel_path: impl AsRef<Path>, delay: std::time::Duration) {
+        let mut map = self
+            .shared
+            .opendir_delays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(rel_path.as_ref().to_path_buf(), delay);
+    }
+
+    /// Configures a barrier waited on inside `opendir` for every relative directory in `dirs`.
+    pub fn set_opendir_barrier<I, P>(&self, dirs: I, barrier: Arc<tokio::sync::Barrier>)
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let set = dirs.into_iter().map(|p| p.as_ref().to_path_buf()).collect();
+        *self
+            .shared
+            .opendir_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((set, barrier));
+    }
+
+    /// Clears any configured `opendir` barrier.
+    pub fn clear_opendir_barrier(&self) {
+        *self
+            .shared
+            .opendir_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Caps entries returned per `readdir` call (`0` = return all remaining entries at once).
@@ -1265,8 +1353,53 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        struct InFlightGuard(Arc<ServerShared>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0.opendir_in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         self.shared.opendirs.fetch_add(1, Ordering::SeqCst);
         let local = self.translate(&path);
+        let cur_in_flight = self.shared.opendir_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _in_flight = InFlightGuard(Arc::clone(&self.shared));
+        let mut peak = self.shared.peak_opendir_in_flight.load(Ordering::SeqCst);
+        while cur_in_flight > peak {
+            match self.shared.peak_opendir_in_flight.compare_exchange_weak(
+                peak,
+                cur_in_flight,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+
+        if let Ok(rel) = local.strip_prefix(&self.root) {
+            let barrier = self
+                .shared
+                .opendir_barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|(dirs, b)| dirs.contains(rel).then(|| Arc::clone(b)));
+            if let Some(b) = barrier {
+                b.wait().await;
+            }
+            let delay = self
+                .shared
+                .opendir_delays
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(rel)
+                .copied();
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+        }
+
         // Fault injection (**I10**): configured unreadable / vanished directories.
         if self.shared.is_unreadable(&self.root, &local) {
             return Err(StatusCode::PermissionDenied);
@@ -1363,6 +1496,10 @@ impl russh_sftp::server::Handler for SftpFileHandler {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        if self.shared.faults.take_drop_realpath_match(&path) {
+            self.shared.trigger_drop_sessions();
+            std::future::pending::<()>().await;
+        }
         let local = self.translate(&path);
         realpath_local(&local)
             .map_err(|err| map_io_to_status(&err))

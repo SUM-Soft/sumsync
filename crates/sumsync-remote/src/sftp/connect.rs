@@ -729,14 +729,6 @@ pub(crate) struct SessionGuard {
 }
 
 impl SessionGuard {
-    /// Returns a reference to the leased session's SFTP protocol handle.
-    pub fn sftp(&self) -> &RawSftpSession {
-        self.session
-            .as_ref()
-            .expect("SessionGuard session is active until Drop")
-            .sftp()
-    }
-
     /// Returns the server-advertised SFTP v3 extensions negotiated for this session.
     pub fn extensions(&self) -> &HashMap<String, String> {
         self.session
@@ -767,16 +759,44 @@ impl SessionGuard {
 
     /// Like [`Self::call`], but returns the raw `russh-sftp` error (marking the session broken on
     /// transport-level failures) so callers can inspect protocol statuses such as `Eof`.
+    ///
+    /// If the returned future is dropped while pending (e.g., task abort or `tokio::select!`
+    /// cancellation), the session is conservatively marked broken so [`SessionGuard::drop`]
+    /// closes it instead of returning a session with an orphaned in-flight request to the pool.
     pub async fn call_raw<T, F>(&mut self, f: F) -> Result<T, SftpError>
     where
         F: for<'a> FnOnce(&'a RawSftpSession) -> SftpCallFuture<'a, T>,
     {
-        let sftp = self.sftp();
-        match f(sftp).await {
-            Ok(value) => Ok(value),
+        struct PoisonOnDrop<'a> {
+            broken: &'a mut bool,
+            armed: bool,
+        }
+        impl Drop for PoisonOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    *self.broken = true;
+                }
+            }
+        }
+
+        let sftp = self
+            .session
+            .as_ref()
+            .expect("SessionGuard session is active until Drop")
+            .sftp();
+        let mut poison = PoisonOnDrop {
+            broken: &mut self.broken,
+            armed: true,
+        };
+        let result = f(sftp).await;
+        match result {
+            Ok(value) => {
+                poison.armed = false;
+                Ok(value)
+            }
             Err(err) => {
-                if sftp_error_is_transport(&err) {
-                    self.broken = true;
+                if !sftp_error_is_transport(&err) {
+                    poison.armed = false;
                 }
                 Err(err)
             }

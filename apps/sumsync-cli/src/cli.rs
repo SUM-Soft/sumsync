@@ -851,6 +851,15 @@ pub struct PlanArgs {
     #[arg(long, value_enum, default_value_t, value_name = "MODE")]
     pub progress: ProgressArg,
 
+    /// Maximum number of concurrent endpoint operations (e.g. parallel remote directory scanning; default: 4).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_CONCURRENCY,
+        env = "SUMSYNC_CONCURRENCY",
+        value_name = "N"
+    )]
+    pub concurrency: usize,
+
     /// Include `UnchangedBothSides` entries in detailed decision output.
     #[arg(long)]
     pub verbose: bool,
@@ -2018,5 +2027,26 @@ mod tests {
             Cli::try_parse_from(["sumsync", "versions", "list", "Home", "--side", "both"]).is_err()
         );
         assert!(Cli::try_parse_from(["sumsync", "versions", "restore", "Home"]).is_err());
+    }
+
+    #[test]
+    fn parses_plan_concurrency_flag() {
+        let default_plan = Cli::try_parse_from(["sumsync", "plan", "Home-Backup"]).unwrap();
+        let Command::Plan(default_args) = default_plan.command else {
+            panic!("expected plan command");
+        };
+        assert_eq!(default_args.concurrency, DEFAULT_MAX_CONCURRENCY);
+
+        let custom_plan =
+            Cli::try_parse_from(["sumsync", "plan", "Home-Backup", "--concurrency", "8"]).unwrap();
+        let Command::Plan(custom_args) = custom_plan.command else {
+            panic!("expected plan command");
+        };
+        assert_eq!(custom_args.concurrency, 8);
+
+        assert!(
+            Cli::try_parse_from(["sumsync", "plan", "Home-Backup", "--concurrency", "abc"])
+                .is_err()
+        );
     }
 }

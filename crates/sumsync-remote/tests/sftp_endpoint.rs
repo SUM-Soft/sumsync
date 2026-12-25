@@ -2874,3 +2874,348 @@ async fn cleanup_temp_file_is_o1_without_readdir_and_preserves_swap_case() {
 
     env.server.shutdown();
 }
+
+#[tokio::test]
+async fn scan_fans_out_concurrently_across_pool_bounded_by_max_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use sumsync_storage::{ScanOptions, ScanResult};
+
+    let env = TestEnv::new(true).await;
+    for i in 0..6 {
+        env.seed_local(&format!("d{i}/f{i}.txt"), b"ok");
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    env.server.set_opendir_barrier(["d0", "d1", "d2"], barrier);
+    env.server.reset_peak_opendir_in_flight();
+
+    let ep = env.endpoint().with_max_concurrency(3);
+    let discovered = Arc::new(AtomicUsize::new(0));
+    let options = ScanOptions {
+        prune_rules: None,
+        discovered: Some(Arc::clone(&discovered)),
+    };
+
+    let ScanResult::Full { snapshot, .. } = tokio::time::timeout(
+        Duration::from_secs(10),
+        ep.scan_with_options(None, &options),
+    )
+    .await
+    .expect("concurrent SFTP scan must not deadlock on 3-way opendir barrier")
+    .expect("scan succeeds") else {
+        panic!("expected Full scan");
+    };
+
+    let peak = env.server.peak_opendir_in_flight();
+    assert!(
+        (2..=3).contains(&peak),
+        "expected peak opendir in-flight in [2, 3], got {peak}"
+    );
+    assert_eq!(snapshot.entries.len(), 12, "6 dirs + 6 files");
+    assert!(discovered.load(Ordering::Relaxed) >= 12);
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_concurrent_deterministic_ordering_issues_pruning_and_barriers() {
+    use std::time::Duration;
+    use sumsync_model::policy::FilterRules;
+    use sumsync_storage::{ScanOptions, ScanResult};
+
+    let env = TestEnv::new(true).await;
+    env.seed_local("alpha/a.txt", b"a");
+    env.seed_local("beta/b.txt", b"b");
+    env.seed_local("gamma/g.txt", b"g");
+    env.seed_local("denied/secret.txt", b"s");
+    env.seed_local("excluded/skip.txt", b"x");
+    env.server.add_unreadable_dir("denied");
+    env.server.inject_raw_sibling_names(
+        "alpha",
+        vec!["caf\u{00E9}.txt".to_owned(), "cafe\u{0301}.txt".to_owned()],
+    );
+    env.server.inject_raw_sibling_names(
+        "gamma",
+        vec![
+            "r\u{00E9}sume.txt".to_owned(),
+            "re\u{0301}sume.txt".to_owned(),
+        ],
+    );
+
+    let rules = Arc::new(
+        FilterRules {
+            include_globs: Vec::new(),
+            exclude_globs: vec!["excluded/**".to_owned()],
+            min_size: None,
+            max_size: None,
+        }
+        .compile(None)
+        .expect("compile filter rules"),
+    );
+    let options = ScanOptions::pruned_by(rules);
+
+    let serial_ep = env.endpoint().with_max_concurrency(1);
+    let ScanResult::Full {
+        snapshot: serial_snap,
+        ..
+    } = serial_ep
+        .scan_with_options(None, &options)
+        .await
+        .expect("serial SFTP scan")
+    else {
+        panic!("expected Full scan");
+    };
+
+    // Stagger opendir completion order in reverse of lexicographic order.
+    env.server
+        .set_opendir_delay("alpha", Duration::from_millis(80));
+    env.server
+        .set_opendir_delay("beta", Duration::from_millis(25));
+    env.server
+        .set_opendir_delay("gamma", Duration::from_millis(5));
+
+    let conc_ep = env.endpoint().with_max_concurrency(4);
+    let ScanResult::Full {
+        snapshot: conc_snap,
+        ..
+    } = conc_ep
+        .scan_with_options(None, &options)
+        .await
+        .expect("concurrent SFTP scan")
+    else {
+        panic!("expected Full scan");
+    };
+
+    assert_eq!(conc_snap.entries, serial_snap.entries);
+    assert_eq!(
+        conc_snap.pruned_excluded_dirs,
+        serial_snap.pruned_excluded_dirs
+    );
+    assert_eq!(conc_snap.issues, serial_snap.issues);
+    assert!(conc_snap.pruned_excluded_dirs.contains(&rel("excluded")));
+    assert!(!conc_snap.entries.contains_key(&rel("excluded/skip.txt")));
+    assert!(!conc_snap.entries.contains_key(&rel("denied/secret.txt")));
+    assert!(
+        !conc_snap
+            .entries
+            .contains_key(&rel("alpha/caf\u{00E9}.txt"))
+    );
+    assert!(
+        !conc_snap
+            .entries
+            .contains_key(&rel("gamma/r\u{00E9}sume.txt"))
+    );
+    assert!(conc_snap.entries.contains_key(&rel("beta/b.txt")));
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_concurrent_follow_symlinks_diamond_and_ancestor_cycle() {
+    use sumsync_storage::ScanResult;
+
+    let env = TestEnv::new(true).await;
+    let outside = TempDir::new("sftp-conc-follow-outside");
+    std::fs::write(outside.path().join("secret.txt"), b"outside").unwrap();
+
+    env.seed_local("shared/data.txt", b"shared-data");
+    env.seed_local("cycle/leaf.txt", b"leaf");
+    let shared_dir = env.root.join("shared");
+    let cycle_dir = env.root.join("cycle");
+
+    if !try_create_symlink(&shared_dir, &env.root.join("a_link_shared"))
+        || !try_create_symlink(&shared_dir, &env.root.join("b_link_shared"))
+        || !try_create_symlink(&cycle_dir, &cycle_dir.join("self_loop"))
+        || !try_create_symlink(outside.path(), &env.root.join("escape"))
+    {
+        env.server.shutdown();
+        return;
+    }
+
+    let serial_ep = env
+        .endpoint()
+        .with_symlink_policy(SymlinkPolicy::Follow)
+        .with_max_concurrency(1);
+    let ScanResult::Full {
+        snapshot: serial_snap,
+        ..
+    } = serial_ep.scan(None).await.expect("serial follow scan")
+    else {
+        panic!("expected Full scan");
+    };
+
+    let conc_ep = env
+        .endpoint()
+        .with_symlink_policy(SymlinkPolicy::Follow)
+        .with_max_concurrency(4);
+    let ScanResult::Full {
+        snapshot: conc_snap,
+        ..
+    } = conc_ep.scan(None).await.expect("concurrent follow scan")
+    else {
+        panic!("expected Full scan");
+    };
+
+    let serial_keys: Vec<_> = serial_snap.entries.keys().cloned().collect();
+    let conc_keys: Vec<_> = conc_snap.entries.keys().cloned().collect();
+    assert_eq!(conc_keys, serial_keys);
+    assert!(conc_snap.entries.contains_key(&rel("shared/data.txt")));
+    assert!(
+        conc_snap
+            .entries
+            .contains_key(&rel("a_link_shared/data.txt"))
+    );
+    assert!(
+        conc_snap
+            .entries
+            .contains_key(&rel("b_link_shared/data.txt"))
+    );
+    assert!(conc_snap.entries.contains_key(&rel("cycle/leaf.txt")));
+    assert_eq!(
+        conc_snap.entries.get(&rel("cycle/self_loop")).unwrap().kind,
+        EntryKind::Symlink,
+        "ancestor cycle must remain a raw symlink without recursing"
+    );
+    assert_eq!(
+        conc_snap.entries.get(&rel("escape")).unwrap().kind,
+        EntryKind::Symlink,
+        "escaping symlink must remain raw"
+    );
+    assert!(!conc_snap.entries.contains_key(&rel("escape/secret.txt")));
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_concurrent_vanished_subdir_fails_closed() {
+    let env = TestEnv::new(true).await;
+    for i in 0..4 {
+        env.seed_local(&format!("v{i}/f.txt"), b"ok");
+    }
+    env.server.add_vanished_dir("v2");
+
+    let ep = env.endpoint().with_max_concurrency(4);
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "vanished subdir under concurrent SFTP scan must fail closed with Transient (I10), got: {err:?}"
+    );
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_concurrent_cancellation_stops_promptly_without_poisoning_pool() {
+    use std::time::Duration;
+
+    let env = TestEnv::new(true).await;
+    for i in 0..6 {
+        env.seed_local(&format!("c{i}/f.txt"), b"ok");
+        env.server
+            .set_opendir_delay(format!("c{i}"), Duration::from_secs(30));
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let ep = env
+        .endpoint()
+        .with_max_concurrency(2)
+        .with_cancel_signal(cancel_rx);
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let err = tokio::time::timeout(Duration::from_secs(5), ep.scan(None))
+        .await
+        .expect("cancelled SFTP scan must abort promptly")
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(ref msg) if msg.contains("cancelled")),
+        "expected cancellation error, got: {err:?}"
+    );
+
+    // Subsequent `stat` on the SAME endpoint (which had in-flight sessions aborted during scan
+    // cancellation) must succeed cleanly without reusing a poisoned pooled session.
+    let entry = tokio::time::timeout(Duration::from_secs(5), ep.stat(&rel("c0/f.txt")))
+        .await
+        .expect("stat after cancelled scan must not hang")
+        .expect("stat after cancelled scan must succeed")
+        .expect("c0/f.txt exists");
+    assert_eq!(entry.size, 2);
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_concurrent_respects_uncancellable_cleanup_scope() {
+    use sumsync_storage::ScanResult;
+
+    let env = TestEnv::new(true).await;
+    for i in 0..4 {
+        env.seed_local(&format!("u{i}/f.txt"), b"ok");
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let _ = cancel_tx.send(true);
+    let ep = env
+        .endpoint()
+        .with_max_concurrency(4)
+        .with_cancel_signal(cancel_rx);
+
+    let ScanResult::Full { snapshot, .. } =
+        sumsync_storage::with_uncancellable_cleanup(ep.scan(None))
+            .await
+            .expect("concurrent SFTP scan inside cleanup scope must ignore cancel signal")
+    else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(snapshot.entries.len(), 8, "4 dirs + 4 files");
+
+    env.server.shutdown();
+}
+
+#[tokio::test]
+async fn scan_concurrent_follow_symlink_realpath_transport_drop_retries_instead_of_dropping_subtree()
+ {
+    use sumsync_storage::ScanResult;
+
+    let env = TestEnv::new(true).await;
+    env.seed_local("target_dir/important.txt", b"must-not-vanish");
+    let target_dir = env.root.join("target_dir");
+    if !try_create_symlink(&target_dir, &env.root.join("link_dir")) {
+        env.server.shutdown();
+        return;
+    }
+
+    env.server
+        .faults()
+        .arm_drop_realpath_suffix_once("link_dir");
+    let ep = env
+        .endpoint()
+        .with_symlink_policy(SymlinkPolicy::Follow)
+        .with_max_concurrency(2)
+        .with_retry_policy(sumsync_remote::common::RetryPolicy {
+            max_retries: 2,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::ZERO,
+            request_timeout: std::time::Duration::from_secs(5),
+            connect_timeout: std::time::Duration::from_secs(5),
+        });
+
+    let ScanResult::Full { snapshot, .. } = ep
+        .scan(None)
+        .await
+        .expect("transport drop on followed symlink REALPATH must retry and succeed")
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(
+        snapshot
+            .entries
+            .contains_key(&rel("link_dir/important.txt")),
+        "followed symlink subtree must not be silently omitted on transport drop (I2)"
+    );
+
+    env.server.shutdown();
+}
