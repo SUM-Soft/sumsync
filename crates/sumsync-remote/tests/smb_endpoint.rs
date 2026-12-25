@@ -1444,3 +1444,267 @@ async fn cleanup_temp_file_is_o1_without_list_dir_and_preserves_swap_case() {
     ));
     assert_eq!(backend.list_dir_calls(), 0);
 }
+
+#[tokio::test]
+async fn scan_fans_out_concurrently_bounded_by_max_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use sumsync_storage::ScanOptions;
+
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    for i in 0..6 {
+        backend.seed_file(&format!("d{i}/f{i}.txt"), b"ok".to_vec(), 1_700_000_000);
+    }
+    // Barrier of 3 proves `max_concurrency = 3` genuinely dispatches >= 3 `list_dir` calls
+    // concurrently (a serial scan would deadlock and time out).
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    backend.set_list_dir_barrier(["d0", "d1", "d2"], barrier);
+    backend.reset_rpc_counters();
+
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None)
+        .await
+        .with_max_concurrency(3);
+    let discovered = Arc::new(AtomicUsize::new(0));
+    let options = ScanOptions {
+        prune_rules: None,
+        discovered: Some(Arc::clone(&discovered)),
+    };
+
+    let ScanResult::Full { snapshot, .. } =
+        tokio::time::timeout(Duration::from_secs(5), ep.scan_with_options(None, &options))
+            .await
+            .expect("concurrent SMB scan must not deadlock on 3-way barrier")
+            .expect("scan succeeds")
+    else {
+        panic!("expected Full scan");
+    };
+
+    let peak = backend.peak_in_flight_list_dir();
+    assert_eq!(
+        peak, 3,
+        "expected peak_in_flight == 3 with 3-way barrier and max_concurrency = 3, got {peak}"
+    );
+    assert_eq!(snapshot.entries.len(), 12, "6 dirs + 6 files");
+    assert!(discovered.load(Ordering::Relaxed) >= 12);
+}
+
+#[tokio::test]
+async fn scan_concurrent_deterministic_ordering_issues_pruning_and_barriers() {
+    use std::time::Duration;
+    use sumsync_model::policy::FilterRules;
+    use sumsync_storage::ScanOptions;
+
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    backend.seed_file("alpha/a.txt", b"a".to_vec(), 1_700_000_000);
+    backend.seed_file("beta/b.txt", b"b".to_vec(), 1_700_000_000);
+    backend.seed_file("gamma/g.txt", b"g".to_vec(), 1_700_000_000);
+    backend.seed_file("denied/secret.txt", b"s".to_vec(), 1_700_000_000);
+    backend.seed_file("excluded/skip.txt", b"x".to_vec(), 1_700_000_000);
+    backend.deny_dir("denied");
+    // Seed NFC/NFD collisions in two separate sibling directories (**I6**).
+    backend.inject_raw_dir_entry(
+        "alpha",
+        sumsync_remote::smb_mock::SmbDirEntry {
+            name: "caf\u{00E9}.txt".to_owned(),
+            is_directory: false,
+            is_link: false,
+            size: 1,
+            mtime_ms: 1_700_000_000,
+        },
+    );
+    backend.inject_raw_dir_entry(
+        "alpha",
+        sumsync_remote::smb_mock::SmbDirEntry {
+            name: "cafe\u{0301}.txt".to_owned(),
+            is_directory: false,
+            is_link: false,
+            size: 2,
+            mtime_ms: 1_700_000_000,
+        },
+    );
+    backend.inject_raw_dir_entry(
+        "gamma",
+        sumsync_remote::smb_mock::SmbDirEntry {
+            name: "re\u{0301}sume.txt".to_owned(),
+            is_directory: false,
+            is_link: false,
+            size: 1,
+            mtime_ms: 1_700_000_000,
+        },
+    );
+    backend.inject_raw_dir_entry(
+        "gamma",
+        sumsync_remote::smb_mock::SmbDirEntry {
+            name: "r\u{00E9}sume.txt".to_owned(),
+            is_directory: false,
+            is_link: false,
+            size: 2,
+            mtime_ms: 1_700_000_000,
+        },
+    );
+
+    let rules = Arc::new(
+        FilterRules {
+            include_globs: Vec::new(),
+            exclude_globs: vec!["excluded/**".to_owned()],
+            min_size: None,
+            max_size: None,
+        }
+        .compile(None)
+        .expect("compile filter rules"),
+    );
+    let options = ScanOptions::pruned_by(rules);
+
+    // Serial baseline (`max_concurrency = 1`).
+    let serial_ep = make_endpoint(&backend, PROFILE, PASSWORD, None)
+        .await
+        .with_max_concurrency(1);
+    let ScanResult::Full {
+        snapshot: serial_snap,
+        ..
+    } = serial_ep
+        .scan_with_options(None, &options)
+        .await
+        .expect("serial scan")
+    else {
+        panic!("expected Full scan");
+    };
+
+    // Concurrent scan with staggered delays reversing completion order.
+    backend.set_list_dir_delay("alpha", Duration::from_millis(60));
+    backend.set_list_dir_delay("beta", Duration::from_millis(20));
+    backend.set_list_dir_delay("gamma", Duration::from_millis(5));
+    let concurrent_ep = make_endpoint(&backend, PROFILE, PASSWORD, None)
+        .await
+        .with_max_concurrency(4);
+    let ScanResult::Full {
+        snapshot: conc_snap,
+        ..
+    } = concurrent_ep
+        .scan_with_options(None, &options)
+        .await
+        .expect("concurrent scan")
+    else {
+        panic!("expected Full scan");
+    };
+
+    assert_eq!(conc_snap.entries, serial_snap.entries);
+    assert_eq!(
+        conc_snap.pruned_excluded_dirs,
+        serial_snap.pruned_excluded_dirs
+    );
+    assert_eq!(conc_snap.issues, serial_snap.issues);
+    assert!(
+        conc_snap.pruned_excluded_dirs.contains(&rel("excluded")),
+        "excluded dir must be recorded in pruned_excluded_dirs"
+    );
+    assert!(!conc_snap.entries.contains_key(&rel("excluded/skip.txt")));
+    assert!(!conc_snap.entries.contains_key(&rel("denied/secret.txt")));
+    assert!(
+        !conc_snap
+            .entries
+            .contains_key(&rel("alpha/caf\u{00E9}.txt")),
+        "colliding NFC sibling must be omitted (I6)"
+    );
+    assert!(
+        !conc_snap
+            .entries
+            .contains_key(&rel("gamma/r\u{00E9}sume.txt")),
+        "colliding NFC sibling must be omitted (I6)"
+    );
+    assert!(conc_snap.entries.contains_key(&rel("beta/b.txt")));
+}
+
+#[tokio::test]
+async fn scan_concurrent_vanished_subdir_fails_closed() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    for i in 0..4 {
+        backend.seed_file(&format!("s{i}/f.txt"), b"ok".to_vec(), 1_700_000_000);
+    }
+    backend.vanish_on_list_dir("s2");
+
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None)
+        .await
+        .with_max_concurrency(4);
+    let err = ep.scan(None).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "vanished subdir under concurrent scan must fail closed with Transient (I10), got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn scan_concurrent_cancellation_stops_promptly() {
+    use std::time::Duration;
+
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    for i in 0..6 {
+        backend.seed_file(&format!("c{i}/f.txt"), b"ok".to_vec(), 1_700_000_000);
+        backend.set_list_dir_delay(&format!("c{i}"), Duration::from_secs(30));
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None)
+        .await
+        .with_max_concurrency(2)
+        .with_cancel_signal(cancel_rx);
+    backend.reset_rpc_counters();
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let err = tokio::time::timeout(Duration::from_secs(3), ep.scan(None))
+        .await
+        .expect("cancelled SMB scan must abort promptly")
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Transient(ref msg) if msg.contains("cancelled")),
+        "expected cancellation error, got: {err:?}"
+    );
+    assert!(
+        backend.list_dir_calls() <= 3,
+        "cancellation must stop dispatching remaining queued dirs (root + <= 2 in flight), got {}",
+        backend.list_dir_calls()
+    );
+}
+
+#[tokio::test]
+async fn scan_concurrent_respects_uncancellable_cleanup_scope() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    for i in 0..4 {
+        backend.seed_file(&format!("u{i}/f.txt"), b"ok".to_vec(), 1_700_000_000);
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let _ = cancel_tx.send(true);
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None)
+        .await
+        .with_max_concurrency(4)
+        .with_cancel_signal(cancel_rx);
+
+    let ScanResult::Full { snapshot, .. } =
+        sumsync_storage::with_uncancellable_cleanup(ep.scan(None))
+            .await
+            .expect("concurrent SMB scan inside cleanup scope must ignore cancel signal")
+    else {
+        panic!("expected Full scan");
+    };
+    assert_eq!(snapshot.entries.len(), 8, "4 dirs + 4 files");
+}

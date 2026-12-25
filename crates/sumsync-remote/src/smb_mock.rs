@@ -101,6 +101,16 @@ struct Inner {
     transient_connect_failures: usize,
     /// Remaining simulated transient disconnect errors on idempotent ops before succeeding.
     transient_disconnect_ops: usize,
+    /// Current number of concurrent `list_dir` calls in flight.
+    in_flight_list_dir: usize,
+    /// Peak concurrent `list_dir` calls observed since last reset.
+    peak_in_flight_list_dir: usize,
+    /// Optional per-directory delay applied inside `list_dir` (for deterministic ordering /
+    /// cancellation tests).
+    list_dir_delays: HashMap<String, std::time::Duration>,
+    /// Optional barrier waited on by matching directories inside `list_dir` (deterministic
+    /// concurrency proof without timer flakiness).
+    list_dir_barrier: Option<(HashSet<String>, Arc<tokio::sync::Barrier>)>,
 }
 
 impl Inner {
@@ -190,6 +200,10 @@ impl MockSmbBackend {
                 connect_calls: 0,
                 transient_connect_failures: 0,
                 transient_disconnect_ops: 0,
+                in_flight_list_dir: 0,
+                peak_in_flight_list_dir: 0,
+                list_dir_delays: HashMap::new(),
+                list_dir_barrier: None,
             })),
         }
     }
@@ -369,6 +383,33 @@ impl MockSmbBackend {
         inner.stat_calls = 0;
         inner.list_dir_calls = 0;
         inner.rename_calls = 0;
+        inner.peak_in_flight_list_dir = 0;
+    }
+
+    /// Returns the peak number of concurrent `list_dir` calls observed since last reset.
+    #[must_use]
+    pub fn peak_in_flight_list_dir(&self) -> usize {
+        self.lock().peak_in_flight_list_dir
+    }
+
+    /// Sets an artificial async delay for `list_dir(dir_path)` (normalized share-relative path).
+    pub fn set_list_dir_delay(&self, dir_path: &str, delay: std::time::Duration) {
+        let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
+        self.lock().list_dir_delays.insert(cleaned, delay);
+    }
+
+    /// Configures a barrier waited on by `list_dir` for every path in `dirs`, proving concurrent
+    /// dispatch deterministically without relying on timer slack.
+    pub fn set_list_dir_barrier<I, S>(&self, dirs: I, barrier: Arc<tokio::sync::Barrier>)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let set = dirs
+            .into_iter()
+            .map(|d| d.as_ref().trim_matches(['/', '\\']).replace('\\', "/"))
+            .collect();
+        self.lock().list_dir_barrier = Some((set, barrier));
     }
 
     /// Returns the count of factory `connect()` calls observed.
@@ -537,9 +578,51 @@ impl SmbSessionOps for MockSmbBackend {
         }))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn list_dir(&self, dir_path: &str) -> Result<Option<Vec<SmbDirEntry>>, StorageError> {
+        struct InFlightGuard {
+            inner: Arc<Mutex<Inner>>,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.in_flight_list_dir = inner.in_flight_list_dir.saturating_sub(1);
+            }
+        }
+
+        let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
+        let (delay, barrier) = {
+            let mut inner = self.lock();
+            inner.list_dir_calls += 1;
+            inner.in_flight_list_dir += 1;
+            if inner.in_flight_list_dir > inner.peak_in_flight_list_dir {
+                inner.peak_in_flight_list_dir = inner.in_flight_list_dir;
+            }
+            let delay = inner.list_dir_delays.get(&cleaned).copied();
+            let barrier = inner.list_dir_barrier.as_ref().and_then(|(dirs, b)| {
+                if dirs.contains(&cleaned) {
+                    Some(Arc::clone(b))
+                } else {
+                    None
+                }
+            });
+            (delay, barrier)
+        };
+        let _in_flight = InFlightGuard {
+            inner: Arc::clone(&self.inner),
+        };
+
+        if let Some(b) = barrier {
+            b.wait().await;
+        }
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+
         let mut inner = self.lock();
-        inner.list_dir_calls += 1;
         if !inner.config.share_available {
             return Err(StorageError::RootUnavailable(
                 "share unavailable".to_owned(),
@@ -551,7 +634,6 @@ impl SmbSessionOps for MockSmbBackend {
                 "simulated transient SMB disconnect during list_dir".to_owned(),
             ));
         }
-        let cleaned = dir_path.trim_matches(['/', '\\']).replace('\\', "/");
         if inner.config.disconnect_on_list_dir.contains(&cleaned) {
             return Err(StorageError::RootUnavailable(format!(
                 "STATUS_NETWORK_NAME_DELETED listing '{cleaned}'"

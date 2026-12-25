@@ -6,7 +6,7 @@
 //! reads, atomic/non-atomic writes (**I4**, **I12**), conditional moves/deletes, temp hygiene,
 //! and bounded retry backoff on `TargetLocked` sharing violations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,13 +19,17 @@ use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanOptions, ScanResult,
     StorageEndpoint, StorageError, WriteReceipt, is_matching_temp_file,
 };
+use tokio::task::JoinSet;
 
 use super::client::{SmbMeta, SmbSessionOps};
 use super::{
     SmbEndpoint, is_atomic_replace_rejected, join_share_paths, validate_smb_segment,
     verify_expected_state, write_state,
 };
-use crate::common::{is_system_scan_entry, normalize_sibling_names, probe_case_sensitivity};
+use crate::common::{
+    is_cancel_active, is_system_scan_entry, normalize_sibling_names, probe_case_sensitivity,
+    sort_scan_issues, wait_for_cancel_watch,
+};
 
 const ATOMIC_PROBE_SRC_SUFFIX: &str = "atomprobe-src";
 const ATOMIC_PROBE_DST_SUFFIX: &str = "atomprobe-dst";
@@ -317,167 +321,278 @@ impl StorageEndpoint for SmbEndpoint {
             verify_root_reachable(&session, &self.config.share, &root).await?;
 
             let prune_rules = options.prune_rules.clone();
+            let discovered = options.discovered.clone();
             let case_mode = self.capabilities_snapshot().case_folding;
+            let max_concurrency = self.max_concurrency.max(1);
+            // Capture the caller's task-local cleanup scope before spawning: `tokio::task_local!`
+            // does NOT cross `JoinSet::spawn`.
+            let in_cleanup = sumsync_storage::is_in_cleanup_scope();
+            let cancel = if in_cleanup {
+                None
+            } else {
+                self.cancel.clone()
+            };
             self.clear_raw_rel();
             self.case_cache.reset_for_mode(case_mode);
 
-            let mut snapshot = EndpointSnapshot::default();
-            let mut stack: Vec<(Option<RelPath>, String)> = vec![(None, root)];
+            if !in_cleanup && is_cancel_active(cancel.as_ref()) {
+                return Err(StorageError::Transient("SMB scan cancelled".to_owned()));
+            }
 
-            while let Some((rel_dir, remote_dir)) = stack.pop() {
-                let dir_epoch = self
-                    .case_cache
-                    .current_epoch_for(rel_dir.as_ref(), case_mode);
-                let dir_entries = match session.list_dir_counted(&remote_dir, options).await {
-                    Ok(Some(entries)) => entries,
-                    Ok(None) => {
-                        // Fail closed if a previously-observed subdirectory vanished mid-scan
-                        // (**I10**); missing root fails closed (**I8**).
-                        if let Some(rel) = rel_dir {
-                            return Err(StorageError::Transient(format!(
-                                "subdirectory '{rel}' vanished during scan; aborting to prevent false deletions (I10)"
+            // List root first so missing/denied/unreachable root fails immediately (**I8**)
+            // without spawning subdirectory tasks.
+            let root_epoch = self.case_cache.current_epoch_for(None, case_mode);
+            let root_res = if in_cleanup {
+                session.list_dir_counted(&root, options).await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancel_watch(cancel.as_ref()) => {
+                        Err(StorageError::Transient("SMB scan cancelled in flight".to_owned()))
+                    }
+                    out = session.list_dir_counted(&root, options) => out,
+                }
+            };
+
+            let mut snapshot = EndpointSnapshot::default();
+            let mut queue: VecDeque<(Option<RelPath>, String)> = VecDeque::new();
+            let mut join_set: JoinSet<(
+                Option<RelPath>,
+                String,
+                crate::case_cache::CacheEpoch,
+                Result<Option<Vec<super::client::SmbDirEntry>>, StorageError>,
+            )> = JoinSet::new();
+            let mut pending_results: VecDeque<(
+                Option<RelPath>,
+                String,
+                crate::case_cache::CacheEpoch,
+                Result<Option<Vec<super::client::SmbDirEntry>>, StorageError>,
+            )> = VecDeque::new();
+            pending_results.push_back((None, root, root_epoch, root_res));
+
+            loop {
+                while let Some((rel_dir, remote_dir, dir_epoch, list_res)) =
+                    pending_results.pop_front()
+                {
+                    let dir_entries = match list_res {
+                        Ok(Some(entries)) => entries,
+                        Ok(None) => {
+                            // Fail closed if a previously-observed subdirectory vanished mid-scan
+                            // (**I10**); missing root fails closed (**I8**).
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            if let Some(rel) = rel_dir {
+                                return Err(StorageError::Transient(format!(
+                                    "subdirectory '{rel}' vanished during scan; aborting to prevent false deletions (I10)"
+                                )));
+                            }
+                            return Err(StorageError::RootUnavailable(format!(
+                                "SMB root '//{}/{}' does not exist",
+                                self.config.share, remote_dir
                             )));
                         }
-                        return Err(StorageError::RootUnavailable(format!(
-                            "SMB root '//{}/{}' does not exist",
-                            self.config.share, remote_dir
-                        )));
-                    }
-                    Err(StorageError::PermissionDenied(msg)) => {
-                        // **I10** unreadable subdirectory barrier; unreadable root fails closed (**I8**).
-                        if let Some(rel) = rel_dir {
-                            snapshot.issues.push(ScanIssue::PermissionDenied {
-                                path: rel,
-                                is_directory: true,
-                                message: msg,
+                        Err(StorageError::PermissionDenied(msg)) => {
+                            // **I10** unreadable subdirectory barrier; unreadable root fails closed (**I8**).
+                            if let Some(rel) = rel_dir {
+                                snapshot.issues.push(ScanIssue::PermissionDenied {
+                                    path: rel,
+                                    is_directory: true,
+                                    message: msg,
+                                });
+                                continue;
+                            }
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            return Err(StorageError::PermissionDenied(msg));
+                        }
+                        // Always propagate `RootUnavailable` (mid-scan share disconnect) and all other
+                        // errors — NEVER swallow them into a truncated snapshot (**I2**/**I8**).
+                        Err(err) => {
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            return Err(err);
+                        }
+                    };
+
+                    let mut by_raw: BTreeMap<String, SmbMeta> = BTreeMap::new();
+                    let mut raw_names: Vec<String> = Vec::with_capacity(dir_entries.len());
+                    for entry in dir_entries {
+                        // Reject malicious/invalid SMB entry names (`\`, `/`, `\0`, `.`, `..`) BEFORE
+                        // NFC normalization (`RelPath` allows `\` on POSIX, so `..\escape` would slip
+                        // through `normalize_sibling_names` alone).
+                        if let Err(err) = validate_smb_segment(&entry.name) {
+                            let raw_path = match &rel_dir {
+                                Some(parent) => format!("{}/{}", parent.as_str(), entry.name),
+                                None => entry.name,
+                            };
+                            snapshot.issues.push(ScanIssue::InvalidLocalPath {
+                                raw_path,
+                                reason: err.to_string(),
                             });
                             continue;
                         }
-                        return Err(StorageError::PermissionDenied(msg));
+                        raw_names.push(entry.name.clone());
+                        by_raw.insert(
+                            entry.name,
+                            SmbMeta {
+                                is_directory: entry.is_directory,
+                                is_link: entry.is_link,
+                                size: entry.size,
+                                mtime_ms: entry.mtime_ms,
+                            },
+                        );
                     }
-                    // Always propagate `RootUnavailable` (mid-scan share disconnect) and all other
-                    // errors — NEVER swallow them into a truncated snapshot (**I2**/**I8**).
-                    Err(err) => return Err(err),
-                };
 
-                let mut by_raw: BTreeMap<String, SmbMeta> = BTreeMap::new();
-                let mut raw_names: Vec<String> = Vec::with_capacity(dir_entries.len());
-                for entry in dir_entries {
-                    // Reject malicious/invalid SMB entry names (`\`, `/`, `\0`, `.`, `..`) BEFORE
-                    // NFC normalization (`RelPath` allows `\` on POSIX, so `..\escape` would slip
-                    // through `normalize_sibling_names` alone).
-                    if let Err(err) = validate_smb_segment(&entry.name) {
-                        let raw_path = match &rel_dir {
-                            Some(parent) => format!("{}/{}", parent.as_str(), entry.name),
-                            None => entry.name,
-                        };
-                        snapshot.issues.push(ScanIssue::InvalidLocalPath {
-                            raw_path,
-                            reason: err.to_string(),
-                        });
-                        continue;
-                    }
-                    raw_names.push(entry.name.clone());
-                    by_raw.insert(
-                        entry.name,
-                        SmbMeta {
-                            is_directory: entry.is_directory,
-                            is_link: entry.is_link,
-                            size: entry.size,
-                            mtime_ms: entry.mtime_ms,
-                        },
+                    let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
+                    // Populate `DirCaseCache` from the COMPLETE valid raw listing (including
+                    // NFC-colliding siblings, symlinks, and system artifacts) so subsequent
+                    // uploads into this directory incur zero extra `list_dir` RPCs (**I6**).
+                    self.case_cache.populate_dir_if_fresh(
+                        rel_dir.as_ref(),
+                        raw_names.iter().map(String::as_str),
+                        dir_epoch,
+                        case_mode,
                     );
-                }
-
-                let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
-                // Populate `DirCaseCache` from the COMPLETE valid raw listing (including
-                // NFC-colliding siblings, symlinks, and system artifacts) so subsequent
-                // uploads into this directory incur zero extra `list_dir` RPCs (**I6**).
-                self.case_cache.populate_dir_if_fresh(
-                    rel_dir.as_ref(),
-                    raw_names.iter().map(String::as_str),
-                    dir_epoch,
-                    case_mode,
-                );
-                for mut issue in normalization.issues {
-                    if let Some(parent) = &rel_dir {
-                        match &mut issue {
-                            ScanIssue::NormalizationCollision {
-                                normalized_path, ..
-                            } => {
-                                *normalized_path = parent.join_path(normalized_path);
+                    for mut issue in normalization.issues {
+                        if let Some(parent) = &rel_dir {
+                            match &mut issue {
+                                ScanIssue::NormalizationCollision {
+                                    normalized_path, ..
+                                } => {
+                                    *normalized_path = parent.join_path(normalized_path);
+                                }
+                                ScanIssue::InvalidLocalPath { raw_path, .. } => {
+                                    *raw_path = format!("{}/{}", parent.as_str(), raw_path);
+                                }
+                                ScanIssue::PermissionDenied { .. } => {}
                             }
-                            ScanIssue::InvalidLocalPath { raw_path, .. } => {
-                                *raw_path = format!("{}/{}", parent.as_str(), raw_path);
-                            }
-                            ScanIssue::PermissionDenied { .. } => {}
                         }
-                    }
-                    snapshot.issues.push(issue);
-                }
-
-                let parent_raw_rel = match &rel_dir {
-                    Some(rd) => self
-                        .raw_rel_override(rd)
-                        .unwrap_or_else(|| rd.as_str().to_owned()),
-                    None => String::new(),
-                };
-
-                let mut children_to_recurse: Vec<(RelPath, String)> = Vec::new();
-                for (seg_rel, raw_name) in &normalization.unique {
-                    let child_rel = match &rel_dir {
-                        Some(parent) => parent.join_path(seg_rel),
-                        None => seg_rel.clone(),
-                    };
-
-                    let system_excluded = prune_rules
-                        .as_ref()
-                        .is_some_and(|rules| rules.is_system_excluded(&child_rel))
-                        || is_system_scan_entry(child_rel.file_name(), &self.version_folder);
-                    if system_excluded {
-                        continue;
+                        snapshot.issues.push(issue);
                     }
 
-                    let Some(meta) = by_raw.get(raw_name) else {
-                        continue;
+                    let parent_raw_rel = match &rel_dir {
+                        Some(rd) => self
+                            .raw_rel_override(rd)
+                            .unwrap_or_else(|| rd.as_str().to_owned()),
+                        None => String::new(),
                     };
 
-                    // SMB2/3 does not support symlinks (`supports_symlinks = false`): never follow links.
-                    if meta.is_link {
-                        continue;
-                    }
+                    for (seg_rel, raw_name) in &normalization.unique {
+                        let child_rel = match &rel_dir {
+                            Some(parent) => parent.join_path(seg_rel),
+                            None => seg_rel.clone(),
+                        };
 
-                    let child_raw_rel = if parent_raw_rel.is_empty() {
-                        raw_name.clone()
-                    } else {
-                        format!("{parent_raw_rel}/{raw_name}")
-                    };
-                    self.record_raw_rel(&child_rel, &child_raw_rel);
+                        let system_excluded = prune_rules
+                            .as_ref()
+                            .is_some_and(|rules| rules.is_system_excluded(&child_rel))
+                            || is_system_scan_entry(child_rel.file_name(), &self.version_folder);
+                        if system_excluded {
+                            continue;
+                        }
 
-                    let entry = entry_from_meta(child_rel.clone(), meta);
-                    snapshot.entries.insert(child_rel.clone(), entry);
+                        let Some(meta) = by_raw.get(raw_name) else {
+                            continue;
+                        };
 
-                    if meta.is_directory {
-                        if let Some(rules) = prune_rules.as_ref() {
-                            match rules.classify_directory_prune(&child_rel) {
-                                DirectoryPruneDecision::Traverse => {}
-                                DirectoryPruneDecision::PruneSystemExcluded => continue,
-                                DirectoryPruneDecision::PruneUserExcluded => {
-                                    snapshot.pruned_excluded_dirs.insert(child_rel);
-                                    continue;
+                        // SMB2/3 does not support symlinks (`supports_symlinks = false`): never follow links.
+                        if meta.is_link {
+                            continue;
+                        }
+
+                        let child_raw_rel = if parent_raw_rel.is_empty() {
+                            raw_name.clone()
+                        } else {
+                            format!("{parent_raw_rel}/{raw_name}")
+                        };
+                        self.record_raw_rel(&child_rel, &child_raw_rel);
+
+                        let entry = entry_from_meta(child_rel.clone(), meta);
+                        snapshot.entries.insert(child_rel.clone(), entry);
+
+                        if meta.is_directory {
+                            if let Some(rules) = prune_rules.as_ref() {
+                                match rules.classify_directory_prune(&child_rel) {
+                                    DirectoryPruneDecision::Traverse => {}
+                                    DirectoryPruneDecision::PruneSystemExcluded => continue,
+                                    DirectoryPruneDecision::PruneUserExcluded => {
+                                        snapshot.pruned_excluded_dirs.insert(child_rel);
+                                        continue;
+                                    }
                                 }
                             }
+                            let child_remote =
+                                join_share_paths(&[remote_dir.as_str(), raw_name.as_str()]);
+                            queue.push_back((Some(child_rel), child_remote));
                         }
-                        let child_remote =
-                            join_share_paths(&[remote_dir.as_str(), raw_name.as_str()]);
-                        children_to_recurse.push((child_rel, child_remote));
                     }
                 }
 
-                for child in children_to_recurse.into_iter().rev() {
-                    stack.push((Some(child.0), child.1));
+                // Fill in-flight `list_dir_counted` fan-out up to `max_concurrency`.
+                while join_set.len() < max_concurrency
+                    && let Some((child_rel, child_remote)) = queue.pop_front()
+                {
+                    if !in_cleanup && is_cancel_active(cancel.as_ref()) {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(StorageError::Transient("SMB scan cancelled".to_owned()));
+                    }
+                    let sess = Arc::clone(&session);
+                    let case_cache = Arc::clone(&self.case_cache);
+                    let task_options = ScanOptions {
+                        prune_rules: None,
+                        discovered: discovered.clone(),
+                    };
+                    let task_cancel = cancel.clone();
+                    join_set.spawn(async move {
+                        let dir_epoch =
+                            case_cache.current_epoch_for(child_rel.as_ref(), case_mode);
+                        let res = if task_cancel.is_none() {
+                            sess.list_dir_counted(&child_remote, &task_options).await
+                        } else {
+                            tokio::select! {
+                                biased;
+                                () = wait_for_cancel_watch(task_cancel.as_ref()) => {
+                                    Err(StorageError::Transient("SMB scan cancelled in flight".to_owned()))
+                                }
+                                out = sess.list_dir_counted(&child_remote, &task_options) => out,
+                            }
+                        };
+                        (child_rel, child_remote, dir_epoch, res)
+                    });
+                }
+
+                if join_set.is_empty() {
+                    break;
+                }
+
+                let joined = if in_cleanup {
+                    join_set.join_next().await
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_cancel_watch(cancel.as_ref()) => {
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            return Err(StorageError::Transient("SMB scan cancelled in flight".to_owned()));
+                        }
+                        res = join_set.join_next() => res,
+                    }
+                };
+                match joined {
+                    Some(Ok(item)) => pending_results.push_back(item),
+                    Some(Err(err)) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(StorageError::Transient(format!(
+                            "SMB concurrent list_dir task failed: {err}"
+                        )));
+                    }
+                    None => break,
                 }
             }
+
+            sort_scan_issues(&mut snapshot.issues);
 
             Ok(ScanResult::Full {
                 snapshot,

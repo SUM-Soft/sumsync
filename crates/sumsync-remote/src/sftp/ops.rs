@@ -5,18 +5,20 @@
 //! reserved-temp skipping, `SymlinkPolicy`), streaming reads, streaming atomic / non-atomic
 //! writes (**I4**, **I12**), conditional mutations, temp hygiene, and on-demand hashing.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode};
 use sumsync_model::{
-    CaseFoldingMode, ContentHash, DirectoryPruneDecision, EndpointSnapshot, EntryKind,
-    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy,
-    VerifyPolicy,
+    CaseFoldingMode, CompiledFilterRules, ContentHash, DirectoryPruneDecision, EndpointSnapshot,
+    EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue,
+    SymlinkPolicy, VerifyPolicy,
 };
 use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ResumeContext, ScanOptions,
@@ -24,12 +26,18 @@ use sumsync_storage::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
-use super::connect::{POSIX_RENAME_EXTENSION, SessionGuard, map_sftp_error};
+use super::connect::{POSIX_RENAME_EXTENSION, SessionGuard, SftpPool, map_sftp_error};
 use super::{
-    SftpEndpoint, entry_from_attrs, validate_host_segment, verify_expected_state, write_state,
+    SftpEndpoint, entry_from_attrs, join_server_paths, validate_host_segment,
+    verify_expected_state, write_state,
 };
-use crate::common::{is_system_scan_entry, normalize_sibling_names, probe_case_sensitivity};
+use crate::case_cache::{CacheEpoch, DirCaseCache};
+use crate::common::{
+    RetryPolicy, is_cancel_active, is_system_scan_entry, normalize_sibling_names,
+    probe_case_sensitivity, sleep_backoff_cancellable, sort_scan_issues, wait_for_cancel_watch,
+};
 
 /// Streaming chunk size for uploads and downloads (bounded memory `<= 10 MiB` per worker;
 /// matches `LocalEndpoint`).
@@ -226,10 +234,12 @@ async fn lstat_entry(
     {
         Ok(attr_packet) => {
             let mut entry = entry_from_attrs(rel.clone(), &attr_packet.attrs);
-            if entry.kind == EntryKind::Symlink
-                && let Ok(target) = read_link(guard, remote).await
-            {
-                entry.symlink_target = Some(target);
+            if entry.kind == EntryKind::Symlink {
+                match read_link(guard, remote).await {
+                    Ok(target) => entry.symlink_target = Some(target),
+                    Err(err) if guard.is_broken() => return Err(err),
+                    Err(_) => {}
+                }
             }
             Ok(Some(entry))
         }
@@ -357,17 +367,504 @@ async fn case_collision_exists(
 // StorageEndpoint implementation
 // ============================================================================
 
-/// One iterative DFS frame of [`SftpEndpoint::scan_with_options`] under `SymlinkPolicy::Follow`:
-/// `Dir` expands a directory (carrying its canonical path for the ancestor stack); `Close`
-/// retires a frame's canonical path from the active ancestor stack once its whole subtree has
-/// been scanned (issue #108).
-enum ScanFrame {
-    Dir {
-        rel: Option<RelPath>,
-        opendir: String,
-        canonical: Option<String>,
+/// Immutable parent-linked ancestor canonical-path chain carried by each queued directory
+/// during concurrent [`SftpEndpoint::scan_with_options`] under `SymlinkPolicy::Follow`
+/// (issue #108, **I2**).
+///
+/// O(1) to extend when queuing a child directory, `Send + Sync`, and avoids the false-skip bug
+/// of a global `visited` set (a directory reached via two non-ancestor paths such as a sibling
+/// symlink `a_link -> z_real` and `z_real` is scanned under both, while any true ancestor cycle
+/// terminates cleanly).
+#[derive(Clone, Default)]
+struct AncestorChain {
+    head: Option<Arc<AncestorNode>>,
+}
+
+struct AncestorNode {
+    canonical: String,
+    parent: Option<Arc<AncestorNode>>,
+}
+
+impl AncestorChain {
+    fn push(&self, canonical: String) -> Self {
+        Self {
+            head: Some(Arc::new(AncestorNode {
+                canonical,
+                parent: self.head.clone(),
+            })),
+        }
+    }
+
+    fn contains(&self, canonical: &str) -> bool {
+        let mut cursor = self.head.as_deref();
+        while let Some(node) = cursor {
+            if node.canonical == canonical {
+                return true;
+            }
+            cursor = node.parent.as_deref();
+        }
+        false
+    }
+}
+
+/// One queued directory task for concurrent [`SftpEndpoint::scan_with_options`].
+struct PendingSftpDir {
+    rel_dir: Option<RelPath>,
+    opendir_path: String,
+    parent_raw_rel: String,
+    ancestors: AncestorChain,
+}
+
+/// Per-directory scan output merged deterministically on the coordinator task.
+enum DirScanOutcome {
+    Listed {
+        rel_dir: Option<RelPath>,
+        dir_epoch: CacheEpoch,
+        raw_names: Vec<String>,
+        issues: Vec<ScanIssue>,
+        raw_rels: Vec<(RelPath, String)>,
+        entries: Vec<(RelPath, FileEntry)>,
+        pruned_dirs: Vec<RelPath>,
+        children: Vec<PendingSftpDir>,
     },
-    Close(String),
+    DeniedSubdir {
+        rel_dir: RelPath,
+        message: String,
+    },
+}
+
+/// Shared cloneable context passed into concurrent SFTP directory-scan worker tasks.
+#[derive(Clone)]
+struct SftpScanCtx {
+    pool: SftpPool,
+    case_cache: Arc<DirCaseCache>,
+    version_folder: Arc<str>,
+    symlink_policy: SymlinkPolicy,
+    follow: bool,
+    canonical_root: Arc<str>,
+    base_path: Option<Arc<str>>,
+    root_path: Option<RelPath>,
+    prune_rules: Option<Arc<CompiledFilterRules>>,
+    discovered: Option<Arc<AtomicUsize>>,
+    case_mode: CaseFoldingMode,
+    retry_policy: RetryPolicy,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl SftpScanCtx {
+    fn from_endpoint(
+        endpoint: &SftpEndpoint,
+        options: &ScanOptions,
+        canonical_root: String,
+        case_mode: CaseFoldingMode,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
+        Self {
+            pool: endpoint.pool.clone(),
+            case_cache: Arc::clone(&endpoint.case_cache),
+            version_folder: Arc::from(endpoint.version_folder.as_str()),
+            symlink_policy: endpoint.symlink_policy,
+            follow: endpoint.symlink_policy == SymlinkPolicy::Follow,
+            canonical_root: Arc::from(canonical_root),
+            base_path: endpoint.base_path.as_deref().map(Arc::from),
+            root_path: endpoint.root_path.clone(),
+            prune_rules: options.prune_rules.clone(),
+            discovered: options.discovered.clone(),
+            case_mode,
+            retry_policy: endpoint.retry_policy.clone(),
+            cancel,
+        }
+    }
+
+    fn remote_path_from_raw(&self, raw_rel: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(ref base) = self.base_path {
+            parts.push(base.as_ref());
+        }
+        if let Some(ref root) = self.root_path {
+            for seg in root.segments() {
+                parts.push(seg);
+            }
+        }
+        if !raw_rel.is_empty() {
+            parts.push(raw_rel);
+        }
+        join_server_paths(&parts)
+    }
+
+    fn record_discovered(&self, count: usize) {
+        if let Some(ref counter) = self.discovered {
+            counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        is_cancel_active(self.cancel.as_ref())
+    }
+}
+
+/// Scans one directory on `guard` (with bounded retry when `guard` breaks with a transport
+/// `Transient` error), returning `(outcome, optional_healthy_guard)` so the coordinator can
+/// bounce warm sessions directly across `JoinSet` tasks without extra `realpath(".")` probes.
+async fn scan_one_sftp_dir_with_retry(
+    ctx: SftpScanCtx,
+    task: PendingSftpDir,
+    mut initial_guard: Option<SessionGuard>,
+) -> (Result<DirScanOutcome, StorageError>, Option<SessionGuard>) {
+    let mut attempt = 0_u32;
+    loop {
+        if ctx.is_cancelled() {
+            return (
+                Err(StorageError::Transient("SFTP scan cancelled".to_owned())),
+                initial_guard,
+            );
+        }
+        let mut guard = match initial_guard.take() {
+            Some(g) => g,
+            None => match ctx.pool.acquire().await {
+                Ok(g) => g,
+                Err(err) => {
+                    let retryable = matches!(err, StorageError::Transient(ref msg) if !msg.contains("timed out after"));
+                    if !retryable
+                        || ctx.is_cancelled()
+                        || !ctx.retry_policy.should_retry(attempt, true)
+                    {
+                        return (Err(err), None);
+                    }
+                    let delay = ctx.retry_policy.jittered_delay(attempt, None);
+                    attempt = attempt.saturating_add(1);
+                    if sleep_backoff_cancellable(delay, ctx.cancel.as_ref()).await {
+                        return (
+                            Err(StorageError::Transient(
+                                "SFTP scan cancelled during reconnect backoff".to_owned(),
+                            )),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+            },
+        };
+
+        let res = scan_one_sftp_dir_on_guard(&ctx, &mut guard, &task).await;
+        let broken = guard.is_broken();
+        match res {
+            Ok(outcome) => {
+                let healthy = (!broken).then_some(guard);
+                return (Ok(outcome), healthy);
+            }
+            Err(err) => {
+                if !broken
+                    || !matches!(err, StorageError::Transient(_))
+                    || ctx.is_cancelled()
+                    || !ctx.retry_policy.should_retry(attempt, true)
+                {
+                    let healthy = (!broken).then_some(guard);
+                    return (Err(err), healthy);
+                }
+                // Drop broken guard immediately so it closes off-thread instead of returning to idle.
+                drop(guard);
+                let delay = ctx.retry_policy.jittered_delay(attempt, None);
+                attempt = attempt.saturating_add(1);
+                if sleep_backoff_cancellable(delay, ctx.cancel.as_ref()).await {
+                    return (
+                        Err(StorageError::Transient(
+                            "SFTP scan cancelled during reconnect backoff".to_owned(),
+                        )),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn scan_one_sftp_dir_on_guard(
+    ctx: &SftpScanCtx,
+    guard: &mut SessionGuard,
+    task: &PendingSftpDir,
+) -> Result<DirScanOutcome, StorageError> {
+    let dir_epoch = ctx
+        .case_cache
+        .current_epoch_for(task.rel_dir.as_ref(), ctx.case_mode);
+    let opendir_path = task.opendir_path.clone();
+    let dir = match guard.call_raw(|s| Box::pin(s.opendir(opendir_path))).await {
+        Ok(dir) => dir,
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied => {
+            // **I10** unreadable SUBDIRECTORY barrier: emit the issue and continue siblings.
+            // An unreadable ROOT fails closed (**I8**) — never an empty snapshot.
+            if let Some(rel) = &task.rel_dir {
+                return Ok(DirScanOutcome::DeniedSubdir {
+                    rel_dir: rel.clone(),
+                    message: status.error_message,
+                });
+            }
+            return Err(StorageError::PermissionDenied(status.error_message));
+        }
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            // Fail closed if a previously-observed subdirectory vanished mid-scan (**I10**),
+            // or if the root itself disappeared (**I8**).
+            if let Some(rel) = &task.rel_dir {
+                return Err(StorageError::Transient(format!(
+                    "subdirectory '{rel}' vanished during scan; aborting to prevent false deletions (I10): {}",
+                    status.error_message
+                )));
+            }
+            return Err(StorageError::RootUnavailable(format!(
+                "SFTP root '{}' does not exist",
+                task.opendir_path
+            )));
+        }
+        Err(err) => {
+            // Transport/protocol errors abort the scan (fail closed) on the root or any
+            // subdirectory — only `PermissionDenied` barriers a subtree (**I10**).
+            return Err(map_sftp_error(&err));
+        }
+    };
+
+    let handle = dir.handle;
+    let mut raw_names: Vec<String> = Vec::new();
+    let mut readdir_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut collect_err = None;
+    let mut root_denied = None;
+    let mut dir_denied_msg = None;
+    loop {
+        if ctx.is_cancelled() {
+            close_if_healthy(guard, handle).await;
+            return Err(StorageError::Transient("SFTP scan cancelled".to_owned()));
+        }
+        match guard
+            .call_raw(|s| Box::pin(s.readdir(handle.clone())))
+            .await
+        {
+            Ok(packet) => {
+                if packet.files.is_empty() {
+                    break;
+                }
+                let listed_before = raw_names.len();
+                for file in packet.files {
+                    if file.filename != "." && file.filename != ".." {
+                        if file.attrs.file_type().is_dir() {
+                            readdir_dirs.insert(file.filename.clone());
+                        }
+                        raw_names.push(file.filename);
+                    }
+                }
+                ctx.record_discovered(raw_names.len() - listed_before);
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                break;
+            }
+            Err(SftpError::Status(status))
+                if status.status_code == StatusCode::PermissionDenied =>
+            {
+                if task.rel_dir.is_some() {
+                    dir_denied_msg = Some(status.error_message);
+                    break;
+                }
+                // Root readdir denied => close handle first, then fail closed (**I8**).
+                root_denied = Some(StorageError::PermissionDenied(status.error_message));
+                break;
+            }
+            Err(err) => {
+                collect_err = Some(map_sftp_error(&err));
+                break;
+            }
+        }
+    }
+    close_if_healthy(guard, handle).await;
+    if let Some(err) = root_denied {
+        return Err(err);
+    }
+    if let Some(err) = collect_err {
+        return Err(err);
+    }
+    if let Some(message) = dir_denied_msg
+        && let Some(rel) = &task.rel_dir
+    {
+        // Never process partial `raw_names` from a denied directory (**I10**).
+        return Ok(DirScanOutcome::DeniedSubdir {
+            rel_dir: rel.clone(),
+            message,
+        });
+    }
+
+    // NFC-normalize + collision-detect siblings (shared helper, §8.3.3).
+    let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
+    let mut issues = Vec::with_capacity(normalization.issues.len());
+    for mut issue in normalization.issues {
+        if let Some(parent) = &task.rel_dir {
+            match &mut issue {
+                ScanIssue::NormalizationCollision {
+                    normalized_path, ..
+                } => {
+                    let joined = parent.join_path(normalized_path);
+                    *normalized_path = joined;
+                }
+                ScanIssue::InvalidLocalPath { raw_path, .. } => {
+                    let prefixed = format!("{}/{}", parent.as_str(), raw_path);
+                    *raw_path = prefixed;
+                }
+                ScanIssue::PermissionDenied { .. } => {}
+            }
+        }
+        issues.push(issue);
+    }
+
+    // Process children in deterministic (sorted) order.
+    let mut sorted_unique: BTreeMap<&RelPath, &String> = BTreeMap::new();
+    for (rel, raw) in &normalization.unique {
+        sorted_unique.insert(rel, raw);
+    }
+    let mut raw_rels: Vec<(RelPath, String)> = Vec::new();
+    let mut entries: Vec<(RelPath, FileEntry)> = Vec::new();
+    let mut pruned_dirs: Vec<RelPath> = Vec::new();
+    let mut children: Vec<PendingSftpDir> = Vec::new();
+
+    for (seg_rel, raw_name) in sorted_unique {
+        if ctx.is_cancelled() {
+            return Err(StorageError::Transient("SFTP scan cancelled".to_owned()));
+        }
+        let child_rel = match task.rel_dir.as_ref() {
+            Some(parent) => parent.join_path(seg_rel),
+            None => seg_rel.clone(),
+        };
+        let system_excluded = ctx
+            .prune_rules
+            .as_ref()
+            .is_some_and(|rules| rules.is_system_excluded(&child_rel))
+            || is_system_scan_entry(child_rel.file_name(), &ctx.version_folder);
+        if system_excluded {
+            continue;
+        }
+
+        let child_raw_rel = if task.parent_raw_rel.is_empty() {
+            raw_name.clone()
+        } else {
+            format!("{}/{raw_name}", task.parent_raw_rel)
+        };
+        if child_raw_rel != child_rel.as_str() {
+            raw_rels.push((child_rel.clone(), child_raw_rel.clone()));
+        }
+
+        let was_dir = readdir_dirs.contains(raw_name);
+        let child_remote = ctx.remote_path_from_raw(&child_raw_rel);
+        let Some(entry) = lstat_entry(guard, &child_rel, &child_remote).await? else {
+            if was_dir {
+                return Err(StorageError::Transient(format!(
+                    "directory '{child_rel}' vanished between readdir and lstat during scan"
+                )));
+            }
+            continue;
+        };
+
+        if entry.kind == EntryKind::Symlink {
+            match ctx.symlink_policy {
+                SymlinkPolicy::Skip | SymlinkPolicy::PreserveIfSupported => {
+                    entries.push((child_rel, entry));
+                    continue;
+                }
+                SymlinkPolicy::Follow => {
+                    let canonical_target = match canonicalize_path(guard, &child_remote).await {
+                        Ok(target) => target,
+                        // Never downgrade a transport disconnect into a raw/dangling symlink —
+                        // propagate so the retry loop reconnects or fails closed (**I2**).
+                        Err(err) if guard.is_broken() => return Err(err),
+                        Err(_) => {
+                            // Broken / dangling / looping symlink: record raw entry.
+                            entries.push((child_rel, entry));
+                            continue;
+                        }
+                    };
+                    if !follow_contained(&ctx.canonical_root, &canonical_target) {
+                        // Escape guard: never dereference outside the canonical root.
+                        entries.push((child_rel, entry));
+                        continue;
+                    }
+                    if task.ancestors.contains(&canonical_target) {
+                        // True cycle: canonical target is an ACTIVE ancestor in this path's chain.
+                        entries.push((child_rel, entry));
+                        continue;
+                    }
+                    match lstat_entry(guard, &child_rel, &canonical_target).await? {
+                        Some(target_entry) => {
+                            let mut followed = target_entry;
+                            followed.path = child_rel.clone();
+                            followed.symlink_target = None;
+                            let is_dir = followed.kind == EntryKind::Directory;
+                            entries.push((child_rel.clone(), followed));
+                            if is_dir {
+                                if let Some(rules) = ctx.prune_rules.as_ref() {
+                                    match rules.classify_directory_prune(&child_rel) {
+                                        DirectoryPruneDecision::Traverse => {}
+                                        DirectoryPruneDecision::PruneSystemExcluded => continue,
+                                        DirectoryPruneDecision::PruneUserExcluded => {
+                                            pruned_dirs.push(child_rel);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                children.push(PendingSftpDir {
+                                    rel_dir: Some(child_rel),
+                                    opendir_path: child_remote,
+                                    parent_raw_rel: child_raw_rel,
+                                    ancestors: task.ancestors.push(canonical_target),
+                                });
+                            }
+                        }
+                        None => {
+                            entries.push((child_rel, entry));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let is_dir = entry.kind == EntryKind::Directory;
+        entries.push((child_rel.clone(), entry));
+
+        if is_dir {
+            if let Some(rules) = ctx.prune_rules.as_ref() {
+                match rules.classify_directory_prune(&child_rel) {
+                    DirectoryPruneDecision::Traverse => {}
+                    DirectoryPruneDecision::PruneSystemExcluded => continue,
+                    DirectoryPruneDecision::PruneUserExcluded => {
+                        pruned_dirs.push(child_rel);
+                        continue;
+                    }
+                }
+            }
+            let child_ancestors = if ctx.follow {
+                let canonical = canonicalize_path(guard, &child_remote).await?;
+                if task.ancestors.contains(&canonical) {
+                    // Self-referencing subtree / bind-mount alias in this path's ancestor chain.
+                    continue;
+                }
+                task.ancestors.push(canonical)
+            } else {
+                AncestorChain::default()
+            };
+            children.push(PendingSftpDir {
+                rel_dir: Some(child_rel),
+                opendir_path: child_remote,
+                parent_raw_rel: child_raw_rel,
+                ancestors: child_ancestors,
+            });
+        }
+    }
+
+    Ok(DirScanOutcome::Listed {
+        rel_dir: task.rel_dir.clone(),
+        dir_epoch,
+        raw_names,
+        issues,
+        raw_rels,
+        entries,
+        pruned_dirs,
+        children,
+    })
 }
 
 #[async_trait]
@@ -439,415 +936,212 @@ impl StorageEndpoint for SftpEndpoint {
         _cursor: Option<&str>,
         options: &ScanOptions,
     ) -> Result<ScanResult, StorageError> {
-        self.with_idempotent_session_retry("SFTP scan", |mut guard| async move {
-            let res: Result<ScanResult, StorageError> = async {
-                let root = self.remote_root();
-                verify_root_reachable(&mut guard, &root).await?;
-
+        let root = self.remote_root();
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
-        let canonical_root = if follow {
-            canonicalize_path(&mut guard, &root).await?
+        let max_concurrency = self.max_concurrency.max(1);
+        let case_mode = self.capabilities_snapshot().case_folding;
+        // Capture the caller's task-local cleanup scope before spawning: `tokio::task_local!`
+        // does NOT cross `JoinSet::spawn`.
+        let in_cleanup = sumsync_storage::is_in_cleanup_scope();
+        let cancel = if in_cleanup {
+            None
         } else {
-            String::new()
+            self.cancel.clone()
         };
 
-        let prune_rules = options.prune_rules.clone();
-        let version_folder = self.version_folder.as_str();
+        if !in_cleanup && is_cancel_active(cancel.as_ref()) {
+            return Err(StorageError::Transient("SFTP scan cancelled".to_owned()));
+        }
 
-        // Refresh the sparse raw-name override map and case-folding cache from THIS scan: stale
-        // overrides from previous scans (entries since deleted, moved, or renamed out of band)
-        // must never linger, and every wire name discovered below is re-recorded (§8.3.3, #108).
-        let case_mode = self.capabilities_snapshot().case_folding;
+        // Verify root reachability (and canonical root when `Follow`) on one pooled session
+        // before spawning any child directory tasks (**I8**). Retain the healthy guard to reuse
+        // immediately for the root directory listing (zero wasted `realpath(".")` round-trip).
+        let (canonical_root, root_guard) = self
+            .with_idempotent_session_retry("SFTP scan root", |mut guard| {
+                let root = root.clone();
+                async move {
+                    let res = async {
+                        verify_root_reachable(&mut guard, &root).await?;
+                        if follow {
+                            canonicalize_path(&mut guard, &root).await
+                        } else {
+                            Ok(String::new())
+                        }
+                    }
+                    .await;
+                    let broken = guard.is_broken();
+                    match res {
+                        Ok(canonical) => Ok((canonical, guard)),
+                        Err(err) => Err((broken, err)),
+                    }
+                }
+            })
+            .await?;
+
         self.clear_raw_rel();
         self.case_cache.reset_for_mode(case_mode);
 
+        let root_ancestors = if follow {
+            AncestorChain::default().push(canonical_root.clone())
+        } else {
+            AncestorChain::default()
+        };
+        let ctx =
+            SftpScanCtx::from_endpoint(self, options, canonical_root, case_mode, cancel.clone());
+        let root_task = PendingSftpDir {
+            rel_dir: None,
+            opendir_path: root,
+            parent_raw_rel: String::new(),
+            ancestors: root_ancestors,
+        };
+
+        // List root first so root PermissionDenied / errors fail immediately without fanning out.
+        let (root_res, root_guard_out) = if in_cleanup {
+            scan_one_sftp_dir_with_retry(ctx.clone(), root_task, Some(root_guard)).await
+        } else {
+            tokio::select! {
+                biased;
+                () = wait_for_cancel_watch(cancel.as_ref()) => {
+                    return Err(StorageError::Transient("SFTP scan cancelled in flight".to_owned()));
+                }
+                out = scan_one_sftp_dir_with_retry(ctx.clone(), root_task, Some(root_guard)) => out,
+            }
+        };
+        let root_outcome = root_res?;
+
         let mut snapshot = EndpointSnapshot::default();
-        // `active_dirs` is the DFS ANCESTOR stack (the canonical directory paths currently being
-        // traversed), mirroring `LocalEndpoint`'s `active_dirs`: a canonical path is inserted
-        // when its directory frame STARTS processing and removed when the frame's whole subtree
-        // is done (the `Close` marker). A symlink resolving to an ACTIVE ancestor is a true
-        // cycle; a symlink resolving to a directory whose frame already FINISHED must still be
-        // followed — the old global `visited` set wrongly skipped the real `z_real` subtree
-        // when an `a_link -> z_real` sorted alphabetically before it (I2 silent data loss,
-        // issue #108).
-        let mut active_dirs: HashSet<String> = HashSet::new();
-        if follow {
-            active_dirs.insert(canonical_root.clone());
+        let mut queue: VecDeque<PendingSftpDir> = VecDeque::new();
+        let mut idle_guards: Vec<SessionGuard> = Vec::new();
+        if let Some(guard) = root_guard_out {
+            idle_guards.push(guard);
         }
+        let mut pending_outcomes: VecDeque<DirScanOutcome> = VecDeque::new();
+        pending_outcomes.push_back(root_outcome);
 
-        // Iterative depth-first traversal. `Dir` frames push their children in reverse-sorted
-        // order (deterministic recursive pre-order), each child preceded (pushed first, popped
-        // LAST) by its `Close` marker so the child's canonical path leaves the ancestor stack
-        // only after its ENTIRE subtree is scanned.
-        let mut stack: Vec<ScanFrame> = vec![ScanFrame::Dir {
-            rel: None,
-            opendir: root.clone(),
-            canonical: if follow {
-                Some(canonical_root.clone())
-            } else {
-                None
-            },
-        }];
+        let mut join_set: JoinSet<(Result<DirScanOutcome, StorageError>, Option<SessionGuard>)> =
+            JoinSet::new();
 
-        while let Some(frame) = stack.pop() {
-            let (rel_dir, opendir_path) = match frame {
-                ScanFrame::Close(canonical) => {
-                    active_dirs.remove(&canonical);
-                    continue;
-                }
-                ScanFrame::Dir {
-                    rel,
-                    opendir,
-                    canonical,
-                } => {
-                    if follow && let Some(ref canonical_path) = canonical {
-                        active_dirs.insert(canonical_path.clone());
-                    }
-                    (rel, opendir)
-                }
-            };
-            let dir_epoch = self
-                .case_cache
-                .current_epoch_for(rel_dir.as_ref(), case_mode);
-            let dir = match guard
-                .call_raw(|s| Box::pin(s.opendir(opendir_path.clone())))
-                .await
-            {
-                Ok(dir) => dir,
-                Err(SftpError::Status(status))
-                    if status.status_code == StatusCode::PermissionDenied =>
-                {
-                    // **I10** unreadable SUBDIRECTORY barrier: emit the issue and continue
-                    // siblings. An unreadable ROOT fails closed (**I8**) — never an empty snapshot.
-                    if let Some(rel) = &rel_dir {
+        loop {
+            while let Some(outcome) = pending_outcomes.pop_front() {
+                match outcome {
+                    DirScanOutcome::DeniedSubdir { rel_dir, message } => {
                         snapshot.issues.push(ScanIssue::PermissionDenied {
-                            path: rel.clone(),
+                            path: rel_dir,
                             is_directory: true,
-                            message: status.error_message.clone(),
+                            message,
                         });
-                        continue;
                     }
-                    return Err(StorageError::PermissionDenied(status.error_message.clone()));
-                }
-                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                    // Fail closed if a previously-observed subdirectory vanished mid-scan (**I10**),
-                    // or if the root itself disappeared (**I8**).
-                    if let Some(rel) = &rel_dir {
-                        return Err(StorageError::Transient(format!(
-                            "subdirectory '{rel}' vanished during scan; aborting to prevent false deletions (I10): {}",
-                            status.error_message
-                        )));
-                    }
-                    return Err(StorageError::RootUnavailable(format!(
-                        "SFTP root '{opendir_path}' does not exist"
-                    )));
-                }
-                Err(err) => {
-                    // Transport/protocol errors abort the scan (fail closed) on the root or any
-                    // subdirectory — only `PermissionDenied` barriers a subtree (**I10**).
-                    return Err(map_sftp_error(&err));
-                }
-            };
-
-            let handle = dir.handle;
-            // Collect raw sibling names (and whether `readdir` reported them as directories so a
-            // directory vanishing between `readdir` and `lstat` fails closed — **I10**).
-            let mut raw_names: Vec<String> = Vec::new();
-            let mut readdir_dirs: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut collect_err = None;
-            let mut root_denied = None;
-            let mut dir_denied = false;
-            loop {
-                match guard
-                    .call_raw(|s| Box::pin(s.readdir(handle.clone())))
-                    .await
-                {
-                    Ok(packet) => {
-                        if packet.files.is_empty() {
-                            break;
+                    DirScanOutcome::Listed {
+                        rel_dir,
+                        dir_epoch,
+                        raw_names,
+                        issues,
+                        raw_rels,
+                        entries,
+                        pruned_dirs,
+                        children,
+                    } => {
+                        // Populate `DirCaseCache` from the COMPLETE raw sibling listing (including
+                        // NFC-colliding siblings, symlinks, and system artifacts) so subsequent
+                        // uploads incur zero extra `opendir`/`readdir` RPCs (**I6**).
+                        self.case_cache.populate_dir_if_fresh(
+                            rel_dir.as_ref(),
+                            raw_names.iter().map(String::as_str),
+                            dir_epoch,
+                            case_mode,
+                        );
+                        snapshot.issues.extend(issues);
+                        for (rel, raw_rel) in raw_rels {
+                            self.record_raw_rel(&rel, &raw_rel);
                         }
-                        let listed_before = raw_names.len();
-                        for file in packet.files {
-                            if file.filename != "." && file.filename != ".." {
-                                if file.attrs.file_type().is_dir() {
-                                    readdir_dirs.insert(file.filename.clone());
-                                }
-                                raw_names.push(file.filename);
-                            }
+                        for (rel, entry) in entries {
+                            snapshot.entries.insert(rel, entry);
                         }
-                        options.record_discovered(raw_names.len() - listed_before);
-                    }
-                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                        break;
-                    }
-                    Err(SftpError::Status(status))
-                        if status.status_code == StatusCode::PermissionDenied =>
-                    {
-                        if let Some(rel) = &rel_dir {
-                            snapshot.issues.push(ScanIssue::PermissionDenied {
-                                path: rel.clone(),
-                                is_directory: true,
-                                message: status.error_message.clone(),
-                            });
-                            dir_denied = true;
-                            break;
+                        for rel in pruned_dirs {
+                            snapshot.pruned_excluded_dirs.insert(rel);
                         }
-                        // Root readdir denied => close handle first, then fail closed (**I8**).
-                        root_denied =
-                            Some(StorageError::PermissionDenied(status.error_message.clone()));
-                        break;
-                    }
-                    Err(err) => {
-                        collect_err = Some(map_sftp_error(&err));
-                        break;
+                        queue.extend(children);
                     }
                 }
             }
-            close_if_healthy(&mut guard, handle).await;
-            if let Some(err) = root_denied {
-                return Err(err);
-            }
-            if let Some(err) = collect_err {
-                // Transport/protocol errors abort the scan (fail closed) — root or subdirectory.
-                return Err(err);
-            }
-            if dir_denied {
-                // Never process partial `raw_names` from a denied directory (**I10**).
-                continue;
-            }
 
-            // NFC-normalize + collision-detect siblings (shared helper, §8.3.3).
-            let normalization = normalize_sibling_names(raw_names.iter().map(String::as_str));
-            // Populate `DirCaseCache` from the COMPLETE raw sibling listing (including
-            // NFC-colliding siblings, symlinks, and system artifacts) so subsequent uploads
-            // into this directory incur zero extra `opendir`/`readdir` RPCs (**I6**).
-            self.case_cache.populate_dir_if_fresh(
-                rel_dir.as_ref(),
-                raw_names.iter().map(String::as_str),
-                dir_epoch,
-                case_mode,
-            );
-            // Prefix each issue path with the current directory so nested collisions point at
-            // `sub/<name>` rather than a root-level `<name>` (the engine reserves/protects the
-            // colliding subtree via `normalized_path`).
-            for mut issue in normalization.issues {
-                if let Some(parent) = &rel_dir {
-                    match &mut issue {
-                        ScanIssue::NormalizationCollision {
-                            normalized_path, ..
-                        } => {
-                            let joined = parent.join_path(normalized_path);
-                            *normalized_path = joined;
-                        }
-                        ScanIssue::InvalidLocalPath { raw_path, .. } => {
-                            let prefixed = format!("{}/{}", parent.as_str(), raw_path);
-                            *raw_path = prefixed;
-                        }
-                        ScanIssue::PermissionDenied { .. } => {}
-                    }
+            // Fill in-flight subdirectory scan fan-out up to `max_concurrency`.
+            while join_set.len() < max_concurrency
+                && let Some(next_task) = queue.pop_front()
+            {
+                if !in_cleanup && is_cancel_active(cancel.as_ref()) {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(StorageError::Transient("SFTP scan cancelled".to_owned()));
                 }
-                snapshot.issues.push(issue);
-            }
-
-            // Process children in deterministic (sorted) order; collect dirs to recurse into.
-            let mut sorted_unique: BTreeMap<&RelPath, &String> = BTreeMap::new();
-            for (rel, raw) in &normalization.unique {
-                sorted_unique.insert(rel, raw);
-            }
-            let mut children_to_recurse: Vec<(RelPath, Option<String>)> = Vec::new();
-
-            // Raw on-wire relative path of the CURRENT directory ("" for the sync root); every
-            // child's wire path is derived from it so single non-NFC (e.g. NFD) names survive
-            // NFC normalization (§8.3.3).
-            let parent_raw_rel = match &rel_dir {
-                Some(rd) => self
-                    .raw_rel_override(rd)
-                    .unwrap_or_else(|| rd.as_str().to_owned()),
-                None => String::new(),
-            };
-
-            for (seg_rel, raw_name) in sorted_unique {
-                // Join the NFC-normalized sibling segment onto the current directory to form the
-                // full child path (a bare segment would misresolve every nested entry).
-                let child_rel = match rel_dir.as_ref() {
-                    Some(parent) => parent.join_path(seg_rel),
-                    None => seg_rel.clone(),
-                };
-                // System exclusion: version folder + reserved temp prefixes (§8.3.3).
-                let system_excluded = prune_rules
-                    .as_ref()
-                    .is_some_and(|rules| rules.is_system_excluded(&child_rel))
-                    || is_system_scan_entry(child_rel.file_name(), version_folder);
-                if system_excluded {
-                    continue;
-                }
-
-                // Record the raw on-wire path as a sparse override BEFORE resolving: lstat-ing
-                // the NFC path alone would silently drop the entry on NFC-sensitive servers, so
-                // `remote_path` (and every later operation) must resolve the real wire name.
-                let child_raw_rel = if parent_raw_rel.is_empty() {
-                    raw_name.clone()
-                } else {
-                    format!("{parent_raw_rel}/{raw_name}")
-                };
-                self.record_raw_rel(&child_rel, &child_raw_rel);
-
-                let was_dir = readdir_dirs.contains(raw_name);
-                let child_remote = self.remote_path(&child_rel);
-                let Some(entry) = lstat_entry(&mut guard, &child_rel, &child_remote).await? else {
-                    if was_dir {
-                        return Err(StorageError::Transient(format!(
-                            "directory '{child_rel}' vanished between readdir and lstat during scan"
-                        )));
-                    }
-                    continue;
-                };
-
-                // Symlink policy handling.
-                if entry.kind == EntryKind::Symlink {
-                    match self.symlink_policy {
-                        SymlinkPolicy::Skip | SymlinkPolicy::PreserveIfSupported => {
-                            snapshot.entries.insert(child_rel.clone(), entry);
-                            continue;
-                        }
-                        SymlinkPolicy::Follow => {
-                            // Canonicalize the link's OWN SFTP path via `REALPATH`: the
-                            // server dereferences the link natively (relative, absolute,
-                            // multi-hop, Windows `C:\...` drive-letter) and answers with
-                            // the canonical target — inside root (passes `follow_contained`
-                            // below), outside root (fails `follow_contained` -> raw entry),
-                            // or `NoSuchFile` for a dangling/looping link. Client-side
-                            // READLINK + target resolution broke on Windows targets and on
-                            // chrooted servers clamping escaping absolute targets (issue
-                            // #108 CI fix).
-                            let Ok(canonical_target) =
-                                canonicalize_path(&mut guard, &child_remote).await
-                            else {
-                                // Broken / dangling / looping symlink: record raw entry.
-                                snapshot.entries.insert(child_rel.clone(), entry);
-                                continue;
-                            };
-                            if !follow_contained(&canonical_root, &canonical_target) {
-                                // Escape guard: never dereference outside the canonical root.
-                                snapshot.entries.insert(child_rel.clone(), entry);
-                                continue;
-                            }
-                            if active_dirs.contains(&canonical_target) {
-                                // True cycle: the canonical target is an ACTIVE ancestor frame
-                                // (link -> dir -> ... -> the same directory). Record the raw
-                                // entry and do NOT recurse so loops terminate (issue #108).
-                                // A directory whose frame already FINISHED is deliberately
-                                // absent from this set: its subtree must still be scanned
-                                // through THIS link (issue #108, I2).
-                                snapshot.entries.insert(child_rel.clone(), entry);
-                                continue;
-                            }
-                            match lstat_entry(&mut guard, &child_rel, &canonical_target).await? {
-                                Some(target_entry) => {
-                                    let mut followed = target_entry;
-                                    followed.path = child_rel.clone();
-                                    followed.symlink_target = None;
-                                    snapshot.entries.insert(child_rel.clone(), followed.clone());
-                                    if followed.kind == EntryKind::Directory {
-                                        // Followed directories honor the SAME prune rules as
-                                        // regular directories (§8.3.3): user-excluded subtrees
-                                        // are recorded and never traversed (issue #108).
-                                        if let Some(rules) = prune_rules.as_ref() {
-                                            match rules.classify_directory_prune(&child_rel) {
-                                                DirectoryPruneDecision::Traverse => {}
-                                                DirectoryPruneDecision::PruneSystemExcluded => {
-                                                    continue;
-                                                }
-                                                DirectoryPruneDecision::PruneUserExcluded => {
-                                                    snapshot
-                                                        .pruned_excluded_dirs
-                                                        .insert(child_rel.clone());
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                        // Recurse through the canonical target. Its frame inserts the
-                                        // canonical path into the active ancestor stack when it pops and
-                                        // retires it via the `Close` marker after the subtree is scanned:
-                                        // true cycles (canonical path is an ACTIVE ancestor) terminate,
-                                        // while a directory already scanned under a DIFFERENT, finished
-                                        // frame is still traversed through THIS link (issue #108, **I2**).
-                                        children_to_recurse
-                                            .push((child_rel.clone(), Some(canonical_target)));
-                                    }
-                                }
-                                None => {
-                                    snapshot.entries.insert(child_rel.clone(), entry);
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                snapshot.entries.insert(child_rel.clone(), entry.clone());
-
-                if entry.kind == EntryKind::Directory {
-                    // Descend decision (prune rules + system exclusion).
-                    if let Some(rules) = prune_rules.as_ref() {
-                        match rules.classify_directory_prune(&child_rel) {
-                            DirectoryPruneDecision::Traverse => {}
-                            DirectoryPruneDecision::PruneSystemExcluded => continue,
-                            DirectoryPruneDecision::PruneUserExcluded => {
-                                snapshot.pruned_excluded_dirs.insert(child_rel.clone());
-                                continue;
-                            }
-                        }
-                    }
-                    let child_canonical = if follow {
-                        let canonical = canonicalize_path(&mut guard, &child_remote).await?;
-                        if active_dirs.contains(&canonical) {
-                            // Cycle guard: this canonical directory is already an ACTIVE ancestor
-                            // frame (self-referencing subtree / bind-mount alias) — the entry was
-                            // recorded above, so skip recursion. A directory whose frame already
-                            // FINISHED is deliberately absent from this set: its subtree must
-                            // still be traversed through THIS directory too (issue #108, **I2**).
-                            continue;
-                        }
-                        Some(canonical)
+                let task_ctx = ctx.clone();
+                let recycled_guard = idle_guards.pop();
+                let task_cancel = cancel.clone();
+                join_set.spawn(async move {
+                    if task_cancel.is_none() {
+                        scan_one_sftp_dir_with_retry(task_ctx, next_task, recycled_guard).await
                     } else {
-                        None
-                    };
-                    children_to_recurse.push((child_rel.clone(), child_canonical));
-                }
-            }
-
-            // Push children in reverse order so they pop in sorted order (deterministic pre-order).
-            // Each child is preceded by its `Close` marker (pushed FIRST, popped LAST) so the
-            // child's canonical path leaves the active ancestor stack only after its ENTIRE
-            // subtree is scanned (issue #108).
-            for (child_rel, child_canonical) in children_to_recurse.into_iter().rev() {
-                let child_remote = self.remote_path(&child_rel);
-                if follow && let Some(ref canonical) = child_canonical {
-                    stack.push(ScanFrame::Close(canonical.clone()));
-                }
-                // Under `Follow`, recurse through the child's wire path (the server dereferences
-                // symlinks on the rel path too); the `canonical` field keeps the ancestor-stack
-                // identity stable.
-                stack.push(ScanFrame::Dir {
-                    rel: Some(child_rel),
-                    opendir: child_remote,
-                    canonical: child_canonical,
+                        tokio::select! {
+                            biased;
+                            () = wait_for_cancel_watch(task_cancel.as_ref()) => {
+                                (Err(StorageError::Transient("SFTP scan cancelled in flight".to_owned())), None)
+                            }
+                            out = scan_one_sftp_dir_with_retry(task_ctx, next_task, recycled_guard) => out,
+                        }
+                    }
                 });
             }
+
+            if join_set.is_empty() {
+                break;
+            }
+
+            let joined = if in_cleanup {
+                join_set.join_next().await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancel_watch(cancel.as_ref()) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(StorageError::Transient("SFTP scan cancelled in flight".to_owned()));
+                    }
+                    res = join_set.join_next() => res,
+                }
+            };
+
+            match joined {
+                Some(Ok((Ok(outcome), guard_opt))) => {
+                    if let Some(guard) = guard_opt {
+                        idle_guards.push(guard);
+                    }
+                    pending_outcomes.push_back(outcome);
+                }
+                Some(Ok((Err(err), _guard_opt))) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(err);
+                }
+                Some(Err(err)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(StorageError::Transient(format!(
+                        "SFTP concurrent scan task failed: {err}"
+                    )));
+                }
+                None => break,
+            }
         }
 
-                Ok(ScanResult::Full {
-                    snapshot,
-                    new_cursor: None,
-                })
-            }
-            .await;
-            let broken = guard.is_broken();
-            res.map_err(|err| (broken, err))
+        // Return any warm idle sessions cleanly to `SftpPool`.
+        drop(idle_guards);
+
+        sort_scan_issues(&mut snapshot.issues);
+
+        Ok(ScanResult::Full {
+            snapshot,
+            new_cursor: None,
         })
-        .await
     }
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {

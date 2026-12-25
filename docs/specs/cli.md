@@ -22,7 +22,7 @@ sumsync job update "Home-Backup" --exclude "**/node_modules/**" --exclude "**/*.
 sumsync job delete "Home-Backup" [--yes] [--force] [--json]
 
 # Dry-run diff preview (default safe workflow; supports --json)
-sumsync plan "Home-Backup" [--progress <auto|bar|plain|never>]
+sumsync plan "Home-Backup" [--concurrency <N>] [--progress <auto|bar|plain|never>]
 sumsync plan "Home-Backup" --json
 
 # Execute planned sync (--force-delete-override and --confirm-empty-root are interactive-only and forbidden with --non-interactive or non-TTY stdin)
@@ -286,7 +286,7 @@ sumsync job create "Cloud-Docs" \
   --versioning trash:30d
 
 # Preview dry-run plan and execute sync (pass --vault / --keyfile on headless vault setups)
-sumsync plan "Cloud-Docs" [--vault <path>] [--keyfile <path>] [--json]
+sumsync plan "Cloud-Docs" [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
 sumsync sync "Cloud-Docs" [--dry-run] [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
 sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
 ```

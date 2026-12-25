@@ -511,26 +511,7 @@ impl PropfindSession {
     }
 }
 
-fn scan_issue_sort_key(issue: &ScanIssue) -> (u8, &str, String) {
-    match issue {
-        ScanIssue::NormalizationCollision {
-            normalized_path,
-            raw_names,
-        } => (0u8, normalized_path.as_str(), raw_names.join("\0")),
-        ScanIssue::PermissionDenied {
-            path,
-            is_directory,
-            message,
-        } => (1u8, path.as_str(), format!("{is_directory}:{message}")),
-        ScanIssue::InvalidLocalPath { raw_path, reason } => {
-            (2u8, raw_path.as_str(), reason.clone())
-        }
-    }
-}
-
-fn sort_scan_issues(issues: &mut [ScanIssue]) {
-    issues.sort_by(|a, b| scan_issue_sort_key(a).cmp(&scan_issue_sort_key(b)));
-}
+use crate::common::sort_scan_issues;
 
 fn parsed_entry_to_file_entry(path: &RelPath, parsed: ParsedDavEntry) -> FileEntry {
     FileEntry {
