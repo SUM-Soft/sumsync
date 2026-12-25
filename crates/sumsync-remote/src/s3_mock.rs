@@ -71,6 +71,10 @@ struct StoredObject {
     data: Vec<u8>,
     etag: String,
     mtime_secs: u64,
+    /// Optional fractional milliseconds (`0..=999`) emitted in `ListObjectsV2` ISO-8601
+    /// `<LastModified>` XML (simulating Cloudflare R2 / S3-compatible providers while `HeadObject`
+    /// and `GetObject` emit RFC 7231 HTTP-date with 1-second resolution).
+    mtime_subsec_ms: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +284,31 @@ impl TestS3Server {
                 data: data.to_vec(),
                 etag: etag.clone(),
                 mtime_secs,
+                mtime_subsec_ms: 0,
+            },
+        );
+        etag
+    }
+
+    /// Seeds an object with an explicit `LastModified` whole second and fractional milliseconds
+    /// (`0..=999`). `ListObjectsV2` emits `<LastModified>` with `.{mtime_subsec_ms:03}Z`, while
+    /// `HeadObject` and `GetObject` emit RFC 7231 HTTP-date with 1-second precision.
+    pub async fn seed_object_with_mtime(
+        &self,
+        key: &str,
+        data: &[u8],
+        mtime_secs: u64,
+        mtime_subsec_ms: u16,
+    ) -> String {
+        let mut st = self.state.lock().await;
+        let etag = st.next_etag(data.len(), None);
+        st.objects.insert(
+            key.trim_start_matches('/').to_owned(),
+            StoredObject {
+                data: data.to_vec(),
+                etag: etag.clone(),
+                mtime_secs,
+                mtime_subsec_ms: mtime_subsec_ms.min(999),
             },
         );
         etag
@@ -1201,6 +1230,7 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                     data: combined,
                     etag: etag.clone(),
                     mtime_secs,
+                    mtime_subsec_ms: 0,
                 },
             );
             if st.drop_after_complete {
@@ -1278,6 +1308,7 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                     data: src_obj.data,
                     etag: etag.clone(),
                     mtime_secs,
+                    mtime_subsec_ms: 0,
                 },
             );
             HttpResp::xml(
@@ -1286,7 +1317,7 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                 format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                      <CopyObjectResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyObjectResult>",
-                    format_rfc3339(mtime_secs),
+                    format_rfc3339_ms(mtime_secs, 0),
                     xml_escape(&etag)
                 ),
             )
@@ -1318,6 +1349,7 @@ async fn dispatch_request(req: &HttpReq, state: &Arc<Mutex<ServerState>>) -> Htt
                     data: req.body.clone(),
                     etag: etag.clone(),
                     mtime_secs,
+                    mtime_subsec_ms: 0,
                 },
             );
             HttpResp {
@@ -1436,7 +1468,7 @@ fn handle_list_objects_v2(
             xml,
             "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
             xml_escape(k),
-            format_rfc3339(obj.mtime_secs),
+            format_rfc3339_ms(obj.mtime_secs, obj.mtime_subsec_ms),
             xml_escape(&obj.etag),
             obj.data.len()
         );
@@ -1481,14 +1513,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-fn format_rfc3339(secs: u64) -> String {
+fn format_rfc3339_ms(secs: u64, subsec_ms: u16) -> String {
     let days = (secs / 86_400).cast_signed();
     let sod = secs % 86_400;
     let hour = sod / 3600;
     let minute = (sod % 3600) / 60;
     let second = sod % 60;
     let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{subsec_ms:03}Z")
 }
 
 fn format_http_date(secs: u64) -> String {
