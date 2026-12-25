@@ -2293,3 +2293,54 @@ async fn cleanup_temp_file_is_o1_without_depth1_propfind_and_preserves_swap_case
     assert_eq!(srv.method_count("PROPFIND").await, 0);
     assert_eq!(srv.method_count("DELETE").await, 0);
 }
+
+#[tokio::test]
+async fn verify_read_back_returns_source_hash_algorithm_quickxor_atomic_and_non_atomic() {
+    let payload = b"issue-174 webdav quickxor readback payload".to_vec();
+    let expected_qx = compute_bytes_hash(&payload, HashAlgorithm::QuickXor);
+
+    for atomic in [true, false] {
+        let srv = TestWebDavServer::start(MockWebDavConfig {
+            atomic_move_overwrite: atomic,
+            case_sensitive: true,
+            etag_mode: MockEtagMode::Strong,
+            ..Default::default()
+        })
+        .await;
+        let ep = make_endpoint(
+            &srv,
+            if atomic {
+                "dav-vrb-qx-atomic"
+            } else {
+                "dav-vrb-qx-non-atomic"
+            },
+            None,
+            Arc::new(MemorySecretStore::new()),
+        );
+        ep.probe_root().await.expect("probe succeeds");
+        assert_eq!(ep.capabilities().supports_atomic_rename, atomic);
+
+        let receipt = ep
+            .write_stream(
+                "op-vrb-qx",
+                &rel("from_onedrive.txt"),
+                payload.len() as u64,
+                1_700_000_000_000,
+                reader_of(&payload),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::VerifyReadBack,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::with_hash(expected_qx.clone()),
+            )
+            .await
+            .expect("VerifyReadBack with QuickXor succeeds");
+
+        assert_eq!(
+            receipt.verified_hash,
+            Some(expected_qx.clone()),
+            "WebDAV VerifyReadBack (atomic={atomic}) must return verified read-back hash in source_hash.alg (QuickXor), not streaming Blake3"
+        );
+        assert!(receipt.entry.hash.is_none());
+    }
+}

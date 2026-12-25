@@ -3391,9 +3391,7 @@ impl<'a> ReconcileCtx<'a> {
                 }
                 let moved_caps = self.caps(moved_side);
                 let other_caps = self.caps(moved_side.other());
-                let alg = moved_caps
-                    .common_hash_algorithm(other_caps)
-                    .unwrap_or(HashAlgorithm::Blake3);
+                let alg = crate::executor::select_pair_hash_alg(moved_caps, other_caps);
                 let h_moved = match &moved_entry.hash {
                     Some(h) if h.alg == alg => h.clone(),
                     _ => {

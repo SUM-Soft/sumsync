@@ -2888,10 +2888,15 @@ impl WorkerEnv {
             }));
         }
 
-        let verified_hash = target_verified_hash
-            .or(source_hash)
-            .or_else(|| source_pre.hash.clone())
-            .or_else(|| receipt.entry.hash.clone());
+        let verified_hash = select_baseline_hash(
+            target_verified_hash.as_ref(),
+            source_hash.as_ref(),
+            source_pre.hash.as_ref(),
+            receipt.entry.hash.as_ref(),
+            stream_hash_alg,
+            &source_caps,
+            &target_caps,
+        );
 
         let mut updated_source = source_pre;
         if let Some(graduated_etag) = source_post_etag_cell
@@ -5283,10 +5288,18 @@ impl ExecutionContext<'_> {
             });
         };
 
-        // Only record hashes verified from live snapshot entries — never inherit a stale
-        // hash from `live_baseline`, which would pair an outdated hash with updated size/mtime
-        // under `TimeAndSize` or when no common hash algorithm exists (Invariant I2).
-        let hash = left_e.hash.clone().or_else(|| right_e.hash.clone());
+        // Only record hashes verified from live snapshot entries that are compatible with both
+        // endpoints — never inherit a stale hash from `live_baseline`, which would pair an
+        // outdated hash with updated size/mtime under `TimeAndSize` or when no common hash
+        // algorithm exists (Invariant I2 / I7).
+        let hash = [left_e.hash.as_ref(), right_e.hash.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|h| {
+                is_hash_compatible_with_caps(h.alg, &self.left_caps)
+                    && is_hash_compatible_with_caps(h.alg, &self.right_caps)
+            })
+            .cloned();
 
         let now_ms = self.now_ms();
         let entry = build_baseline_entry(path, &left_e, &right_e, hash, now_ms);
@@ -6178,6 +6191,75 @@ fn expected_state_metadata_matches(left: &ExpectedEntryState, right: &ExpectedEn
         && left.ctag == right.ctag
 }
 
+/// Selects the canonical content-hash algorithm for a pair of endpoints when verifying
+/// transfers or recording a shared `baseline_entries.hash`.
+pub(crate) fn select_pair_hash_alg(
+    source_caps: &EndpointCapabilities,
+    target_caps: &EndpointCapabilities,
+) -> HashAlgorithm {
+    source_caps
+        .common_hash_algorithm(target_caps)
+        .or(target_caps.preferred_hash)
+        .or_else(|| target_caps.supported_hashes.first().copied())
+        .or(source_caps.preferred_hash)
+        .or_else(|| source_caps.supported_hashes.first().copied())
+        .unwrap_or(HashAlgorithm::Blake3)
+}
+
+/// Returns `true` when `caps` can accept a persisted `baseline.hash` of algorithm `alg`
+/// without triggering `PlanIssueKind::HashUnavailable` on subsequent scans.
+///
+/// Endpoints with empty `supported_hashes` (e.g., S3, WebDAV, SFTP, SMB) never emit pre-fetched
+/// hashes and fall back to metadata comparison regardless of `alg`. Endpoints declaring
+/// non-empty `supported_hashes` (e.g., OneDrive `[QuickXor]`) must include `alg`, otherwise
+/// `compare_with_baseline` rejects a mismatched pre-fetched hash (**I7**).
+pub(crate) fn is_hash_compatible_with_caps(
+    alg: HashAlgorithm,
+    caps: &EndpointCapabilities,
+) -> bool {
+    caps.supported_hashes.is_empty() || caps.supported_hashes.contains(&alg)
+}
+
+/// Selects the verified content hash to persist in `baseline_entries.hash` after a copy.
+///
+/// Prefers a verified hash matching `preferred_alg` (the transfer hash algorithm selected from
+/// both endpoints' capabilities) and compatible with both endpoints, so a remote backend's
+/// streaming `Blake3` `WriteReceipt.verified_hash` never overrides e.g. OneDrive's `QuickXor`
+/// source hash and causes permanent `PlanIssueKind::HashUnavailable` (**I1** / **I7**).
+fn select_baseline_hash(
+    target_verified_hash: Option<&ContentHash>,
+    source_hash: Option<&ContentHash>,
+    source_pre_hash: Option<&ContentHash>,
+    target_entry_hash: Option<&ContentHash>,
+    preferred_alg: Option<HashAlgorithm>,
+    source_caps: &EndpointCapabilities,
+    target_caps: &EndpointCapabilities,
+) -> Option<ContentHash> {
+    let compatible = |h: &ContentHash| {
+        is_hash_compatible_with_caps(h.alg, source_caps)
+            && is_hash_compatible_with_caps(h.alg, target_caps)
+    };
+    let candidates = [
+        target_verified_hash,
+        source_hash,
+        source_pre_hash,
+        target_entry_hash,
+    ];
+    if let Some(alg) = preferred_alg
+        && let Some(h) = candidates
+            .into_iter()
+            .flatten()
+            .find(|h| h.alg == alg && compatible(h))
+    {
+        return Some(h.clone());
+    }
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|h| compatible(h))
+        .cloned()
+}
+
 fn select_transfer_hash_alg(
     verify: VerifyPolicy,
     compare: CompareMethod,
@@ -6192,12 +6274,9 @@ fn select_transfer_hash_alg(
                 None
             }
         }
-        VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => source_caps
-            .common_hash_algorithm(target_caps)
-            .or(target_caps.preferred_hash)
-            .or_else(|| target_caps.supported_hashes.first().copied())
-            .or(source_caps.preferred_hash)
-            .or(Some(HashAlgorithm::Blake3)),
+        VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => {
+            Some(select_pair_hash_alg(source_caps, target_caps))
+        }
     }
 }
 
