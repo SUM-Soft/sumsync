@@ -127,7 +127,8 @@ struct ActiveOp {
     path: String,
     transferred: u64,
     total: u64,
-    /// `(bytes_hashed, resume_offset)` while a resumed upload's prefix is re-read.
+    /// `(bytes_hashed, resume_offset)` from re-reading a resumed upload's prefix until its first
+    /// new bytes.
     hashing: Option<(u64, u64)>,
     /// When the operation started or last moved bytes.
     moved_at: Instant,
@@ -296,7 +297,7 @@ struct ByClass {
 struct Burst {
     time: Duration,
     bytes: u64,
-    /// Time over which the reports arrived, apart from the wait before the first.
+    /// Time over which the reports arrived, apart from a measured wait before the first.
     span: Duration,
     /// The wait before these bytes was booked as overhead.
     unseen_wait: bool,
@@ -401,6 +402,7 @@ impl Estimator {
             } else if bulk_bytes > 0 {
                 self.burst = Some(Burst {
                     unseen_wait: true,
+                    span: elapsed,
                     ..Burst::default()
                 });
             }
@@ -488,24 +490,25 @@ impl Estimator {
         self.gaps.iter().copied().max().unwrap_or_default()
     }
 
-    /// The bandwidth including the current burst. A burst still arriving after a wait is left
-    /// out: part of it would be measured against all of the wait.
+    /// The bandwidth including the current burst if that is measured. A burst still arriving
+    /// after a wait is left out: part of it would be measured against all of the wait.
     #[allow(clippy::cast_precision_loss)]
     fn current_bandwidth(&self) -> Average {
         let mut before = self.bandwidth.clone();
-        let Some(burst) = self.burst else {
+        let Some(burst) = self.burst.filter(|burst| burst.is_measured()) else {
             return before;
         };
         let mut with = before.clone();
         with.add(burst.time, burst.bytes as f64);
         if self.silent >= GROUP_SPAN {
-            return if burst.is_measured() { with } else { before };
+            return with;
         }
         let complete =
             burst.span >= self.longest_gap().max(GROUP_SPAN) || burst.bytes >= self.chunk;
+        let known = before.rate().is_some();
         before.add(burst.stall, 0.0);
         // Part of a burst that lowers the rate no further than the stall did is no harm.
-        if complete || with.rate() >= before.rate() {
+        if complete || (known && with.rate() >= before.rate()) {
             with
         } else {
             before
@@ -518,9 +521,9 @@ impl Estimator {
     }
 
     /// Time the remaining operations take beside their bulk bytes. While small files are
-    /// completing, only their rate counts and the bulk files still to come are left to the
-    /// bandwidth. Otherwise every operation is charged its recent share of overhead, or all of
-    /// its time while there is no bandwidth to account for the bytes.
+    /// completing at a known rate, only that rate counts and the bulk files still to come are
+    /// left to the bandwidth. Otherwise every operation is charged its recent share of overhead,
+    /// or all of its time while there is no bandwidth to account for the bytes.
     #[allow(clippy::cast_precision_loss)]
     fn overhead_secs(
         &self,
@@ -528,10 +531,12 @@ impl Estimator {
         remaining_bytes: u64,
         has_transfer: bool,
     ) -> Option<f64> {
-        let small_recently = self
+        let small_rate = self
             .small_at
-            .is_some_and(|at| self.at.saturating_duration_since(at) < SMOOTHING);
-        if !small_recently {
+            .filter(|&at| self.at.saturating_duration_since(at) < SMOOTHING)
+            .and_then(|_| self.small.settled_rate())
+            .filter(|&rate| rate > 0.0);
+        let Some(small_rate) = small_rate else {
             let share = if has_transfer {
                 self.ops.overhead_share()
             } else {
@@ -539,7 +544,7 @@ impl Estimator {
             };
             let rate = self.ops.settled_rate().filter(|&rate| rate > 0.0)?;
             return Some(remaining_ops * share / rate);
-        }
+        };
         let ByClass {
             small_ops,
             small_size,
@@ -557,8 +562,7 @@ impl Estimator {
             let by_share = remaining_ops * bulk_ops as f64 / self.done_ops as f64;
             remaining_bulk = by_bytes.min(by_share);
         }
-        let rate = self.small.settled_rate().filter(|&rate| rate > 0.0)?;
-        Some((remaining_ops - remaining_bulk) / rate)
+        Some((remaining_ops - remaining_bulk) / small_rate)
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -738,10 +742,10 @@ impl ProgressState {
                 let mut op = self.take_op(op_id, path.as_str(), now);
                 op.moved_at = now;
                 op.total = *total_bytes;
-                if bytes_hashed < resume_offset {
-                    op.hashing = Some((*bytes_hashed, *resume_offset));
-                } else {
-                    op.hashing = None;
+                // Kept until the first new bytes, so that those are treated like the first
+                // bytes of any other file.
+                op.hashing = Some((*bytes_hashed, *resume_offset));
+                if bytes_hashed >= resume_offset {
                     self.done_bytes = self
                         .done_bytes
                         .saturating_sub(op.transferred)
@@ -1654,6 +1658,17 @@ mod tests {
             self.complete(&op_id);
         }
 
+        /// One 10 MiB chunk of an upload after `offset`: read within `read` ticks, then sent
+        /// until `period` ticks have passed.
+        fn chunk(&mut self, op_id: &str, offset: u64, size: u64, read: u64, period: u64) {
+            for part in 1..=read {
+                self.streaming_tick(&[transfer(op_id, offset + 10 * MIB * part / read, size)]);
+            }
+            for _ in read..period {
+                self.tick();
+            }
+        }
+
         /// One tick of continuous streaming, reported as the runner does: every 256 KiB,
         /// spread over the tick, and never at 0 bytes. A report of 0 bytes, or of fewer than
         /// before, restarts that stream.
@@ -2089,6 +2104,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The first chunk of a file is read at disk speed, which must not show in the estimate at
+    /// any redraw, whether the bandwidth is known already or not.
+    #[test]
+    fn the_first_chunk_read_of_a_file_does_not_move_the_eta() {
+        // Chunks of each earlier file (a single one measures no bandwidth), seconds per chunk,
+        // and ticks a read takes.
+        let cases: [(&[u64], u64, u64); 6] = [
+            (&[6], 40, 1),
+            (&[6], 200, 1),
+            (&[6, 1, 1], 40, 4),
+            (&[], 40, 3),
+            (&[], 40, 4),
+            (&[1, 1, 1], 40, 4),
+        ];
+        for (earlier, period, read) in cases {
+            let bytes = earlier.iter().sum::<u64>() * 10 * MIB + 1_000 * MIB;
+            let mut run = Run::new(earlier.len() + 1, bytes);
+            for &chunks in earlier {
+                let op_id = run.start_ops(1).remove(0);
+                for chunk in 0..chunks {
+                    run.chunk(
+                        &op_id,
+                        chunk * 10 * MIB,
+                        chunks * 10 * MIB,
+                        read,
+                        period * 5,
+                    );
+                }
+                run.complete(&op_id);
+            }
+            let from = run.etas.len();
+            let before = run.state.eta(run.now()).map(|eta| eta.as_secs_f64());
+            assert_eq!(before.is_none(), earlier.is_empty());
+            let op_id = run.start_ops(1).remove(0);
+            run.chunk(&op_id, 0, 1_000 * MIB, read, period * 5);
+            for (tick, &eta) in run.etas[from..].iter().take(10).enumerate() {
+                let steady = match (before, eta) {
+                    (Some(before), Some(eta)) => (eta - before).abs() < before * 0.05,
+                    (before, eta) => before == eta,
+                };
+                assert!(
+                    steady,
+                    "{earlier:?}, {period} s, {read} ticks: {before:?}, {eta:?} at tick {tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn part_of_a_chunk_is_not_the_first_bandwidth_measured() {
+        let mut run = Run::new(1, 1_000 * MIB);
+        let op_id = run.start_ops(1).remove(0);
+        run.chunk(&op_id, 0, 1_000 * MIB, 4, 200);
+        run.chunk(&op_id, 10 * MIB, 1_000 * MIB, 4, 200);
+        // Known once the second chunk has been read, and steady from then on.
+        assert!(run.etas[..203].iter().all(Option::is_none));
+        run.assert_etas(204, (1_800.0, 2_200.0), 0.05);
+    }
+
+    #[test]
+    fn the_first_chunk_read_after_a_resume_does_not_move_the_eta() {
+        for earlier in [0, 6] {
+            let mut run = Run::new(
+                1 + usize::from(earlier > 0),
+                earlier * 10 * MIB + 1_000 * MIB,
+            );
+            if earlier > 0 {
+                let op_id = run.start_ops(1).remove(0);
+                for chunk in 0..earlier {
+                    run.chunk(&op_id, chunk * 10 * MIB, earlier * 10 * MIB, 1, 200);
+                }
+                run.complete(&op_id);
+            }
+
+            let op_id = run.start_ops(1).remove(0);
+            for quarter in 1..=4 {
+                run.tick();
+                run.observe(&ExecutionEvent::ResumeHashProgress {
+                    op_id: op_id.clone(),
+                    path: path("file"),
+                    bytes_hashed: quarter * 125 * MIB,
+                    resume_offset: 500 * MIB,
+                    total_bytes: 1_000 * MIB,
+                });
+            }
+            let from = run.etas.len();
+            run.chunk(&op_id, 500 * MIB, 1_000 * MIB, 1, 200);
+            if earlier == 0 {
+                assert!(run.etas.iter().all(Option::is_none));
+            } else {
+                // 490 MiB at 10 MiB per 40 s.
+                run.assert_etas(from, (1_800.0, 2_100.0), 0.05);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_small_completions_do_not_hide_the_other_small_files() {
+        // 4 MiB files at 10 MiB/s beside 15 small files every 10 s.
+        let mut run = Run::new(1_600, 100 * 4 * MIB + 1_500 * 2 * KIB);
+        let mut big = run.start_ops(1).remove(0);
+        let mut small = run.start_ops(15);
+        for tick in 1..=100 {
+            let half = (tick - 1) % 2 + 1;
+            run.streaming_tick(&[transfer(&big, half * 2 * MIB, 4 * MIB)]);
+            if half == 2 {
+                run.complete(&big);
+                big = run.start_ops(1).remove(0);
+            }
+            if tick % 50 == 0 {
+                for op_id in &small {
+                    run.observe(&transfer(op_id, 2 * KIB, 2 * KIB));
+                    run.complete(op_id);
+                }
+                small = run.start_ops(15);
+            }
+        }
+        // The small files take 1 000 s, which the first 15 of them make known within 1 s.
+        run.assert_etas(45, (600.0, 1_100.0), 0.6);
     }
 
     /// 10 MiB read in 24 s from a slow source, reported every 600 ms, then 300 s to send it.
