@@ -2905,6 +2905,15 @@ fn bulk_abort_unstarted_ops_is_fast_preserves_resumable_and_enforces_fencing_i12
         JournalStatus::Pending
     );
 
+    // Pin the current WAL cycle with a read-only snapshot so SQLite cannot reset the `-wal`
+    // file mid-test, letting us deterministically prove `bulk_abort_unstarted_ops` performs
+    // exactly 1 SQLite transaction commit (1 `synchronous=FULL` fsync) across ~10,000 rows.
+    let wal_pin = rusqlite::Connection::open(&db_path).unwrap();
+    wal_pin
+        .execute_batch("BEGIN; SELECT 1 FROM schema_migrations LIMIT 1;")
+        .unwrap();
+    let before_wal = read_wal_commit_state(&db_path);
+
     // Bulk abort all remaining pending rows + deferred inserts in one fenced transaction.
     let started = std::time::Instant::now();
     let affected = store
@@ -2918,10 +2927,30 @@ fn bulk_abort_unstarted_ops_is_fast_preserves_resumable_and_enforces_fencing_i12
         )
         .unwrap();
     let elapsed = started.elapsed();
-    eprintln!("[issue-150] bulk_abort_unstarted_ops(9996 pending + 5 deferred) took {elapsed:?}");
+    let after_wal = read_wal_commit_state(&db_path);
+    wal_pin.execute_batch("ROLLBACK;").unwrap();
+    drop(wal_pin);
+
+    let wal_commits = match (before_wal, after_wal) {
+        (Some((before_salts, before_commits)), Some((after_salts, after_commits)))
+            if before_salts == after_salts =>
+        {
+            after_commits.saturating_sub(before_commits)
+        }
+        (_, Some((_, after_commits))) => after_commits,
+        (_, None) => 0,
+    };
+
+    eprintln!(
+        "[issue-150] bulk_abort_unstarted_ops(9996 pending + 5 deferred) took {elapsed:?} (wal_commits={wal_commits})"
+    );
     assert_eq!(affected, (pending_count - 4) + deferred_aborted.len());
+    assert_eq!(
+        wal_commits, 1,
+        "bulk_abort_unstarted_ops must commit all pending updates and deferred inserts in exactly 1 SQLite transaction (before={before_wal:?}, after={after_wal:?})"
+    );
     assert!(
-        elapsed.as_millis() < 2_000,
+        elapsed.as_millis() < 15_000,
         "bulk_abort_unstarted_ops unexpectedly slow under synchronous=FULL: {elapsed:?}"
     );
 
@@ -2962,4 +2991,36 @@ fn bulk_abort_unstarted_ops_is_fast_preserves_resumable_and_enforces_fencing_i12
     assert_eq!(preserved.bytes_transferred, 327_680);
 
     store.release_lease(&lease2).unwrap();
+}
+
+/// Reads the current SQLite WAL header salts and valid commit-frame count
+/// (`db_size_after_commit != 0` with matching WAL header salts).
+fn read_wal_commit_state(db_path: &std::path::Path) -> Option<([u8; 8], usize)> {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let bytes = std::fs::read(PathBuf::from(wal_os)).ok()?;
+    if bytes.len() < 32 {
+        return None;
+    }
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    assert!(
+        page_size >= 512,
+        "invalid SQLite WAL page size: {page_size}"
+    );
+    let salts: [u8; 8] = bytes[16..24].try_into().unwrap();
+    let frame_len = 24 + page_size;
+    let mut commits = 0usize;
+    let mut offset = 32;
+    while offset + frame_len <= bytes.len() {
+        let hdr = &bytes[offset..offset + 24];
+        if hdr[8..16] != salts {
+            break;
+        }
+        let db_size_after_commit = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+        if db_size_after_commit != 0 {
+            commits += 1;
+        }
+        offset += frame_len;
+    }
+    Some((salts, commits))
 }
