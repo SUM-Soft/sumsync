@@ -2382,7 +2382,9 @@ impl StorageEndpoint for WebDavEndpoint {
             !caps.supports_atomic_rename && total_size > WEBDAV_STREAM_BUFFER_BYTES as u64;
         let used_dir_cache = ensure_parent_dirs(self, &target_wire, path, bypass_dir_cache).await?;
 
-        let (bytes_written, stream_hash, commit_meta) = if caps.supports_atomic_rename {
+        let (bytes_written, stream_hash, readback_hash, commit_meta) = if caps
+            .supports_atomic_rename
+        {
             // --- Atomic path: exclusive temp PUT (buffered & retryable <= 8 MiB; streaming > 8 MiB) -> before_commit -> MOVE ---
             let (bytes_written, stream_hash) = if total_size <= WEBDAV_STREAM_BUFFER_BYTES as u64 {
                 let (payload, stream_hash) =
@@ -2434,10 +2436,10 @@ impl StorageEndpoint for WebDavEndpoint {
                 }
             };
 
-            if verify == VerifyPolicy::VerifyReadBack {
+            let readback_hash = if verify == VerifyPolicy::VerifyReadBack {
                 let readback = self.compute_temp_hash(op_id, path, source_hash.alg).await;
                 match readback {
-                    Ok(actual_hash) if actual_hash == source_hash => {}
+                    Ok(actual_hash) if actual_hash == source_hash => Some(actual_hash),
                     Ok(actual_hash) => {
                         let _ = send_delete_raw(self, &temp_wire, None, false).await;
                         return Err(StorageError::VerificationMismatch {
@@ -2451,7 +2453,9 @@ impl StorageEndpoint for WebDavEndpoint {
                         return Err(err);
                     }
                 }
-            }
+            } else {
+                None
+            };
 
             let overwrite = if expect_absent { "F" } else { "T" };
             let dest_if_etag = if overwrite == "T" {
@@ -2528,7 +2532,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 let _ = send_delete_raw(self, &temp_wire, None, false).await;
                 return Err(err);
             }
-            (bytes_written, stream_hash, mv.meta)
+            (bytes_written, stream_hash, readback_hash, mv.meta)
         } else {
             // --- Non-atomic path: conditional PUT (`If-None-Match: *` on create, `If-Match` on overwrite) ---
             let if_none_match = if expect_absent { Some("*") } else { None };
@@ -2613,7 +2617,7 @@ impl StorageEndpoint for WebDavEndpoint {
                 (bytes_written, stream_hash, source_hash, put_meta)
             };
 
-            if verify == VerifyPolicy::VerifyReadBack {
+            let readback_hash = if verify == VerifyPolicy::VerifyReadBack {
                 let actual_hash = self.compute_hash(path, source_hash.alg).await?;
                 if actual_hash != source_hash {
                     return Err(StorageError::VerificationMismatch {
@@ -2622,8 +2626,11 @@ impl StorageEndpoint for WebDavEndpoint {
                         actual: actual_hash.value,
                     });
                 }
-            }
-            (bytes_written, stream_hash, put_meta)
+                Some(actual_hash)
+            } else {
+                None
+            };
+            (bytes_written, stream_hash, readback_hash, put_meta)
         };
 
         // Reuse `ETag` and `Last-Modified` from the commit response headers when BOTH are present
@@ -2642,7 +2649,8 @@ impl StorageEndpoint for WebDavEndpoint {
 
         let verified_hash = match verify {
             VerifyPolicy::SizeOnly => None,
-            VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => Some(stream_hash),
+            VerifyPolicy::StreamHash => Some(stream_hash),
+            VerifyPolicy::VerifyReadBack => readback_hash,
         };
 
         Ok(WriteReceipt {

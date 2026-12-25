@@ -2068,3 +2068,36 @@ proptest::proptest! {
         proptest::prop_assert!(size.div_ceil(part) <= sumsync_remote::s3::S3_MAX_MULTIPART_PARTS);
     }
 }
+
+#[tokio::test]
+async fn verify_read_back_returns_source_hash_algorithm_quickxor() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    let ep = make_endpoint(&srv, "s3-vrb-qx", "AKIATEST", "secret", None).await;
+    ep.probe_root().await.expect("probe succeeds");
+
+    let payload = b"issue-174 quickxor readback payload".to_vec();
+    let expected_qx = compute_bytes_hash(&payload, HashAlgorithm::QuickXor);
+
+    let receipt = ep
+        .write_stream(
+            "op-vrb-qx",
+            &rel("from_onedrive.txt"),
+            payload.len() as u64,
+            1_700_000_000_000,
+            reader_of(&payload),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(expected_qx.clone()),
+        )
+        .await
+        .expect("VerifyReadBack with QuickXor succeeds");
+
+    assert_eq!(
+        receipt.verified_hash,
+        Some(expected_qx),
+        "S3 VerifyReadBack must return the verified read-back hash in source_hash.alg (QuickXor), not streaming Blake3"
+    );
+    assert!(receipt.entry.hash.is_none());
+}

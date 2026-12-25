@@ -1286,7 +1286,7 @@ impl StorageEndpoint for S3Endpoint {
             (bytes_written, stream_hash, source_hash, committed_etag)
         };
 
-        if verify == VerifyPolicy::VerifyReadBack {
+        let readback_hash = if verify == VerifyPolicy::VerifyReadBack {
             let actual_hash = self.compute_hash(path, source_hash.alg).await?;
             if actual_hash != source_hash {
                 return Err(StorageError::VerificationMismatch {
@@ -1295,7 +1295,10 @@ impl StorageEndpoint for S3Endpoint {
                     actual: actual_hash.value,
                 });
             }
-        }
+            Some(actual_hash)
+        } else {
+            None
+        };
 
         // Capture fresh post-write server LastModified + ETag so `preserves_mtime = false`
         // converges with 0 actions on immediate re-plan (**I1**).
@@ -1319,7 +1322,8 @@ impl StorageEndpoint for S3Endpoint {
 
         let verified_hash = match verify {
             VerifyPolicy::SizeOnly => None,
-            VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => Some(stream_hash),
+            VerifyPolicy::StreamHash => Some(stream_hash),
+            VerifyPolicy::VerifyReadBack => readback_hash,
         };
 
         Ok(WriteReceipt {
