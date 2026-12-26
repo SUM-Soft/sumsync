@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-26
+
+**`v0.4.2` — S3/SFTP Streaming Performance, Asymmetric Hash & R2 Timestamp Fixes, and Bulk ETA Accuracy:** upgrades S3 downloads to single SigV4-signed streaming `GetObject` requests and pipelines SFTP read/write RPCs within `SPEC.md` §13's memory budget, fixes Cloudflare R2 whole-second `LastModified` precision and asymmetric `OneDrive ↔ Remote` baseline hash persistence, stabilizes live progress ETA across buffered bulk uploads, and updates core dependencies including `russh 0.67`.
+
+### Changed
+
+- **Single streaming `GetObject` downloads for S3 (`sumsync-remote`):** Replaced the sequential `64 KiB` ranged-`GET` loop in `S3Endpoint::read_stream` with a single SigV4-signed streaming `GetObject` request over the reused `rustls` (`ring`) HTTP client, streaming zero-copy `<= 64 KiB` slices through a bounded `512 KiB` channel within `SPEC.md` §13's `<= 10 MiB` per-worker budget while retrying initial `GET` opens with fresh SigV4 signatures and preserving `If-Match`, `Range`, `206`/`Content-Range`, response `ETag`, `412`/`416`/`409`, excess-byte, and premature-EOF integrity checks (**I1–I12**) ([#152](https://github.com/SUM-Soft/sumsync/issues/152), [#170](https://github.com/SUM-Soft/sumsync/pull/170)).
+- **Pipelined SFTP read/write requests (`sumsync-remote`):** Replaced sequential stop-and-wait `64 KiB` SFTP RPCs in `SftpEndpoint` with bounded request pipelining (up to 16 concurrent `write_nowait` uploads / `1 MiB` in flight and up to 16 offset-ordered `SSH_FXP_READ` download/hash requests / `<= 1.625 MiB` total within `SPEC.md` §13's per-worker budget), handling short-read servers via discard/rewind/re-probe, awaiting all in-flight write ACKs before close/setstat/`PreCommitHook`/`VerifyReadBack`/rename, and preserving **I4**/**I12** truncation/growth and temp-cleanup guarantees ([#153](https://github.com/SUM-Soft/sumsync/issues/153), [#172](https://github.com/SUM-Soft/sumsync/pull/172)).
+- **Core dependency updates (`Cargo.toml` + `sumsync-remote`):** Updated `russh` from `0.66.2` to `0.67.1` (adapting `russh::client::Config` construction to the 0.67 `#[non_exhaustive]` API), `tokio` from `1.54.2` to `1.55.0`, and `thiserror` from `2.0.21` to `2.0.24` ([#178](https://github.com/SUM-Soft/sumsync/pull/178), [#179](https://github.com/SUM-Soft/sumsync/pull/179)).
+
+### Fixed
+
+- **S3 `ListObjectsV2` whole-second `LastModified` normalization (`sumsync-remote`):** Floored S3 timestamps in `opendal_timestamp_to_ms` to whole-second granularity (`1_000 ms`) so `ListObjectsV2` ISO-8601 fractional-second timestamps (such as Cloudflare R2's `.456Z`) match `HeadObject` RFC 7231 HTTP-date precision and `EndpointCapabilities::s3_object_store().mtime_granularity_ms`, preventing false concurrent-modification skips while preserving **I1**/**I12** ([#171](https://github.com/SUM-Soft/sumsync/issues/171), [#173](https://github.com/SUM-Soft/sumsync/pull/173)).
+- **Endpoint-compatible baseline hash persistence on asymmetric copies (`sumsync-runner` + `sumsync-remote`):** Selected endpoint-compatible baseline hashes in executor and startup reconciliation so streaming `WriteReceipt` hashes (e.g. `Blake3` on `OneDrive → S3/WebDAV/SMB/SFTP`) never overwrite endpoint-compatible transfer hashes (e.g. `QuickXorHash`) and trigger `PlanIssueKind::HashUnavailable` on subsequent plans; updated S3 and WebDAV `VerifyReadBack` `write_stream` paths to return verified read-back hashes in `source_hash.alg` ([#174](https://github.com/SUM-Soft/sumsync/issues/174), [#176](https://github.com/SUM-Soft/sumsync/pull/176)).
+- **Post-100% commit-wait tracking in bulk ETA estimator (`sumsync-cli`):** Kept post-100% WAN upload/commit wait (such as buffered single-shot S3 `PUT`s and 2-part multipart uploads) in bulk transfer time via per-operation fair-share `bulk_e2e` tracking so live progress ETA stays accurate after batches of small files ([#175](https://github.com/SUM-Soft/sumsync/issues/175), [#177](https://github.com/SUM-Soft/sumsync/pull/177)).
+
 ## [0.4.1] - 2026-12-25
 
 **`v0.4.1` — Remote Performance, Reliability, Live Progress & Fast Cancellation:** delivers major real-world performance and reliability upgrades across WebDAV, SMB2/3, S3, and SFTP — validated live against 1&1 Cloud-Speicher WebDAV, FRITZ!Box 7530 AX SMB2/3, Synology DS215j SMB2/3, OneDrive Personal, and Remote ↔ Remote (`WebDAV ↔ SMB`) jobs — plus a live TTY progress indicator and near-instant `Ctrl+C` cancellation on large plans.
@@ -170,7 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Full startup crash-recovery reconciliation, `fencing_token` split-brain hardening, `sumsync conflicts` / `sumsync versions` CLI commands, and the `proptest` chaos (`I1–I8, I10–I12`) & Linux/Windows real-OS integration suites are scheduled for `v0.2` ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
 - OneDrive Personal/Business (`sumsync-onedrive`), NAS/Cloud backends (`sumsync-remote`), and `sumsync daemon` mode are scheduled for `v0.3`–`v0.5`.
 
-[Unreleased]: https://github.com/SUM-Soft/sumsync/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/SUM-Soft/sumsync/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/SUM-Soft/sumsync/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/SUM-Soft/sumsync/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/SUM-Soft/sumsync/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/SUM-Soft/sumsync/compare/v0.3.2...v0.3.3
