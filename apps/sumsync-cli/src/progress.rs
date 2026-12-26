@@ -36,6 +36,9 @@ const MIN_MARKS: usize = 5;
 const GROUP_SPAN: Duration = Duration::from_secs(1);
 /// Smallest file whose transfer is bandwidth-bound rather than latency-bound.
 const BULK_BYTES: u64 = 1024 * 1024;
+/// Share of recent bulk time with a bulk file awaiting completion at 100% above which
+/// end-to-end bulk completion throughput is preferred over streaming throughput.
+const BULK_COMMIT_SHARE: f64 = 0.1;
 const DEFAULT_COLUMNS: usize = 80;
 /// Columns a compacted status line keeps free for the active file on narrow terminals.
 const MIN_FILE_WIDTH: usize = 10;
@@ -131,6 +134,8 @@ struct ActiveOp {
     /// `(bytes_hashed, resume_offset)` from re-reading a resumed upload's prefix until its first
     /// new bytes.
     hashing: Option<(u64, u64)>,
+    /// Already-uploaded prefix from a resumed upload; excluded from throughput metrics.
+    resumed: u64,
     /// When the operation started or last moved bytes.
     moved_at: Instant,
 }
@@ -288,6 +293,8 @@ struct ByClass {
     /// Summed sizes of the finished files of each class.
     small_size: u64,
     bulk_size: u64,
+    /// Summed sizes of successfully completed bulk files (excludes failed/skipped/cancelled).
+    bulk_completed_size: u64,
     /// Bytes sent for bulk files; only grows, so a retried stream counts again.
     bulk_moved: u64,
 }
@@ -312,6 +319,18 @@ impl Burst {
     fn is_measured(self) -> bool {
         !self.unseen_wait || self.span >= GROUP_SPAN
     }
+}
+
+/// Per-operation active bulk duration and pre-/post-100% silence.
+#[derive(Debug, Clone, Copy, Default)]
+struct BulkOpTime {
+    /// Fair-share active bulk seconds accumulated by this operation (excess pre-100% and
+    /// post-100% stalls capped to `max(MAX_SILENCE, usual_gap)`).
+    secs: f64,
+    /// Continuous time this operation has gone without advancing bytes while `< 100%`.
+    stream_silent: Duration,
+    /// Continuous time this operation has spent at 100% awaiting commit/upload completion.
+    commit_silent: Duration,
 }
 
 /// Throughput measurements of the sync phase.
@@ -343,6 +362,18 @@ struct Estimator {
     small_at: Option<Instant>,
     bytes: Average,
     bandwidth: Average,
+    /// Per-operation fair-share active bulk time and commit-wait silence.
+    bulk_ops: HashMap<String, BulkOpTime>,
+    /// Fair-share bulk seconds accumulated by completions at the current timestamp, flushed
+    /// together with `bulk_pending_bytes` so concurrent completions scale identically.
+    bulk_pending_secs: f64,
+    /// Completed newly transferred bulk bytes accumulated at the current timestamp.
+    bulk_pending_bytes: u64,
+    /// Successfully completed newly transferred bulk bytes over fair-share active bulk time
+    /// (including capped post-100% commit/upload waits).
+    bulk_e2e: Average,
+    /// Share of bulk time during which at least one bulk file was at 100% awaiting completion.
+    bulk_at_100_share: Average,
     /// Share of the overhead time during which a bulk file was in flight too.
     overlap: Average,
 }
@@ -365,7 +396,91 @@ impl Estimator {
             small_at: None,
             bytes: Average::default(),
             bandwidth: Average::default(),
+            bulk_ops: HashMap::new(),
+            bulk_pending_secs: 0.0,
+            bulk_pending_bytes: 0,
+            bulk_e2e: Average::default(),
+            bulk_at_100_share: Average::default(),
             overlap: Average::default(),
+        }
+    }
+
+    /// Credits `elapsed` across all active non-hashing bulk operations that are still within
+    /// their silence cap (`elapsed / uncapped_count`), capping excess pre-100% and post-100%
+    /// stalls beyond `max(MAX_SILENCE, usual_gap)`.
+    #[allow(clippy::cast_precision_loss)]
+    fn accrue_bulk_ops(&mut self, elapsed: Duration, active: &[ActiveOp]) {
+        if elapsed.is_zero() {
+            return;
+        }
+        let limit = MAX_SILENCE.max(self.usual_gap());
+        let mut updates: Vec<(&str, Duration)> = Vec::new();
+        for op in active {
+            if op.hashing.is_some() || !op.is_bulk() {
+                continue;
+            }
+            let entry = self.bulk_ops.entry(op.op_id.clone()).or_default();
+            let prev = if op.transferred >= op.total {
+                entry.stream_silent = Duration::ZERO;
+                entry.commit_silent
+            } else {
+                entry.commit_silent = Duration::ZERO;
+                entry.stream_silent
+            };
+            let next = prev + elapsed;
+            if op.transferred >= op.total {
+                entry.commit_silent = next;
+            } else {
+                entry.stream_silent = next;
+            }
+            let counted = next.min(limit).saturating_sub(prev.min(limit));
+            if !counted.is_zero() {
+                updates.push((op.op_id.as_str(), counted));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let share = 1.0 / updates.len() as f64;
+        for (op_id, counted) in updates {
+            if let Some(entry) = self.bulk_ops.get_mut(op_id) {
+                entry.secs += counted.as_secs_f64() * share;
+            }
+        }
+    }
+
+    /// Resets per-operation pre-100% silence after byte progress advances.
+    fn reset_bulk_stream_silence(&mut self, op_id: &str) {
+        if let Some(entry) = self.bulk_ops.get_mut(op_id) {
+            entry.stream_silent = Duration::ZERO;
+        }
+    }
+
+    /// Resets both pre-100% and post-100% silence when an operation returns to re-hashing.
+    fn reset_bulk_op_silence(&mut self, op_id: &str) {
+        if let Some(entry) = self.bulk_ops.get_mut(op_id) {
+            entry.stream_silent = Duration::ZERO;
+            entry.commit_silent = Duration::ZERO;
+        }
+    }
+
+    /// Drops tracking for an active bulk operation that failed, cancelled, or was skipped.
+    fn drop_bulk_op(&mut self, op_id: &str) {
+        self.bulk_ops.remove(op_id);
+    }
+
+    /// Records a successfully completed bulk operation's fair-share active time and newly
+    /// transferred byte count into the pending batch for the current timestamp.
+    fn complete_bulk_op(&mut self, op_id: &str, new_bytes: u64) {
+        if let Some(op_time) = self.bulk_ops.remove(op_id)
+            && new_bytes > 0
+        {
+            self.bulk_pending_secs += op_time.secs;
+            self.bulk_pending_bytes = self.bulk_pending_bytes.saturating_add(new_bytes);
+            if op_time.commit_silent >= GROUP_SPAN {
+                let limit = MAX_SILENCE.max(self.usual_gap());
+                self.remember_gap(op_time.commit_silent.min(limit));
+            }
         }
     }
 
@@ -393,8 +508,29 @@ impl Estimator {
         self.by_class = by_class;
         self.bytes.add(elapsed, bytes as f64);
 
-        if !activity.bulk {
-            // A silence ends with its transfer, however that ended.
+        // Flush any bulk completion batch accumulated at the previous timestamp before booking
+        // new completions, so simultaneous completions scale together as one sample.
+        if elapsed > Duration::ZERO && self.bulk_pending_bytes > 0 {
+            self.bulk_e2e.add(
+                Duration::from_secs_f64(self.bulk_pending_secs),
+                self.bulk_pending_bytes as f64,
+            );
+            self.bulk_pending_secs = 0.0;
+            self.bulk_pending_bytes = 0;
+        }
+
+        if activity.bulk() {
+            let at_100 = if activity.bulk_at_100 {
+                elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+            self.bulk_at_100_share.add(elapsed, at_100);
+        }
+
+        // Streaming silence is strictly isolated from post-100% commit-wait silence so neither
+        // leaks into the other's burst/gap tracking.
+        if !activity.bulk_streaming {
             self.fold_burst();
             (self.streamed, self.streamed_bytes) = (Duration::ZERO, 0);
             self.silent = Duration::ZERO;
@@ -423,7 +559,7 @@ impl Estimator {
         if small_ops > 0 {
             self.small_at = Some(self.at);
         }
-        let shared = if activity.bulk {
+        let shared = if activity.bulk() {
             other.as_secs_f64()
         } else {
             0.0
@@ -566,13 +702,52 @@ impl Estimator {
         Some((remaining_ops - remaining_bulk) / small_rate)
     }
 
+    /// Throughput used for `remaining_bytes / bandwidth` in [`Self::eta`]. Prefers end-to-end
+    /// bulk completion throughput when streaming bandwidth is unavailable or when bulk transfers
+    /// spend a material share of time at 100% awaiting commit/upload completion.
+    #[allow(clippy::cast_precision_loss)]
+    fn effective_bandwidth(&self) -> Average {
+        let mut streaming = self.current_bandwidth();
+        let usual = self.usual_gap();
+        let stream_stall = self.silent.saturating_sub(usual).min(MAX_SILENCE);
+        let commit_silent = self
+            .bulk_ops
+            .values()
+            .map(|op| op.commit_silent)
+            .max()
+            .unwrap_or(Duration::ZERO);
+        let commit_stall = commit_silent.saturating_sub(usual).min(MAX_SILENCE);
+        let mut e2e = self.bulk_e2e.clone();
+        if self.bulk_pending_bytes > 0 {
+            e2e.add(
+                Duration::from_secs_f64(self.bulk_pending_secs),
+                self.bulk_pending_bytes as f64,
+            );
+        }
+        let streaming_known = streaming.rate().is_some();
+        let e2e_known = e2e.rate().is_some();
+        let commit_heavy = self
+            .bulk_at_100_share
+            .rate()
+            .is_some_and(|share| share >= BULK_COMMIT_SHARE);
+        let stall = commit_stall.max(stream_stall);
+        if e2e_known && (!streaming_known || commit_heavy) {
+            e2e.add(stall, 0.0);
+            e2e
+        } else {
+            // Only apply commit_stall once streaming bandwidth is already measured so an
+            // unmeasured `< MIN_RATE_SPAN` accumulator is not promoted during a commit wait.
+            let applied = if streaming_known { stall } else { stream_stall };
+            streaming.add(applied, 0.0);
+            streaming
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn eta(&self, remaining_ops: usize, remaining_bytes: u64) -> Option<Duration> {
         self.ops.rate()?;
         // A silence beyond the usual gap lowers the rate, by a bounded factor.
-        let mut bandwidth = self.current_bandwidth();
-        let stalled = self.silent.saturating_sub(self.usual_gap());
-        bandwidth.add(stalled.min(MAX_SILENCE), 0.0);
+        let bandwidth = self.effective_bandwidth();
         let transfer = bandwidth
             .rate()
             .filter(|&rate| rate > 0.0 && remaining_bytes > 0)
@@ -592,13 +767,22 @@ impl Estimator {
     }
 }
 
-/// What the active operations spend time on. Neither while only resumed prefixes are re-read.
+/// What the active operations spend time on. None while only resumed prefixes are re-read.
 #[derive(Debug, Clone, Copy)]
 struct Activity {
-    /// A bulk file is in flight.
-    bulk: bool,
-    /// Something else than bulk transfers is going on: a small file, a commit, or idling.
+    /// A bulk file is still reading/streaming bytes (`transferred < total`).
+    bulk_streaming: bool,
+    /// A bulk file is at 100% awaiting commit/upload completion.
+    bulk_at_100: bool,
+    /// Something else than bulk transfers is going on: a small file, or idling.
     other: bool,
+}
+
+impl Activity {
+    /// Whether any bulk file is in flight (including while awaiting commit/upload completion).
+    fn bulk(self) -> bool {
+        self.bulk_streaming || self.bulk_at_100
+    }
 }
 
 /// Aggregated progress of one run.
@@ -655,15 +839,60 @@ impl ProgressState {
 
     pub fn observe(&mut self, event: &ExecutionEvent, now: Instant) {
         let before = self.activity();
+        // Credit elapsed time to the bulk operations that were active before this event.
+        if let Some(estimator) = &mut self.estimator {
+            let elapsed = now.saturating_duration_since(estimator.at);
+            estimator.accrue_bulk_ops(elapsed, &self.active);
+        }
         // An operation whose first bytes waited since its start has that wait, transfer
         // included, booked as overhead already; counting the bytes again would inflate the
         // bandwidth.
         let waited = matches!(event, ExecutionEvent::TransferProgress { op_id, .. }
             if self.indices.get(op_id).is_some_and(|&index| self.active[index].moved_at < now));
+        let finished = match event {
+            ExecutionEvent::ActionCompleted { op_id, .. } => Some((op_id.as_str(), true)),
+            ExecutionEvent::ActionFailed { op_id, .. }
+            | ExecutionEvent::SkippedConcurrentModification { op_id, .. }
+            | ExecutionEvent::ActionCancelled { op_id, .. } => Some((op_id.as_str(), false)),
+            _ => None,
+        };
+        let completed_bulk_id = finished.filter(|&(_, ok)| ok).map(|(id, _)| id);
+        let prev_completed_size = self.by_class.bulk_completed_size;
+        if let Some(estimator) = &mut self.estimator {
+            match event {
+                ExecutionEvent::ResumeHashProgress { op_id, .. } => {
+                    estimator.reset_bulk_op_silence(op_id);
+                }
+                ExecutionEvent::TransferProgress {
+                    op_id,
+                    bytes_transferred,
+                    ..
+                } if self
+                    .indices
+                    .get(op_id)
+                    .is_some_and(|&index| self.active[index].transferred != *bytes_transferred) =>
+                {
+                    estimator.reset_bulk_stream_silence(op_id);
+                }
+                _ => {}
+            }
+            if let Some((op_id, false)) = finished {
+                estimator.drop_bulk_op(op_id);
+            }
+        }
         self.apply(event, now);
         // Elapsed time belongs to what ran before the event.
-        let first_bulk_bytes = !waited && self.activity().bulk;
+        let first_bulk_bytes = !waited && self.activity().bulk_streaming;
         self.account(now, before, first_bulk_bytes);
+        if let Some(op_id) = completed_bulk_id
+            && let Some(estimator) = &mut self.estimator
+        {
+            let new_bytes = self
+                .by_class
+                .bulk_completed_size
+                .saturating_sub(prev_completed_size);
+            estimator.complete_bulk_op(op_id, new_bytes);
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -722,6 +951,9 @@ impl ProgressState {
                     .done_bytes
                     .saturating_sub(op.transferred)
                     .saturating_add(*bytes_transferred);
+                if *bytes_transferred < op.resumed {
+                    op.resumed = *bytes_transferred;
+                }
                 op.total = *total_bytes;
                 if op.is_bulk() {
                     self.by_class.bulk_moved = self
@@ -747,13 +979,13 @@ impl ProgressState {
                 // bytes of any other file.
                 op.hashing = Some((*bytes_hashed, *resume_offset));
                 if bytes_hashed >= resume_offset {
+                    let delta = resume_offset.saturating_sub(op.transferred);
                     self.done_bytes = self
                         .done_bytes
                         .saturating_sub(op.transferred)
                         .saturating_add(*resume_offset);
-                    self.resumed_bytes = self
-                        .resumed_bytes
-                        .saturating_add(resume_offset.saturating_sub(op.transferred));
+                    self.resumed_bytes = self.resumed_bytes.saturating_add(delta);
+                    op.resumed = op.resumed.saturating_add(delta).min(*resume_offset);
                     op.transferred = *resume_offset;
                 }
                 self.push_op(op);
@@ -766,6 +998,10 @@ impl ProgressState {
                     if op.is_bulk() {
                         self.by_class.bulk_moved =
                             self.by_class.bulk_moved.saturating_add(unreported);
+                        self.by_class.bulk_completed_size = self
+                            .by_class
+                            .bulk_completed_size
+                            .saturating_add(op.total.saturating_sub(op.resumed));
                     }
                 }
                 self.finish_op(op.as_ref());
@@ -810,6 +1046,7 @@ impl ProgressState {
             transferred: 0,
             total: 0,
             hashing: None,
+            resumed: 0,
             moved_at: now,
         })
     }
@@ -834,6 +1071,10 @@ impl ProgressState {
     pub fn sample(&mut self, now: Instant) {
         if self.phase != Phase::Sync {
             return;
+        }
+        if let Some(estimator) = &mut self.estimator {
+            let elapsed = now.saturating_duration_since(estimator.at);
+            estimator.accrue_bulk_ops(elapsed, &self.active);
         }
         let activity = self.activity();
         self.account(now, activity, false);
@@ -861,16 +1102,20 @@ impl ProgressState {
             .filter(|op| op.hashing.is_none())
             .peekable();
         let hashing_only = !self.active.is_empty() && running.peek().is_none();
-        let (mut bulk, mut small) = (false, false);
+        let (mut bulk_streaming, mut bulk_at_100, mut small) = (false, false, false);
         for op in running {
             if !op.is_bulk() {
                 small = true;
             } else if op.transferred < op.total {
-                bulk = true;
+                bulk_streaming = true;
+            } else {
+                bulk_at_100 = true;
             }
         }
+        let bulk = bulk_streaming || bulk_at_100;
         Activity {
-            bulk,
+            bulk_streaming,
+            bulk_at_100,
             other: !hashing_only && (small || !bulk),
         }
     }
@@ -878,6 +1123,8 @@ impl ProgressState {
     /// The measurements including the time since the last event or sample.
     fn estimate(&self, now: Instant) -> Option<Estimator> {
         let mut estimator = self.estimator.clone()?;
+        let elapsed = now.saturating_duration_since(estimator.at);
+        estimator.accrue_bulk_ops(elapsed, &self.active);
         estimator.account(
             now,
             self.activity(),
@@ -2103,7 +2350,8 @@ mod tests {
     }
 
     /// A file of one chunk is read at memory speed and then sent while it sits at 100%: the
-    /// read says nothing about the upload. A fast download is measured by its op rate.
+    /// read speed must not become bandwidth; its completed end-to-end duration (read + upload
+    /// wait) does. A fast download is measured by its completion throughput.
     #[test]
     fn single_chunk_uploads_do_not_turn_their_read_speed_into_bandwidth() {
         let mut run = Run::new(7, 60 * MIB + 1_000 * MIB);
@@ -2124,12 +2372,8 @@ mod tests {
                 run.tick();
             }
             let eta = run.etas.last().unwrap().unwrap();
-            if chunk == 1 {
-                // Not measured yet: the one remaining operation at the pace of the others.
-                assert!((35.0..=45.0).contains(&eta), "{eta}");
-            }
-            if chunk >= 4 {
-                let truth = seconds((100 - chunk) * 40);
+            let truth = seconds((100 - chunk) * 40);
+            if chunk == 1 || chunk >= 4 {
                 assert!(
                     (eta - truth).abs() < truth * 0.1,
                     "chunk {chunk}: {eta} {truth}"
@@ -2244,8 +2488,9 @@ mod tests {
             if earlier == 0 {
                 assert!(run.etas.iter().all(Option::is_none));
             } else {
-                // 490 MiB at 10 MiB per 40 s.
-                run.assert_etas(from, (1_800.0, 2_100.0), 0.05);
+                // 490 MiB at 10 MiB per 40 s (~1,960 s; ±10% accounts for strict MAX_SILENCE
+                // capping on the first unknown 40 s chunk of the earlier 6-chunk file).
+                run.assert_etas(from, (1_760.0, 2_100.0), 0.05);
             }
         }
     }
@@ -2380,5 +2625,786 @@ mod tests {
                 "tick {tick}"
             );
         }
+    }
+
+    /// Issue #175: ~200 small files (~11 MiB) followed by 24 x 8-13 MiB files uploaded with
+    /// concurrency 4 where local reads reach 100% rapidly and each upload spends 2-4 s waiting
+    /// in post-read commit/upload wait. ETA must stay close to actual remaining wall time
+    /// instead of collapsing to ~2 s.
+    #[test]
+    fn buffered_bulk_uploads_after_small_files_track_remaining_wall_time() {
+        const SMALL_FILES: usize = 200;
+        const SMALL_SIZE: u64 = 56 * KIB;
+        // Post-read commit/upload wait per file in ticks (2-4 s at 200 ms/tick).
+        const WAIT_TICKS: [u64; 4] = [10, 15, 20, 15];
+        let bulk_sizes: [u64; 24] = std::array::from_fn(|i| (8 + (i % 6) as u64) * MIB);
+        let total_bulk: u64 = bulk_sizes.iter().sum();
+        let total_bytes = SMALL_FILES as u64 * SMALL_SIZE + total_bulk;
+        let mut run = Run::new(SMALL_FILES + bulk_sizes.len(), total_bytes);
+
+        // 200 small files in 50 batches of 4 (~8 ops/s, 25 s).
+        for _ in 0..50 {
+            let ids = run.start_ops(4);
+            for _ in 0..2 {
+                run.tick();
+            }
+            for op_id in &ids {
+                run.observe(&transfer(op_id, SMALL_SIZE, SMALL_SIZE));
+            }
+            run.tick();
+            for op_id in &ids {
+                run.complete(op_id);
+            }
+        }
+
+        // 24 bulk files (~252 MiB total), 4 active at a time over a steady ~3.5 MiB/s uplink
+        // (each wave takes ~11-13 s total). Files <= 8 MiB read straight to 100% and spend
+        // 2-4 s in post-read commit wait; files > 8 MiB read 8 MiB, wait for part 1, read the
+        // tail to 100%, and spend 2-4 s in post-read commit/upload wait.
+        let mut checkpoints: Vec<(u64, u64, Option<f64>)> = Vec::new();
+        for (wave_idx, wave) in bulk_sizes.chunks(4).enumerate() {
+            let ids = run.start_ops(4);
+            let mut sent = [0_u64; 4];
+            let mut stage_done = [false; 4];
+            let wave_bytes: u64 = wave.iter().sum();
+            let wave_ticks = (wave_bytes * 5) / (3_584 * KIB);
+            let wave_wait = WAIT_TICKS[wave_idx % WAIT_TICKS.len()];
+            let part1_wait = wave_ticks.saturating_sub(2 + wave_wait);
+
+            let mut events = Vec::new();
+            for (i, &size) in wave.iter().enumerate() {
+                sent[i] = size.min(8 * MIB);
+                events.push(transfer(&ids[i], sent[i], size));
+                stage_done[i] = sent[i] == size;
+            }
+            run.streaming_tick(&events);
+            for _ in 0..part1_wait {
+                run.tick();
+            }
+
+            let mut tail_events = Vec::new();
+            for (i, &size) in wave.iter().enumerate() {
+                if !stage_done[i] {
+                    sent[i] = size;
+                    tail_events.push(transfer(&ids[i], sent[i], size));
+                }
+            }
+            if tail_events.is_empty() {
+                run.tick();
+            } else {
+                run.streaming_tick(&tail_events);
+            }
+
+            for _ in 0..wave_wait {
+                run.tick();
+            }
+            for op_id in &ids {
+                run.complete(op_id);
+            }
+            run.record_eta();
+            let done_bulk: u64 = bulk_sizes[..(wave_idx + 1) * 4].iter().sum();
+            checkpoints.push((run.ticks - 1, done_bulk, *run.etas.last().unwrap()));
+        }
+
+        let finish_tick = run.ticks;
+        for &(tick, done_bulk, eta) in &checkpoints[..checkpoints.len() - 1] {
+            let actual_remaining = seconds(finish_tick - tick - 1) / 5.0;
+            let eta = eta.unwrap_or_else(|| panic!("missing ETA after {done_bulk} bytes"));
+            assert!(
+                eta >= actual_remaining * 0.8 && eta <= actual_remaining * 1.25,
+                "after {} MiB (tick {tick}): ETA {eta:.1}s vs actual remaining {actual_remaining:.1}s",
+                done_bulk / MIB
+            );
+            assert!(
+                eta > 5.0,
+                "ETA collapsed to {eta:.1}s with {actual_remaining:.1}s left"
+            );
+        }
+    }
+
+    #[test]
+    fn single_concurrency_buffered_bulk_uploads_track_end_to_end_eta() {
+        // Both with a small-file prefix and without one.
+        for small_files in [0_usize, 200] {
+            const BULK_FILES: usize = 12;
+            const FILE_SIZE: u64 = 8 * MIB;
+            const SMALL_SIZE: u64 = 4 * KIB;
+            const WAIT_TICKS: u64 = 15; // 3.0 s commit/PUT wait after 0.2 s local read
+            let total_bytes = small_files as u64 * SMALL_SIZE + BULK_FILES as u64 * FILE_SIZE;
+            let mut run = Run::new(small_files + BULK_FILES, total_bytes);
+
+            for _ in 0..(small_files / 4) {
+                let ids = run.start_ops(4);
+                run.tick();
+                for op_id in &ids {
+                    run.observe(&transfer(op_id, SMALL_SIZE, SMALL_SIZE));
+                }
+                run.tick();
+                for op_id in &ids {
+                    run.complete(op_id);
+                }
+            }
+
+            let ticks_per_file = 1 + WAIT_TICKS;
+            for file in 1..=BULK_FILES {
+                let op_id = run.start_ops(1).remove(0);
+                run.streaming_tick(&[transfer(&op_id, FILE_SIZE, FILE_SIZE)]);
+                for _ in 0..WAIT_TICKS {
+                    run.tick();
+                }
+                run.complete(&op_id);
+                if (2..BULK_FILES).contains(&file) {
+                    let truth = seconds((BULK_FILES - file) as u64 * ticks_per_file) / 5.0;
+                    let eta = run.etas.last().unwrap().unwrap();
+                    assert!(
+                        (eta - truth).abs() < truth * 0.25 + 2.0,
+                        "small_files={small_files}, file={file}: eta={eta:.1}s truth={truth:.1}s"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_concurrent_small_and_buffered_bulk_uploads_do_not_double_count() {
+        // 2 workers on small files (2 every 1.0 s) alongside 2 workers on buffered 8 MiB
+        // single-PUTs (0.2 s read + 2.8 s commit wait = 3.0 s/file each, 2 every 3.0 s).
+        const SMALL_FILES: usize = 600;
+        const BULK_FILES: usize = 40;
+        const SMALL_SIZE: u64 = 2 * KIB;
+        const BULK_SIZE: u64 = 8 * MIB;
+        let mut run = Run::new(
+            SMALL_FILES + BULK_FILES,
+            SMALL_FILES as u64 * SMALL_SIZE + BULK_FILES as u64 * BULK_SIZE,
+        );
+        let mut small_done = 0;
+        let mut bulk_done = 0;
+        let mut big = run.start_ops(2);
+        let mut small = run.start_ops(2);
+
+        for tick in 1..=300 {
+            let phase = (tick - 1) % 15;
+            if phase == 0 {
+                let events: Vec<_> = big
+                    .iter()
+                    .map(|id| transfer(id, BULK_SIZE, BULK_SIZE))
+                    .collect();
+                run.streaming_tick(&events);
+            } else {
+                run.tick();
+            }
+            if phase == 14 {
+                for id in &big {
+                    run.complete(id);
+                }
+                bulk_done += 2;
+                big = run.start_ops(2);
+            }
+            if tick % 5 == 0 {
+                for id in &small {
+                    run.observe(&transfer(id, SMALL_SIZE, SMALL_SIZE));
+                    run.complete(id);
+                }
+                small_done += 2;
+                small = run.start_ops(2);
+            }
+            if tick >= 60 && tick % 15 == 0 {
+                let small_left = seconds((SMALL_FILES - small_done) as u64) / 2.0;
+                let bulk_left = seconds((BULK_FILES - bulk_done) as u64) * 1.5;
+                let truth = small_left.max(bulk_left);
+                let eta = run.etas.last().unwrap().unwrap();
+                assert!(
+                    eta >= truth * 0.75 && eta <= truth * 1.25,
+                    "tick {tick}: eta={eta:.1}s truth={truth:.1}s (small={small_left:.1}s bulk={bulk_left:.1}s)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stall_failure_cancel_and_skip_during_commit_wait_clean_up_properly() {
+        const FILE_SIZE: u64 = 8 * MIB;
+        for outcome in ["fail", "cancel", "skip"] {
+            let mut run = Run::new(20, 20 * FILE_SIZE);
+            // Establish a healthy baseline: 2 files, each 0.2 s read + 2.8 s commit wait.
+            for _ in 0..2 {
+                let op_id = run.start_ops(1).remove(0);
+                run.streaming_tick(&[transfer(&op_id, FILE_SIZE, FILE_SIZE)]);
+                for _ in 0..14 {
+                    run.tick();
+                }
+                run.complete(&op_id);
+            }
+            let baseline_eta = run.etas.last().unwrap().unwrap();
+
+            // Next file hits 100% and stalls for 60 s: ETA rises by a bounded factor.
+            let stalled = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&stalled, FILE_SIZE, FILE_SIZE)]);
+            for _ in 0..300 {
+                run.tick();
+            }
+            let stalled_eta = run.etas.last().unwrap().unwrap();
+            assert!(
+                stalled_eta > baseline_eta && stalled_eta < baseline_eta * 6.0,
+                "{outcome}: baseline={baseline_eta:.1}s stalled={stalled_eta:.1}s"
+            );
+
+            let done_before = run.state.done_ops;
+            match outcome {
+                "fail" => run.observe(&ExecutionEvent::ActionFailed {
+                    op_index: 0,
+                    op_id: stalled,
+                    path: path("file"),
+                }),
+                "cancel" => run.observe(&ExecutionEvent::ActionCancelled {
+                    op_index: 0,
+                    op_id: stalled,
+                    path: path("file"),
+                }),
+                "skip" => run.observe(&ExecutionEvent::SkippedConcurrentModification {
+                    op_id: stalled,
+                    path: path("file"),
+                    side: Side::Left,
+                }),
+                _ => unreachable!(),
+            }
+            if outcome == "cancel" {
+                assert_eq!(run.state.done_ops, done_before);
+            } else {
+                assert_eq!(run.state.done_ops, done_before + 1);
+            }
+            assert_eq!(
+                run.state.by_class.bulk_completed_size,
+                2 * FILE_SIZE,
+                "{outcome}: unsuccessful op must not add to bulk_completed_size"
+            );
+
+            // Subsequent healthy file must not inherit the dropped stall silence.
+            let next = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&next, FILE_SIZE, FILE_SIZE)]);
+            for _ in 0..14 {
+                run.tick();
+            }
+            run.complete(&next);
+            let recovered_eta = run.etas.last().unwrap().unwrap();
+            assert!(
+                recovered_eta <= baseline_eta * 1.15,
+                "{outcome}: recovered={recovered_eta:.1}s baseline={baseline_eta:.1}s"
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_buffered_bulk_upload_excludes_resumed_prefix_from_e2e_rate() {
+        // 1) 92 MiB resumed + 8 MiB newly uploaded in 3 s (0.2 s read + 2.8 s commit wait).
+        //    Only the 8 MiB new payload counts toward bulk_e2e (~2.67 MiB/s), never 100 MiB.
+        let mut run = Run::new(3, 100 * MIB + 100 * MIB + 80 * MIB);
+        let op_id = run.start_ops(1).remove(0);
+        run.observe(&ExecutionEvent::ResumeHashProgress {
+            op_id: op_id.clone(),
+            path: path("big.bin"),
+            bytes_hashed: 92 * MIB,
+            resume_offset: 92 * MIB,
+            total_bytes: 100 * MIB,
+        });
+        run.tick();
+        run.streaming_tick(&[transfer(&op_id, 100 * MIB, 100 * MIB)]);
+        for _ in 0..14 {
+            run.tick();
+        }
+        run.complete(&op_id);
+        assert_eq!(run.state.by_class.bulk_completed_size, 8 * MIB);
+
+        // 2) 100% resumed file adds 0 bytes to bulk_completed_size.
+        let full_resumed = run.start_ops(1).remove(0);
+        run.observe(&ExecutionEvent::ResumeHashProgress {
+            op_id: full_resumed.clone(),
+            path: path("done.bin"),
+            bytes_hashed: 100 * MIB,
+            resume_offset: 100 * MIB,
+            total_bytes: 100 * MIB,
+        });
+        run.complete(&full_resumed);
+        assert_eq!(run.state.by_class.bulk_completed_size, 8 * MIB);
+        run.record_eta();
+
+        // Remaining 80 MiB at ~2.67 MiB/s is ~30 s (would collapse to ~2.4 s if 100 MiB counted).
+        let eta = run.etas.last().unwrap().unwrap();
+        assert!((24.0..=36.0).contains(&eta), "eta={eta:.1}s");
+
+        // 3) Retry restarting from 0 clamps op.resumed so re-uploaded bytes count in full.
+        let mut retry_run = Run::new(1, 10 * MIB);
+        let retried = retry_run.start_ops(1).remove(0);
+        retry_run.observe(&ExecutionEvent::ResumeHashProgress {
+            op_id: retried.clone(),
+            path: path("retry.bin"),
+            bytes_hashed: 8 * MIB,
+            resume_offset: 8 * MIB,
+            total_bytes: 10 * MIB,
+        });
+        retry_run.observe(&transfer(&retried, 0, 10 * MIB));
+        retry_run.streaming_tick(&[transfer(&retried, 10 * MIB, 10 * MIB)]);
+        retry_run.complete(&retried);
+        assert_eq!(retry_run.state.by_class.bulk_completed_size, 10 * MIB);
+    }
+
+    #[test]
+    fn new_bulk_file_starting_while_another_waits_at_100_does_not_leak_silence() {
+        // Part A: File A waits 5 s at 100%. File B starts and reads a 10 MiB first chunk in
+        // 0.2 s (< 1 s). File A's commit silence must not leak into streaming `add_bulk()`.
+        let mut run = Run::new(2, 8 * MIB + 1_000 * MIB);
+        let a = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&a, 8 * MIB, 8 * MIB)]);
+        for _ in 0..25 {
+            run.tick();
+        }
+        assert_eq!(run.state.estimator.as_ref().unwrap().silent, Duration::ZERO);
+
+        let b = run.start_ops(1).remove(0);
+        run.tick(); // File B started, waiting 200 ms before its first report.
+        run.streaming_tick(&[transfer(&b, 10 * MIB, 1_000 * MIB)]);
+        let est = run.state.estimator.as_ref().unwrap();
+        assert!(
+            est.current_bandwidth().rate().is_none(),
+            "disk-speed first chunk must not be booked as streaming bandwidth: {:?}",
+            est.current_bandwidth().rate()
+        );
+        // Silence stayed strictly on File A's commit_silent, not streaming `silent`.
+        assert_eq!(est.silent, Duration::ZERO);
+
+        // Part B: A failed stream's 60 s silence must not leak into `remember_gap` when a
+        // concurrent file sitting at 100% completes.
+        let mut run = Run::new(3, 100 * MIB + 8 * MIB + 100 * MIB);
+        let committed = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&committed, 8 * MIB, 8 * MIB)]);
+        let stalled_stream = run.start_ops(1).remove(0);
+        run.progress_tick(&transfer(&stalled_stream, 2 * MIB, 100 * MIB));
+        for _ in 0..300 {
+            run.tick();
+        }
+        run.observe(&ExecutionEvent::ActionFailed {
+            op_index: 0,
+            op_id: stalled_stream,
+            path: path("stalled.bin"),
+        });
+        run.complete(&committed);
+        let est = run.state.estimator.as_ref().unwrap();
+        assert!(
+            est.usual_gap() <= MAX_SILENCE * 3 / 2,
+            "failed stream silence leaked into usual_gap: {:?}",
+            est.usual_gap()
+        );
+        // The streaming silence tracker must be cleared once the stream failed.
+        assert_eq!(est.silent, Duration::ZERO);
+    }
+
+    #[test]
+    fn long_completed_commit_wait_stall_caps_excess_silence_and_recovers() {
+        const FILE_SIZE: u64 = 8 * MIB;
+        let mut run = Run::new(20, 20 * FILE_SIZE);
+        // 3 healthy files: 0.2 s read + 2.8 s commit wait = 3.0 s each (~2.67 MiB/s).
+        for _ in 0..3 {
+            let op_id = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&op_id, FILE_SIZE, FILE_SIZE)]);
+            for _ in 0..14 {
+                run.tick();
+            }
+            run.complete(&op_id);
+        }
+        run.record_eta();
+        let baseline_eta = run.etas.last().unwrap().unwrap();
+
+        // 1 file stalls at 100% for 300 s and eventually completes: excess beyond
+        // max(MAX_SILENCE, usual_gap) = 20 s must be capped out of bulk_e2e and usual_gap.
+        let stalled = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&stalled, FILE_SIZE, FILE_SIZE)]);
+        for _ in 0..1_500 {
+            run.tick();
+        }
+        run.complete(&stalled);
+        run.record_eta();
+        let after_stall_eta = run.etas.last().unwrap().unwrap();
+        // Without capping, 8 MiB / 300 s would push ETA past 1,500 s.
+        assert!(
+            after_stall_eta < baseline_eta * 5.0,
+            "uncapped stall crushed ETA: baseline={baseline_eta:.1}s after_stall={after_stall_eta:.1}s"
+        );
+        let usual = run.state.estimator.as_ref().unwrap().usual_gap();
+        assert!(
+            usual <= MAX_SILENCE * 3 / 2,
+            "transient stall poisoned usual_gap: {usual:?}"
+        );
+
+        // Next 8 healthy files (24 s > 20 s smoothing window) recover cleanly toward ~2.67 MiB/s.
+        for _ in 0..8 {
+            let op_id = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&op_id, FILE_SIZE, FILE_SIZE)]);
+            for _ in 0..14 {
+                run.tick();
+            }
+            run.complete(&op_id);
+        }
+        run.record_eta();
+        let recovered_eta = run.etas.last().unwrap().unwrap();
+        let truth = seconds(8 * 3);
+        assert!(
+            (recovered_eta - truth).abs() < truth * 0.25,
+            "recovered={recovered_eta:.1}s truth={truth:.1}s"
+        );
+    }
+
+    #[test]
+    fn staggered_concurrent_large_and_small_bulk_uploads_do_not_spike_e2e_rate() {
+        // Case A: 4 x 100 MiB uploads sharing a 4 MiB/s uplink, starting/finishing 1 s apart
+        // with a 3 s commit wait at 100% (so bulk_at_100_share >= 0.1).
+        let mut run = Run::new(8, 8 * 100 * MIB);
+        let mut ops: Vec<(String, u64, u64)> = Vec::new(); // (id, started_tick, done_bytes)
+        let mut remaining_to_start = 4_usize;
+        for tick in 0..530_u64 {
+            if remaining_to_start > 0 && tick % 5 == 0 {
+                let id = run.start_ops(1).remove(0);
+                ops.push((id, tick, 0));
+                remaining_to_start -= 1;
+            }
+            let mut events = Vec::new();
+            for (id, started, done) in &mut ops {
+                let age = tick - *started;
+                // 97 s streaming (~485 ticks) at 1 MiB/s each (4 MiB/s combined), then 3 s commit.
+                let target = ((age * 100 * MIB) / 485).min(100 * MIB);
+                if target > *done {
+                    *done = target;
+                    events.push(transfer(id, *done, 100 * MIB));
+                }
+            }
+            if events.is_empty() {
+                run.tick();
+            } else {
+                run.streaming_tick(&events);
+            }
+            let mut completed_ids = Vec::new();
+            ops.retain(|(id, started, _)| {
+                if tick - *started >= 500 {
+                    completed_ids.push(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in &completed_ids {
+                run.complete(id);
+                run.record_eta();
+                let eta = run.etas.last().unwrap().unwrap();
+                // 4..7 files left (~400..700 MiB at 4 MiB/s = 100..175 s); never spikes down.
+                assert!(
+                    (90.0..=220.0).contains(&eta),
+                    "tick {tick}: staggered completion spiked ETA to {eta:.1}s"
+                );
+            }
+        }
+
+        // Case B: 500 MiB upload completing 1 s after a concurrent 8 MiB buffered upload
+        // over a steady 4 MiB/s uplink (2 MiB/s each while overlapping, 4 MiB/s alone).
+        let mut run = Run::new(3, 500 * MIB + 8 * MIB + 400 * MIB);
+        let big = run.start_ops(1).remove(0);
+        // 123 s alone (492 MiB at 4 MiB/s = 615 ticks).
+        let mut big_sent = 0_u64;
+        for _ in 0..615 {
+            big_sent += 800 * KIB; // ~4 MiB/s per 200 ms tick
+            run.progress_tick(&transfer(&big, big_sent.min(500 * MIB), 500 * MIB));
+        }
+        // Small 8 MiB buffered file runs alongside the last 8 MiB of the 500 MiB file (4 s).
+        let small = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&small, 8 * MIB, 8 * MIB)]);
+        for _ in 0..19 {
+            big_sent = (big_sent + 400 * KIB).min(500 * MIB);
+            run.progress_tick(&transfer(&big, big_sent, 500 * MIB));
+        }
+        run.complete(&small);
+        for _ in 0..5 {
+            run.tick();
+        }
+        run.complete(&big);
+        run.record_eta();
+        // Remaining 400 MiB at 4 MiB/s = 100 s (never collapsing to ~20 s!).
+        let eta = run.etas.last().unwrap().unwrap();
+        assert!((80.0..=125.0).contains(&eta), "eta={eta:.1}s");
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn completed_multipart_upload_with_pre_100_stall_caps_excess_silence() {
+        // 3 healthy 12 MiB 2-part uploads (~3.0 s each = 4 MiB/s).
+        let mut run = Run::new(20, 20 * 12 * MIB);
+        for _ in 0..3 {
+            let op_id = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&op_id, 8 * MIB, 12 * MIB)]);
+            for _ in 0..9 {
+                run.tick();
+            }
+            run.streaming_tick(&[transfer(&op_id, 12 * MIB, 12 * MIB)]);
+            for _ in 0..4 {
+                run.tick();
+            }
+            run.complete(&op_id);
+        }
+        run.record_eta();
+        let baseline_eta = run.etas.last().unwrap().unwrap();
+
+        // Next 12 MiB upload stalls for 300 s between part 1 and part 2, then finishes.
+        let stalled = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&stalled, 8 * MIB, 12 * MIB)]);
+        for _ in 0..1_500 {
+            run.tick();
+        }
+        run.streaming_tick(&[transfer(&stalled, 12 * MIB, 12 * MIB)]);
+        for _ in 0..4 {
+            run.tick();
+        }
+        run.complete(&stalled);
+        run.record_eta();
+        let after_stall_eta = run.etas.last().unwrap().unwrap();
+        // Excess silence beyond max(20 s, usual_gap) must be capped (not 300 s -> ~4,800 s).
+        assert!(
+            after_stall_eta < 400.0,
+            "uncapped pre-100% stall crushed ETA: baseline={baseline_eta:.1}s after_stall={after_stall_eta:.1}s"
+        );
+        // Verify bulk_e2e itself capped the pre-100% stall instead of absorbing 300 s.
+        let mut e2e = run.state.estimator.as_ref().unwrap().bulk_e2e.clone();
+        let est = run.state.estimator.as_ref().unwrap();
+        if est.bulk_pending_bytes > 0 {
+            e2e.add(
+                Duration::from_secs_f64(est.bulk_pending_secs),
+                est.bulk_pending_bytes as f64,
+            );
+        }
+        let e2e_rate = e2e.rate().unwrap();
+        assert!(
+            e2e_rate > 1.0 * MIB as f64,
+            "uncapped pre-100% stall crushed bulk_e2e: {:.2} MiB/s",
+            e2e_rate / MIB as f64
+        );
+    }
+
+    #[test]
+    fn resume_hash_progress_clears_stale_commit_wait_silence() {
+        let mut run = Run::new(10, 10 * 8 * MIB);
+        // Establish healthy 3 s baseline (~2.67 MiB/s).
+        for _ in 0..2 {
+            let op_id = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&op_id, 8 * MIB, 8 * MIB)]);
+            for _ in 0..14 {
+                run.tick();
+            }
+            run.complete(&op_id);
+        }
+        run.record_eta();
+        let baseline_eta = run.etas.last().unwrap().unwrap();
+
+        // File stalls at 100% for 60 s, then returns to ResumeHashProgress (re-hashing).
+        let op_id = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&op_id, 8 * MIB, 8 * MIB)]);
+        for _ in 0..300 {
+            run.tick();
+        }
+        assert!(run.etas.last().unwrap().unwrap() > baseline_eta * 1.5);
+
+        run.observe(&ExecutionEvent::ResumeHashProgress {
+            op_id: op_id.clone(),
+            path: path("retry.bin"),
+            bytes_hashed: 4 * MIB,
+            resume_offset: 4 * MIB,
+            total_bytes: 8 * MIB,
+        });
+        run.record_eta();
+        let est = run.state.estimator.as_ref().unwrap();
+        assert_eq!(est.bulk_ops[&op_id].commit_silent, Duration::ZERO);
+        assert_eq!(est.bulk_ops[&op_id].stream_silent, Duration::ZERO);
+        // Stale stall penalty must be cleared immediately while re-hashing.
+        let during_hash_eta = run.etas.last().unwrap().unwrap();
+        assert!(
+            during_hash_eta <= baseline_eta * 1.15,
+            "stale commit stall persisted during re-hash: baseline={baseline_eta:.1}s during={during_hash_eta:.1}s"
+        );
+    }
+
+    #[test]
+    fn hung_workers_past_cap_do_not_inflate_healthy_bulk_worker_rate() {
+        const FILE_SIZE: u64 = 8 * MIB;
+        let mut run = Run::new(20, 20 * FILE_SIZE);
+        // 3 workers hang at 100% well past MAX_SILENCE (20 s).
+        let hung = run.start_ops(3);
+        let events: Vec<_> = hung
+            .iter()
+            .map(|id| transfer(id, FILE_SIZE, FILE_SIZE))
+            .collect();
+        run.streaming_tick(&events);
+        for _ in 0..120 {
+            run.tick();
+        }
+
+        // 1 healthy worker completes 6 x 8 MiB files, 3.0 s each (~2.67 MiB/s true rate).
+        for _ in 0..6 {
+            let healthy = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&healthy, FILE_SIZE, FILE_SIZE)]);
+            for _ in 0..14 {
+                run.tick();
+            }
+            run.complete(&healthy);
+        }
+        // Fail the 3 hung workers.
+        for id in hung {
+            run.observe(&ExecutionEvent::ActionFailed {
+                op_index: 0,
+                op_id: id,
+                path: path("hung.bin"),
+            });
+        }
+        run.record_eta();
+        // Remaining 11 files x 8 MiB = 88 MiB at 2.67 MiB/s -> 33 s.
+        // Without excluding capped workers from the divisor, rate would inflate up to 4x (~8 s).
+        let eta = run.etas.last().unwrap().unwrap();
+        assert!(
+            (24.0..=45.0).contains(&eta),
+            "hung workers inflated healthy rate: eta={eta:.1}s (expected ~33.0s)"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn completed_stall_with_zero_longest_gap_caps_excess_silence() {
+        // Case A: fast buffered bulk uploads with < 1 s commit waits (longest_gap stays zero).
+        let mut run = Run::new(20, 20 * 8 * MIB);
+        for _ in 0..3 {
+            let op_id = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&op_id, 8 * MIB, 8 * MIB)]);
+            for _ in 0..3 {
+                run.tick();
+            }
+            run.complete(&op_id);
+        }
+        assert_eq!(
+            run.state.estimator.as_ref().unwrap().longest_gap(),
+            Duration::ZERO
+        );
+
+        let stalled = run.start_ops(1).remove(0);
+        run.streaming_tick(&[transfer(&stalled, 8 * MIB, 8 * MIB)]);
+        for _ in 0..1_500 {
+            run.tick();
+        }
+        run.complete(&stalled);
+        run.record_eta();
+        let est = run.state.estimator.as_ref().unwrap();
+        let mut e2e = est.bulk_e2e.clone();
+        if est.bulk_pending_bytes > 0 {
+            e2e.add(
+                Duration::from_secs_f64(est.bulk_pending_secs),
+                est.bulk_pending_bytes as f64,
+            );
+        }
+        // 8 MiB capped to 20 s = 0.4 MiB/s minimum (uncapped 300 s would drop to ~0.026 MiB/s).
+        let e2e_rate = e2e.rate().unwrap();
+        assert!(
+            e2e_rate > 0.35 * MIB as f64,
+            "uncapped stall with zero longest_gap crushed bulk_e2e: {:.3} MiB/s",
+            e2e_rate / MIB as f64
+        );
+
+        // Case B: after continuous streaming clears `gaps`, a completed 300 s post-100% stall
+        // is still capped to MAX_SILENCE.
+        let mut run = Run::new(5, 5 * 20 * MIB);
+        let streamer = run.start_ops(1).remove(0);
+        for step in 1..=20 {
+            run.progress_tick(&transfer(&streamer, step * MIB, 20 * MIB));
+        }
+        for _ in 0..1_500 {
+            run.tick();
+        }
+        run.complete(&streamer);
+        run.record_eta();
+        let est = run.state.estimator.as_ref().unwrap();
+        let mut e2e = est.bulk_e2e.clone();
+        if est.bulk_pending_bytes > 0 {
+            e2e.add(
+                Duration::from_secs_f64(est.bulk_pending_secs),
+                est.bulk_pending_bytes as f64,
+            );
+        }
+        // 20 MiB over ~24 s (4 s stream + 20 s cap) ~= 0.83 MiB/s (uncapped 304 s ~= 0.066 MiB/s).
+        let e2e_rate = e2e.rate().unwrap();
+        assert!(
+            e2e_rate > 0.5 * MIB as f64,
+            "uncapped stall after continuous streaming crushed bulk_e2e: {:.3} MiB/s",
+            e2e_rate / MIB as f64
+        );
+    }
+
+    #[test]
+    fn hung_workers_with_fast_commit_waits_do_not_inflate_healthy_rate() {
+        const FILE_SIZE: u64 = 8 * MIB;
+        let mut run = Run::new(20, 20 * FILE_SIZE);
+        // 3 workers hang at 100% well past MAX_SILENCE (20 s) while longest_gap() is zero.
+        let hung = run.start_ops(3);
+        let events: Vec<_> = hung
+            .iter()
+            .map(|id| transfer(id, FILE_SIZE, FILE_SIZE))
+            .collect();
+        run.streaming_tick(&events);
+        for _ in 0..120 {
+            run.tick();
+        }
+        assert_eq!(
+            run.state.estimator.as_ref().unwrap().longest_gap(),
+            Duration::ZERO
+        );
+
+        // 1 healthy worker completes 6 x 8 MiB files with 0.8 s (< GROUP_SPAN) commit waits
+        // (1.0 s total each = 8.0 MiB/s true rate).
+        for _ in 0..6 {
+            let healthy = run.start_ops(1).remove(0);
+            run.streaming_tick(&[transfer(&healthy, FILE_SIZE, FILE_SIZE)]);
+            for _ in 0..4 {
+                run.tick();
+            }
+            run.complete(&healthy);
+        }
+        for id in hung {
+            run.observe(&ExecutionEvent::ActionFailed {
+                op_index: 0,
+                op_id: id,
+                path: path("hung.bin"),
+            });
+        }
+        run.record_eta();
+        // Remaining 11 files x 8 MiB = 88 MiB at 8.0 MiB/s -> 11 s.
+        // Without capping hung workers when longest_gap() is zero, rate inflates up to 4x (~2.75 s).
+        let eta = run.etas.last().unwrap().unwrap();
+        assert!(
+            (8.0..=16.0).contains(&eta),
+            "hung workers inflated healthy rate with zero longest_gap: eta={eta:.1}s (expected ~11.0s)"
+        );
+    }
+
+    #[test]
+    fn first_streaming_bulk_file_stall_at_100_lowers_eta_bounded() {
+        // 10 x 100 MiB files. The very first bulk file streams steadily at 10 MiB/s (so
+        // streaming_known == true while e2e_known == false), then hangs at 100% awaiting commit.
+        let mut run = Run::new(10, 10 * 100 * MIB);
+        let first = run.start_ops(1).remove(0);
+        for step in 1..=50 {
+            run.progress_tick(&transfer(&first, step * 2 * MIB, 100 * MIB));
+        }
+        let before_stall = run.etas.last().unwrap().unwrap();
+        assert!((85.0..=95.0).contains(&before_stall), "{before_stall:.1}s");
+
+        // Hang at 100% for 60 s: ETA must rise (not stay frozen) by a bounded factor.
+        for _ in 0..300 {
+            run.tick();
+        }
+        let during_stall = run.etas.last().unwrap().unwrap();
+        assert!(
+            during_stall > before_stall * 1.5 && during_stall < before_stall * 4.0,
+            "before={before_stall:.1}s during={during_stall:.1}s"
+        );
     }
 }
