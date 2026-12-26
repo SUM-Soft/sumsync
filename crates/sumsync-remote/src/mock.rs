@@ -1,5 +1,5 @@
 //! In-process, filesystem-backed SFTP v3 server for SumSync integration tests
-//! (`docs/specs/remote.md` §8.5). Built on `russh 0.66` (pure-Rust SSH server) +
+//! (`docs/specs/remote.md` §8.5). Built on `russh 0.67` (pure-Rust SSH server) +
 //! `russh-sftp 4.0` (`russh_sftp::server`), serving a local temporary directory as the SFTP root.
 //!
 //! This is test infrastructure modelled on `sumsync-onedrive::mock` (the stateful Graph mock):
@@ -544,12 +544,11 @@ impl TestSftpServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
 
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time: std::time::Duration::from_millis(0),
-            auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
-            keys: vec![host_key.clone()],
-            ..russh::server::Config::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.auth_rejection_time = std::time::Duration::from_millis(0);
+        config.auth_rejection_time_initial = Some(std::time::Duration::from_millis(0));
+        config.keys = vec![host_key.clone()];
+        let config = Arc::new(config);
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let shared = Arc::new(ServerShared::new(advertise_posix_rename));

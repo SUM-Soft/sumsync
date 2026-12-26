@@ -1,7 +1,7 @@
 //! Pure-Rust SSH/SFTP connection establishment, authentication, and the bounded, reconnecting
 //! session pool for [`crate::sftp::SftpEndpoint`] (`docs/specs/remote.md` §8.4.1).
 //!
-//! Builds on `russh 0.66` (pure-Rust SSH transport with the `ring` backend — zero
+//! Builds on `russh 0.67` (pure-Rust SSH transport with the `ring` backend — zero
 //! `aws-lc-sys`/`libssh2-sys`/OpenSSL) and `russh-sftp 4.0` (`RawSftpSession` over the SFTP
 //! subsystem channel). Each pooled session owns one authenticated `russh` `Handle` plus one
 //! `RawSftpSession`; the pool is bounded by `max_concurrency` and transparently reconnects when
@@ -134,12 +134,11 @@ pub(crate) async fn connect_session(spec: &SessionSpec) -> Result<PooledSession,
         host: spec.host.clone(),
         port: spec.port,
     };
-    let config = Arc::new(russh::client::Config {
-        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
-        keepalive_max: SSH_KEEPALIVE_MAX,
-        inactivity_timeout: Some(SSH_INACTIVITY_TIMEOUT),
-        ..russh::client::Config::default()
-    });
+    let mut config = russh::client::Config::default();
+    config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+    config.keepalive_max = SSH_KEEPALIVE_MAX;
+    config.inactivity_timeout = Some(SSH_INACTIVITY_TIMEOUT);
+    let config = Arc::new(config);
 
     let establish = async {
         let mut handle = russh::client::connect(config, (spec.host.as_str(), spec.port), handler)
