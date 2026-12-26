@@ -1,6 +1,6 @@
 [package]
 name = "sumsync-remote"
-description = "Pure-Rust NAS & cloud backends for SumSync: shared profile/URI validation, dynamic case-sensitivity probing, NFC collision helpers, canonical remote error classification, SFTP backend (russh 0.66 + russh-sftp 3.0), WebDAV backend (opendal 0.57 + rustls ring), S3 backend (opendal 0.57 + rustls ring), and SMB2/3 backend (smb2 0.35)"
+description = "Pure-Rust NAS & cloud backends for SumSync: shared profile/URI validation, dynamic case-sensitivity probing, NFC collision helpers, canonical remote error classification, SFTP backend (russh 0.67 + russh-sftp 4.0), WebDAV backend (opendal 0.57 + rustls ring), S3 backend (opendal 0.57 + rustls ring), and SMB2/3 backend (smb2 0.35)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
