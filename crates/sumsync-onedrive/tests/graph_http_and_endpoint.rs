@@ -1286,6 +1286,133 @@ async fn graph_client_shared_throttle_coordinator_pauses_sibling_workers_on_429(
     );
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn graph_request_timeout_defaults_validation_and_streaming_idle_read_semantics() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Default request_timeout is 60s and zero is rejected fail-closed.
+    assert_eq!(
+        GraphClientConfig::default().request_timeout,
+        Duration::from_secs(60)
+    );
+    let zero_cfg = GraphClientConfig::with_base_url("http://127.0.0.1:1/v1.0")
+        .with_request_timeout(Duration::ZERO);
+    let err = GraphClient::new(zero_cfg, Arc::new(StaticTokenProvider::new(SECRET_TOKEN)))
+        .expect_err("zero request_timeout must be rejected");
+    assert!(
+        matches!(err, StorageError::Permanent(ref msg) if msg.contains("request_timeout")),
+        "expected Permanent error mentioning request_timeout, got: {err:?}"
+    );
+
+    // 2. Streaming client uses per-read idle `read_timeout` (NOT whole-request `.timeout()`),
+    //    so a trickling download whose total duration exceeds `request_timeout` succeeds as long
+    //    as individual reads arrive faster than `request_timeout`.
+    let trickle_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind trickle server");
+    let trickle_addr = trickle_listener.local_addr().expect("trickle local_addr");
+    let trickle_task = tokio::spawn(async move {
+        // Serve 2 connections: first for `send_stream` (succeeds), second for `send` (times out).
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = trickle_listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let chunks = [b"chunk0-", b"chunk1-", b"chunk2-", b"chunk3-", b"chunk4!"];
+                let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(header.as_bytes()).await.is_err() {
+                    continue;
+                }
+                for chunk in chunks {
+                    // 120ms between chunks x 5 = 600ms total (> 350ms request_timeout),
+                    // while each inter-chunk gap (120ms) stays well below 350ms.
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if stream.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        }
+    });
+
+    let mut cfg = GraphClientConfig::with_base_url(format!("http://{trickle_addr}/v1.0"))
+        .with_request_timeout(Duration::from_millis(350));
+    cfg.max_retries = 0;
+    cfg.connect_timeout = Duration::from_secs(2);
+    let client = GraphClient::new(cfg, Arc::new(StaticTokenProvider::new(SECRET_TOKEN)))
+        .expect("build trickle client");
+
+    // (a) `send_stream` succeeds despite 600ms total transfer > 350ms request_timeout!
+    let mut streamed = client
+        .send_stream(GraphRequest::get("/me/drive/items/slow/content"))
+        .await
+        .expect("streaming download must succeed while chunks trickle faster than read_timeout");
+    let mut downloaded = Vec::new();
+    streamed
+        .reader
+        .read_to_end(&mut downloaded)
+        .await
+        .expect("read full trickling stream");
+    assert_eq!(downloaded, b"chunk0-chunk1-chunk2-chunk3-chunk4!");
+
+    // (b) `send` (JSON metadata client) enforces whole-request `.timeout(request_timeout)` and
+    //     aborts when total duration exceeds 350ms.
+    let err = client
+        .send(GraphRequest::get("/me/drive/items/slow"))
+        .await
+        .expect_err("buffered JSON metadata call must enforce whole-request timeout");
+    assert!(
+        matches!(err, StorageError::Transient(_)),
+        "expected Transient timeout on buffered JSON call, got: {err:?}"
+    );
+    let _ = trickle_task.await;
+
+    // 3. Streaming download DOES abort when the server goes idle longer than `read_timeout`.
+    let idle_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind idle server");
+    let idle_addr = idle_listener.local_addr().expect("idle local_addr");
+    let idle_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = idle_listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial",
+                )
+                .await;
+            let _ = stream.flush().await;
+            // Hold open without sending more bytes so read_timeout fires.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let mut idle_cfg = GraphClientConfig::with_base_url(format!("http://{idle_addr}/v1.0"))
+        .with_request_timeout(Duration::from_millis(250));
+    idle_cfg.max_retries = 0;
+    idle_cfg.connect_timeout = Duration::from_secs(2);
+    let idle_client = GraphClient::new(idle_cfg, Arc::new(StaticTokenProvider::new(SECRET_TOKEN)))
+        .expect("build idle client");
+
+    let mut idle_stream = idle_client
+        .send_stream(GraphRequest::get("/me/drive/items/stalled/content"))
+        .await
+        .expect("initial headers arrive promptly");
+    let mut buf = Vec::new();
+    let read_err = idle_stream
+        .reader
+        .read_to_end(&mut buf)
+        .await
+        .expect_err("stalled streaming read must time out");
+    assert_eq!(read_err.kind(), std::io::ErrorKind::Other);
+    idle_task.abort();
+}
+
 fn format_imf_fixdate(unix_secs: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

@@ -163,6 +163,14 @@ impl GraphClientConfig {
             ..Self::default()
         }
     }
+
+    /// Overrides the per-request HTTP timeout (applied as whole-request `.timeout()` on JSON
+    /// metadata calls and per-read idle `.read_timeout()` on streaming transfers).
+    #[must_use]
+    pub const fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -723,6 +731,11 @@ impl GraphClient {
         if config.user_agent.trim().is_empty() {
             return Err(StorageError::Permanent(
                 "GraphClientConfig::user_agent must not be empty".to_owned(),
+            ));
+        }
+        if config.request_timeout.is_zero() {
+            return Err(StorageError::Permanent(
+                "GraphClientConfig::request_timeout must be > 0".to_owned(),
             ));
         }
 

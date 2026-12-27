@@ -246,6 +246,9 @@ fn default_http_timeout_constants_match_spec() {
     )
     .expect("construct default WebDavEndpoint");
     assert_eq!(dav.connect_timeout(), Duration::from_secs(30));
+    assert_eq!(dav.read_timeout(), Duration::from_secs(60));
+    let dav_custom = dav.with_read_timeout(Duration::from_secs(120));
+    assert_eq!(dav_custom.read_timeout(), Duration::from_secs(120));
 
     let s3 = S3Endpoint::new(
         "s3-default",
@@ -264,6 +267,9 @@ fn default_http_timeout_constants_match_spec() {
     )
     .expect("construct default S3Endpoint");
     assert_eq!(s3.connect_timeout(), Duration::from_secs(30));
+    assert_eq!(s3.read_timeout(), Duration::from_secs(60));
+    let s3_custom = s3.with_read_timeout(Duration::from_secs(180));
+    assert_eq!(s3_custom.read_timeout(), Duration::from_secs(180));
 }
 
 #[tokio::test]

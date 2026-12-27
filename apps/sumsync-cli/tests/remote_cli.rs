@@ -2213,3 +2213,356 @@ async fn remote_connect_timeout_override_precedence_enforced_in_test_plan_and_sy
 
     stall_task.abort();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn remote_request_timeout_persistence_show_validation_and_backward_compat() {
+    let env = RemoteCliTestEnv::new("request-timeout-show");
+
+    // 1. Add SMB profile WITH explicit `--request-timeout 180`.
+    let add_custom = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "smb",
+            "--name",
+            "slow-smb",
+            "--host",
+            "nas.local",
+            "--share",
+            "data",
+            "--user",
+            "backup",
+            "--request-timeout",
+            "180",
+            "--password-stdin",
+            "--json",
+        ],
+        &format!("{SMB_PASSWORD}\n"),
+    );
+    assert!(
+        add_custom.status.success(),
+        "remote add --request-timeout 180 failed: {}",
+        stderr_of(&add_custom)
+    );
+    assert_no_secret_leak(&add_custom, SMB_PASSWORD);
+    let add_report: Value = serde_json::from_str(stdout_of(&add_custom).trim()).unwrap();
+    assert_eq!(add_report["request_timeout_secs"], 180);
+
+    // 2. Add S3 profile WITHOUT `--request-timeout` (omitted in remotes.json; effective default 60s).
+    let add_default_s3 = env.run_with_stdin(
+        &[
+            "remote",
+            "add",
+            "s3",
+            "--name",
+            "default-s3",
+            "--bucket",
+            "b",
+            "--region",
+            "us-east-1",
+            "--access-key-id",
+            "AKIA",
+            "--secret-stdin",
+            "--json",
+        ],
+        &format!("{S3_SECRET}\n"),
+    );
+    assert!(
+        add_default_s3.status.success(),
+        "remote add s3 default failed: {}",
+        stderr_of(&add_default_s3)
+    );
+    assert_no_secret_leak(&add_default_s3, S3_SECRET);
+    let default_s3_report: Value = serde_json::from_str(stdout_of(&add_default_s3).trim()).unwrap();
+    assert!(default_s3_report.get("request_timeout_secs").is_none());
+
+    // 3. Add SFTP profile WITHOUT `--request-timeout` (effective default 30s).
+    let add_default_sftp = env.run(&[
+        "remote",
+        "add",
+        "sftp",
+        "--name",
+        "default-sftp",
+        "--host",
+        "nas.local",
+        "--user",
+        "backup",
+        "--agent",
+        "--json",
+    ]);
+    assert!(
+        add_default_sftp.status.success(),
+        "remote add sftp default failed: {}",
+        stderr_of(&add_default_sftp)
+    );
+
+    // Verify remotes.json persistence & omission.
+    let registry = env.remotes_json();
+    let remotes = registry["remotes"].as_array().unwrap();
+    let slow_rec = remotes.iter().find(|r| r["name"] == "slow-smb").unwrap();
+    assert_eq!(slow_rec["request_timeout_secs"], 180);
+    let default_s3_rec = remotes.iter().find(|r| r["name"] == "default-s3").unwrap();
+    assert!(default_s3_rec.get("request_timeout_secs").is_none());
+
+    // 4. `remote show` (human and JSON) for configured and default profiles, zero secret leakage.
+    let show_custom_json = env.run(&["remote", "show", "slow-smb", "--json"]);
+    assert!(show_custom_json.status.success());
+    assert_no_secret_leak(&show_custom_json, SMB_PASSWORD);
+    let shown_custom: Value = serde_json::from_str(stdout_of(&show_custom_json).trim()).unwrap();
+    assert_eq!(shown_custom["request_timeout_secs"], 180);
+    assert_eq!(shown_custom["effective_request_timeout_secs"], 180);
+
+    let show_custom_text = env.run(&["remote", "show", "slow-smb"]);
+    assert!(show_custom_text.status.success());
+    assert_no_secret_leak(&show_custom_text, SMB_PASSWORD);
+    assert!(
+        stdout_of(&show_custom_text).contains("Request timeout: 180s"),
+        "unexpected show output:\n{}",
+        stdout_of(&show_custom_text)
+    );
+
+    let show_s3_json = env.run(&["remote", "show", "default-s3", "--json"]);
+    assert!(show_s3_json.status.success());
+    assert_no_secret_leak(&show_s3_json, S3_SECRET);
+    let shown_s3: Value = serde_json::from_str(stdout_of(&show_s3_json).trim()).unwrap();
+    assert!(shown_s3.get("request_timeout_secs").is_none());
+    assert_eq!(shown_s3["effective_request_timeout_secs"], 60);
+
+    let show_s3_text = env.run(&["remote", "show", "default-s3"]);
+    assert!(show_s3_text.status.success());
+    assert!(
+        stdout_of(&show_s3_text).contains("Request timeout: 60s (default)"),
+        "unexpected S3 show output:\n{}",
+        stdout_of(&show_s3_text)
+    );
+
+    let show_sftp_json = env.run(&["remote", "show", "default-sftp", "--json"]);
+    assert!(show_sftp_json.status.success());
+    let shown_sftp: Value = serde_json::from_str(stdout_of(&show_sftp_json).trim()).unwrap();
+    assert!(shown_sftp.get("request_timeout_secs").is_none());
+    assert_eq!(shown_sftp["effective_request_timeout_secs"], 30);
+
+    let show_sftp_text = env.run(&["remote", "show", "default-sftp"]);
+    assert!(show_sftp_text.status.success());
+    assert!(
+        stdout_of(&show_sftp_text).contains("Request timeout: 30s (default)"),
+        "unexpected SFTP show output:\n{}",
+        stdout_of(&show_sftp_text)
+    );
+
+    // 5. Fail-closed CLI validation for 0 and >3600 on add/test/plan/sync.
+    for bad in ["0", "3601"] {
+        let bad_add = env.run_with_stdin(
+            &[
+                "remote",
+                "add",
+                "webdav",
+                "--name",
+                "bad-dav",
+                "--url",
+                "https://dav.example.com",
+                "--request-timeout",
+                bad,
+            ],
+            "",
+        );
+        assert!(
+            !bad_add.status.success(),
+            "remote add must reject --request-timeout {bad}"
+        );
+
+        let bad_test = env.run_secret(&["remote", "test", "slow-smb", "--request-timeout", bad]);
+        assert!(
+            !bad_test.status.success(),
+            "remote test must reject --request-timeout {bad}"
+        );
+
+        let bad_plan = env.run(&["plan", "nonexistent", "--request-timeout", bad]);
+        assert!(
+            !bad_plan.status.success(),
+            "plan must reject --request-timeout {bad}"
+        );
+
+        let bad_sync = env.run(&["sync", "nonexistent", "--request-timeout", bad]);
+        assert!(
+            !bad_sync.status.success(),
+            "sync must reject --request-timeout {bad}"
+        );
+    }
+
+    // 6. Fail-closed validation when loading tampered remotes.json (0 and 3601).
+    for bad in [0_u64, 3_601_u64] {
+        let tampered = format!(
+            r#"{{"version":1,"remotes":[{{"name":"tampered","protocol":"webdav","secret_backend":"os-keyring","created_at_ms":1,"request_timeout_secs":{bad},"config":{{"endpoint_url":"https://dav.example.com","allow_insecure_http":false}}}}]}}"#
+        );
+        fs::write(env.remotes_json_path(), tampered).unwrap();
+        let show_bad = env.run(&["remote", "show", "tampered"]);
+        assert!(
+            !show_bad.status.success(),
+            "tampered remotes.json with request_timeout_secs={bad} must fail closed"
+        );
+        assert!(
+            stderr_of(&show_bad).contains("request_timeout_secs"),
+            "expected diagnostic mentioning request_timeout_secs, got: {}",
+            stderr_of(&show_bad)
+        );
+    }
+
+    // 7. Legacy remotes.json without `request_timeout_secs` loads cleanly.
+    let legacy = r#"{"version":1,"remotes":[{"name":"legacy-dav","protocol":"webdav","secret_backend":"os-keyring","created_at_ms":1,"config":{"endpoint_url":"https://dav.example.com","allow_insecure_http":false}}]}"#;
+    fs::write(env.remotes_json_path(), legacy).unwrap();
+    let show_legacy = env.run(&["remote", "show", "legacy-dav", "--json"]);
+    assert!(
+        show_legacy.status.success(),
+        "legacy remotes.json failed: {}",
+        stderr_of(&show_legacy)
+    );
+    let legacy_show_json: Value = serde_json::from_str(stdout_of(&show_legacy).trim()).unwrap();
+    assert!(legacy_show_json.get("request_timeout_secs").is_none());
+    assert_eq!(legacy_show_json["effective_request_timeout_secs"], 60);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn remote_request_timeout_override_precedence_enforced_in_test_plan_and_sync() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+
+    let env = RemoteCliTestEnv::new("request-timeout-e2e");
+
+    // Local HTTP/WebDAV listener that accepts connections immediately, reads the HTTP request
+    // head, and stalls without sending any response bytes (so `connect_timeout` succeeds
+    // instantaneously and `read_timeout` is what fires).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalling HTTP listener");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_millis(50), stream.read(&mut buf)).await;
+            held.push(stream);
+        }
+    });
+    let endpoint_url = format!("http://127.0.0.1:{port}");
+
+    // Profile 1: configured with `--request-timeout 1` (1s).
+    let add_fast = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "dav-stall-1s",
+        "--url",
+        &endpoint_url,
+        "--request-timeout",
+        "1",
+    ]);
+    assert!(add_fast.status.success(), "{}", stderr_of(&add_fast));
+
+    // Profile 2: configured with `--request-timeout 120` (120s).
+    let add_slow = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "dav-stall-120s",
+        "--url",
+        &endpoint_url,
+        "--request-timeout",
+        "120",
+    ]);
+    assert!(add_slow.status.success(), "{}", stderr_of(&add_slow));
+
+    // (a) `remote test dav-stall-1s` uses the profile's 1s request timeout (not the 60s default).
+    let started = Instant::now();
+    let test_profile = env.run(&["remote", "test", "dav-stall-1s"]);
+    let elapsed = started.elapsed();
+    assert!(!test_profile.status.success());
+    let err_lower = stderr_of(&test_profile).to_ascii_lowercase();
+    assert!(
+        err_lower.contains("timed out") || err_lower.contains("timeout"),
+        "expected profile 1s timeout in remote test, got: {}",
+        stderr_of(&test_profile)
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "profile request_timeout_secs=1 took too long: {elapsed:?}"
+    );
+
+    // (b) `remote test dav-stall-120s --request-timeout 1` overrides the profile's 120s timeout.
+    let started = Instant::now();
+    let test_override = env.run(&["remote", "test", "dav-stall-120s", "--request-timeout", "1"]);
+    let elapsed = started.elapsed();
+    assert!(!test_override.status.success());
+    let err_lower = stderr_of(&test_override).to_ascii_lowercase();
+    assert!(
+        err_lower.contains("timed out") || err_lower.contains("timeout"),
+        "expected CLI 1s override timeout in remote test, got: {}",
+        stderr_of(&test_override)
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "remote test --request-timeout 1 took too long: {elapsed:?}"
+    );
+
+    // Create a job pointing to the 120s profile.
+    let job_create = env.run(&[
+        "job",
+        "create",
+        "Dav-Stall-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &env.right_uri(),
+        "--right",
+        "webdav://dav-stall-120s",
+    ]);
+    assert!(job_create.status.success(), "{}", stderr_of(&job_create));
+
+    // (c) `plan Dav-Stall-Job --request-timeout 1` overrides the 120s profile timeout.
+    let started = Instant::now();
+    let plan_override = env.run(&["plan", "Dav-Stall-Job", "--request-timeout", "1"]);
+    let elapsed = started.elapsed();
+    assert!(!plan_override.status.success());
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "plan --request-timeout 1 took too long: {elapsed:?}"
+    );
+
+    // (d) `sync Dav-Stall-Job --non-interactive --request-timeout 1` overrides the 120s timeout.
+    let started = Instant::now();
+    let sync_override = env.run(&[
+        "sync",
+        "Dav-Stall-Job",
+        "--non-interactive",
+        "--request-timeout",
+        "1",
+    ]);
+    let elapsed = started.elapsed();
+    assert!(!sync_override.status.success());
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "sync --request-timeout 1 took too long: {elapsed:?}"
+    );
+
+    // (e) `sync Dav-Stall-Job --dry-run --request-timeout 1` forwards the override to `cmd_plan`.
+    let started = Instant::now();
+    let dry_run_override = env.run(&[
+        "sync",
+        "Dav-Stall-Job",
+        "--dry-run",
+        "--request-timeout",
+        "1",
+    ]);
+    let elapsed = started.elapsed();
+    assert!(!dry_run_override.status.success());
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "sync --dry-run --request-timeout 1 took too long: {elapsed:?}"
+    );
+
+    stall_task.abort();
+}

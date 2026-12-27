@@ -20,6 +20,7 @@ use sumsync_remote::RemoteProtocol;
 use sumsync_remote::common::{
     RemoteConfigError, RemoteSecretField, remote_secret_key, validate_connect_timeout_secs,
     validate_profile_name, validate_remote_base_path, validate_remote_endpoint_url,
+    validate_request_timeout_secs,
 };
 use sumsync_remote::s3::{S3Endpoint, S3EndpointConfig};
 use sumsync_remote::sftp::{
@@ -893,6 +894,9 @@ async fn cmd_plan(
     if let Some(secs) = args.connect_timeout {
         validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(secs) = args.request_timeout {
+        validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
     let store = StateStore::open(state_db_path)?;
     let job = resolve_job(&store, &args.job)?;
 
@@ -911,6 +915,7 @@ async fn cmd_plan(
         RemoteBuildOptions {
             max_concurrency: Some(args.concurrency),
             connect_timeout_override: args.connect_timeout,
+            request_timeout_override: args.request_timeout,
         },
         &cancel,
     )
@@ -964,6 +969,7 @@ async fn cmd_plan(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_sync(
     state_db_path: &Path,
     args: SyncArgs,
@@ -990,6 +996,9 @@ async fn cmd_sync(
     if let Some(secs) = args.connect_timeout {
         validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(secs) = args.request_timeout {
+        validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
 
     if args.dry_run {
         return cmd_plan(
@@ -1002,6 +1011,7 @@ async fn cmd_sync(
                 concurrency: args.concurrency,
                 verbose: args.verbose,
                 connect_timeout: args.connect_timeout,
+                request_timeout: args.request_timeout,
                 vault: args.vault,
                 keyfile: args.keyfile,
                 json: args.json,
@@ -1029,6 +1039,7 @@ async fn cmd_sync(
         RemoteBuildOptions {
             max_concurrency: Some(args.concurrency),
             connect_timeout_override: args.connect_timeout,
+            request_timeout_override: args.request_timeout,
         },
         &cancel,
     )
@@ -1165,6 +1176,7 @@ async fn cmd_conflicts_resolve(
         RemoteBuildOptions {
             max_concurrency: Some(args.concurrency),
             connect_timeout_override: None,
+            request_timeout_override: None,
         },
         &cancel,
     )
@@ -1687,6 +1699,9 @@ where
     if let Some(secs) = common.connect_timeout {
         validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(secs) = common.request_timeout {
+        validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
 
     // Hold `<state_dir>/remotes.lock` across the duplicate-name check, secret write, and atomic
     // `remotes.json` insert so concurrent `remote add` calls with the same `--name` can never
@@ -1720,6 +1735,7 @@ where
         secret_backend: resolved.backend_name.to_owned(),
         created_at_ms: current_unix_ms(),
         connect_timeout_secs: common.connect_timeout,
+        request_timeout_secs: common.request_timeout,
         config,
     };
     if let Err(err) = insert_fn(state_db_path, record.clone()) {
@@ -1742,6 +1758,7 @@ where
         secret_backend: record.secret_backend.clone(),
         secret_stored,
         connect_timeout_secs: record.connect_timeout_secs,
+        request_timeout_secs: record.request_timeout_secs,
         summary: remote_config_summary(&record.config),
     };
 
@@ -2025,6 +2042,7 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
     if args.json {
         let report = RemoteShowReport {
             effective_connect_timeout_secs: record.effective_connect_timeout_secs(),
+            effective_request_timeout_secs: record.effective_request_timeout_secs(),
             record,
         };
         Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
@@ -2045,12 +2063,16 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
     if let Some(secs) = args.connect_timeout {
         validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(secs) = args.request_timeout {
+        validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
     let record = find_remote(state_db_path, &args.name)?
         .ok_or_else(|| remote_not_found_error(&args.name))?;
     let protocol = record.protocol_kind()?;
     let build_opts = RemoteBuildOptions {
         max_concurrency: None,
         connect_timeout_override: args.connect_timeout,
+        request_timeout_override: args.request_timeout,
     };
 
     // Secretless profiles (agent auth / key files / anonymous access) never touch the
@@ -2453,6 +2475,7 @@ fn validate_remote_profile_for_job(
 struct RemoteBuildOptions {
     max_concurrency: Option<usize>,
     connect_timeout_override: Option<u64>,
+    request_timeout_override: Option<u64>,
 }
 
 struct BuiltJobEndpoints {
@@ -2603,6 +2626,13 @@ fn build_single_endpoint(
             {
                 oauth_cfg.scopes.insert(0, SCOPE_OFFLINE_ACCESS.to_owned());
             }
+            let request_timeout_override = build_opts
+                .request_timeout_override
+                .map(|secs| validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig))
+                .transpose()?;
+            if let Some(timeout) = request_timeout_override {
+                oauth_cfg.request_timeout = timeout;
+            }
             oauth_cfg.validate()?;
 
             let oauth = OAuthClient::new(oauth_cfg)?;
@@ -2615,6 +2645,9 @@ fn build_single_endpoint(
             };
             if let Some(limit) = build_opts.max_concurrency {
                 graph_cfg.max_concurrent_requests = limit;
+            }
+            if let Some(timeout) = request_timeout_override {
+                graph_cfg.request_timeout = timeout;
             }
 
             let mut od_cfg =
@@ -2764,8 +2797,10 @@ fn build_sftp_endpoint(
     };
 
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
-    let mut endpoint =
-        SftpEndpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let mut endpoint = SftpEndpoint::new(endpoint_id, config)?
+        .with_connect_timeout(connect_timeout)
+        .with_request_timeout(request_timeout);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2810,8 +2845,10 @@ fn build_webdav_endpoint(
         secret_store,
     };
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
-    let mut endpoint =
-        WebDavEndpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let mut endpoint = WebDavEndpoint::new(endpoint_id, config)?
+        .with_connect_timeout(connect_timeout)
+        .with_read_timeout(request_timeout);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2854,7 +2891,10 @@ fn build_s3_endpoint(
         secret_store,
     };
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
-    let mut endpoint = S3Endpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let mut endpoint = S3Endpoint::new(endpoint_id, config)?
+        .with_connect_timeout(connect_timeout)
+        .with_read_timeout(request_timeout);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2898,7 +2938,10 @@ fn build_smb_endpoint(
         secret_store,
     };
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
-    let mut endpoint = SmbEndpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let mut endpoint = SmbEndpoint::new(endpoint_id, config)?
+        .with_connect_timeout(connect_timeout)
+        .with_request_timeout(request_timeout);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -3091,6 +3134,7 @@ mod tests {
         let common = crate::cli::RemoteAddCommonArgs {
             name: "rollback-s3".to_owned(),
             connect_timeout: None,
+            request_timeout: None,
             vault: None,
             keyfile: None,
             json: false,
@@ -3179,6 +3223,7 @@ mod tests {
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
             connect_timeout_secs: None,
+            request_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::Sftp(
                 crate::remote_store::SftpRemoteConfig {
                     host: "nas.local".to_owned(),
@@ -3196,6 +3241,7 @@ mod tests {
         let override_opts = super::RemoteBuildOptions {
             max_concurrency: None,
             connect_timeout_override: Some(12),
+            request_timeout_override: Some(25),
         };
 
         let left_sftp = super::build_sftp_endpoint(
@@ -3224,38 +3270,51 @@ mod tests {
             left_sftp.connect_timeout(),
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(
+            left_sftp.request_timeout(),
+            std::time::Duration::from_secs(30)
+        );
         assert!(
             format!("{left_sftp:?}").contains(".my-trash"),
             "build_sftp_endpoint must wire .with_version_folder: {left_sftp:?}"
         );
         sftp_rec.connect_timeout_secs = Some(75);
+        sftp_rec.request_timeout_secs = Some(140);
+        let built_sftp = super::build_sftp_endpoint(
+            &db_path,
+            "left",
+            &sftp_rec,
+            None,
+            Some(&job),
+            &resolved,
+            default_opts,
+        )
+        .unwrap();
         assert_eq!(
-            super::build_sftp_endpoint(
-                &db_path,
-                "left",
-                &sftp_rec,
-                None,
-                Some(&job),
-                &resolved,
-                default_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            built_sftp.connect_timeout(),
             std::time::Duration::from_secs(75)
         );
         assert_eq!(
-            super::build_sftp_endpoint(
-                &db_path,
-                "left",
-                &sftp_rec,
-                None,
-                Some(&job),
-                &resolved,
-                override_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            built_sftp.request_timeout(),
+            std::time::Duration::from_secs(140)
+        );
+        let overridden_sftp = super::build_sftp_endpoint(
+            &db_path,
+            "left",
+            &sftp_rec,
+            None,
+            Some(&job),
+            &resolved,
+            override_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden_sftp.connect_timeout(),
             std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            overridden_sftp.request_timeout(),
+            std::time::Duration::from_secs(25)
         );
 
         let mut dav_rec = crate::remote_store::RemoteProfileRecord {
@@ -3264,6 +3323,7 @@ mod tests {
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
             connect_timeout_secs: None,
+            request_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::WebDav(
                 crate::remote_store::WebDavRemoteConfig {
                     endpoint_url: "https://dav.example.com".to_owned(),
@@ -3287,32 +3347,42 @@ mod tests {
             left_dav.connect_timeout(),
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(left_dav.read_timeout(), std::time::Duration::from_secs(60));
         dav_rec.connect_timeout_secs = Some(55);
+        dav_rec.request_timeout_secs = Some(150);
+        let built_dav = super::build_webdav_endpoint(
+            "right",
+            &dav_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            default_opts,
+        )
+        .unwrap();
         assert_eq!(
-            super::build_webdav_endpoint(
-                "right",
-                &dav_rec,
-                None,
-                Some(&job),
-                Arc::clone(&secret_store),
-                default_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            built_dav.connect_timeout(),
             std::time::Duration::from_secs(55)
         );
         assert_eq!(
-            super::build_webdav_endpoint(
-                "right",
-                &dav_rec,
-                None,
-                Some(&job),
-                Arc::clone(&secret_store),
-                override_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            built_dav.read_timeout(),
+            std::time::Duration::from_secs(150)
+        );
+        let overridden_dav = super::build_webdav_endpoint(
+            "right",
+            &dav_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            override_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden_dav.connect_timeout(),
             std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            overridden_dav.read_timeout(),
+            std::time::Duration::from_secs(25)
         );
 
         let mut s3_rec = crate::remote_store::RemoteProfileRecord {
@@ -3321,6 +3391,7 @@ mod tests {
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
             connect_timeout_secs: None,
+            request_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::S3(crate::remote_store::S3RemoteConfig {
                 endpoint_url: None,
                 region: "us-east-1".to_owned(),
@@ -3345,32 +3416,39 @@ mod tests {
             left_s3.connect_timeout(),
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(left_s3.read_timeout(), std::time::Duration::from_secs(60));
         s3_rec.connect_timeout_secs = Some(65);
+        s3_rec.request_timeout_secs = Some(210);
+        let built_s3 = super::build_s3_endpoint(
+            "left",
+            &s3_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            default_opts,
+        )
+        .unwrap();
         assert_eq!(
-            super::build_s3_endpoint(
-                "left",
-                &s3_rec,
-                None,
-                Some(&job),
-                Arc::clone(&secret_store),
-                default_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            built_s3.connect_timeout(),
             std::time::Duration::from_secs(65)
         );
+        assert_eq!(built_s3.read_timeout(), std::time::Duration::from_secs(210));
+        let overridden_s3 = super::build_s3_endpoint(
+            "left",
+            &s3_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            override_opts,
+        )
+        .unwrap();
         assert_eq!(
-            super::build_s3_endpoint(
-                "left",
-                &s3_rec,
-                None,
-                Some(&job),
-                Arc::clone(&secret_store),
-                override_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            overridden_s3.connect_timeout(),
             std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            overridden_s3.read_timeout(),
+            std::time::Duration::from_secs(25)
         );
 
         let mut smb_rec = crate::remote_store::RemoteProfileRecord {
@@ -3379,6 +3457,7 @@ mod tests {
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
             connect_timeout_secs: None,
+            request_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::Smb(crate::remote_store::SmbRemoteConfig {
                 host: "nas.local".to_owned(),
                 port: 445,
@@ -3404,32 +3483,45 @@ mod tests {
             right_smb.connect_timeout(),
             std::time::Duration::from_secs(30)
         );
-        smb_rec.connect_timeout_secs = Some(85);
         assert_eq!(
-            super::build_smb_endpoint(
-                "right",
-                &smb_rec,
-                None,
-                Some(&job),
-                Arc::clone(&secret_store),
-                default_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            right_smb.request_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+        smb_rec.connect_timeout_secs = Some(85);
+        smb_rec.request_timeout_secs = Some(190);
+        let built_smb = super::build_smb_endpoint(
+            "right",
+            &smb_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            default_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            built_smb.connect_timeout(),
             std::time::Duration::from_secs(85)
         );
         assert_eq!(
-            super::build_smb_endpoint(
-                "right",
-                &smb_rec,
-                None,
-                Some(&job),
-                secret_store,
-                override_opts,
-            )
-            .unwrap()
-            .connect_timeout(),
+            built_smb.request_timeout(),
+            std::time::Duration::from_secs(190)
+        );
+        let overridden_smb = super::build_smb_endpoint(
+            "right",
+            &smb_rec,
+            None,
+            Some(&job),
+            secret_store,
+            override_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden_smb.connect_timeout(),
             std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            overridden_smb.request_timeout(),
+            std::time::Duration::from_secs(25)
         );
     }
 }
