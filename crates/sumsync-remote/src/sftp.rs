@@ -355,6 +355,21 @@ impl SftpEndpoint {
         self
     }
 
+    /// Overrides the maximum retry attempts after an initial retryable failure (default: `3`,
+    /// [`crate::common::DEFAULT_MAX_RETRIES`]; `0` disables retries) without clobbering
+    /// `connect_timeout`, `request_timeout`, `base_delay`, or `max_delay`.
+    #[must_use]
+    pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.retry_policy.max_retries = max_retries;
+        self
+    }
+
+    /// Returns the configured maximum retry attempts after an initial retryable failure.
+    #[must_use]
+    pub const fn max_retries(&self) -> u32 {
+        self.retry_policy.max_retries
+    }
+
     /// Attaches a cooperative cancel signal (`true` when cancelled) so reconnect retry backoff
     /// sleeps stop promptly on shutdown.
     #[must_use]
@@ -1116,6 +1131,38 @@ mod tests {
         assert_eq!(
             custom.retry_policy.request_timeout,
             std::time::Duration::from_secs(180)
+        );
+    }
+
+    #[test]
+    fn default_max_retries_is_3_and_with_max_retries_preserves_timeouts_and_backoff() {
+        let base = unit_endpoint()
+            .with_connect_timeout(std::time::Duration::from_secs(45))
+            .with_request_timeout(std::time::Duration::from_secs(120));
+        assert_eq!(base.max_retries(), crate::common::DEFAULT_MAX_RETRIES);
+        assert_eq!(base.max_retries(), 3);
+        let orig_base_delay = base.retry_policy.base_delay;
+        let orig_max_delay = base.retry_policy.max_delay;
+
+        let updated = base.with_max_retries(0);
+        assert_eq!(updated.max_retries(), 0);
+        assert_eq!(
+            updated.connect_timeout(),
+            std::time::Duration::from_secs(45)
+        );
+        assert_eq!(
+            updated.request_timeout(),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(updated.retry_policy.base_delay, orig_base_delay);
+        assert_eq!(updated.retry_policy.max_delay, orig_max_delay);
+
+        let raised = updated.with_max_retries(12);
+        assert_eq!(raised.max_retries(), 12);
+        assert_eq!(raised.connect_timeout(), std::time::Duration::from_secs(45));
+        assert_eq!(
+            raised.request_timeout(),
+            std::time::Duration::from_secs(120)
         );
     }
 

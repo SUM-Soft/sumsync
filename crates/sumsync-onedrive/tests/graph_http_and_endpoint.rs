@@ -1413,6 +1413,148 @@ async fn graph_request_timeout_defaults_validation_and_streaming_idle_read_seman
     idle_task.abort();
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn graph_client_max_retries_default_zero_fast_fail_and_non_retryable_classification() {
+    use sumsync_onedrive::{DEFAULT_MAX_RETRIES, OneDriveEndpointConfig};
+
+    // 1. Default is 5 and `with_max_retries` preserves all other config fields.
+    let base_cfg = GraphClientConfig::with_base_url("https://graph.microsoft.com/v1.0")
+        .with_request_timeout(Duration::from_secs(90));
+    assert_eq!(base_cfg.max_retries, DEFAULT_MAX_RETRIES);
+    assert_eq!(base_cfg.max_retries, 5);
+    let updated_cfg = base_cfg.clone().with_max_retries(0);
+    assert_eq!(updated_cfg.max_retries, 0);
+    assert_eq!(updated_cfg.request_timeout, base_cfg.request_timeout);
+    assert_eq!(updated_cfg.connect_timeout, base_cfg.connect_timeout);
+    assert_eq!(updated_cfg.base_backoff, base_cfg.base_backoff);
+    assert_eq!(updated_cfg.max_backoff, base_cfg.max_backoff);
+    assert_eq!(updated_cfg.max_jitter, base_cfg.max_jitter);
+    assert_eq!(
+        updated_cfg.max_concurrent_requests,
+        base_cfg.max_concurrent_requests
+    );
+
+    let od_cfg = OneDriveEndpointConfig::personal_root("od-test")
+        .with_request_timeout(Duration::from_secs(75))
+        .with_max_retries(12);
+    assert_eq!(od_cfg.graph.max_retries, 12);
+    assert_eq!(od_cfg.graph.request_timeout, Duration::from_secs(75));
+    assert_eq!(
+        od_cfg.graph.connect_timeout,
+        GraphClientConfig::default().connect_timeout
+    );
+
+    // 2. `max_retries = 0`: executes strictly 1 attempt (zero retries, zero sleeps) on
+    //    429, 503, and 500 across both `send` and `send_stream`.
+    for (status, expected_throttled) in [
+        (StatusCode::TOO_MANY_REQUESTS, true),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        (StatusCode::INTERNAL_SERVER_ERROR, false),
+    ] {
+        let server = MockGraphServer::start_with_handler(move |_req| {
+            MockResponse::json(
+                status,
+                &json!({"error":{"code":"serviceNotAvailable","message":"transient"}}),
+            )
+            .with_header("Retry-After", "5")
+        })
+        .await;
+        let sleeper = Arc::new(RecordingSleeper::default());
+        let cfg = GraphClientConfig::with_base_url(server.base_url()).with_max_retries(0);
+        let client = GraphClient::with_sleeper(
+            cfg,
+            Arc::new(StaticTokenProvider::new(SECRET_TOKEN)),
+            sleeper.clone(),
+        )
+        .expect("build client");
+
+        let err = client
+            .send(GraphRequest::get("/me/drive/root"))
+            .await
+            .expect_err("must fail after 1 attempt");
+        if expected_throttled {
+            assert!(matches!(err, StorageError::Throttled { .. }), "{err:?}");
+        } else {
+            assert!(matches!(err, StorageError::Transient(_)), "{err:?}");
+        }
+        assert_eq!(
+            server.recorded_requests().len(),
+            1,
+            "send with max_retries=0 must issue strictly 1 attempt for HTTP {status}"
+        );
+        assert!(
+            sleeper.delays().is_empty(),
+            "max_retries=0 must never sleep for backoff"
+        );
+
+        let stream_sleeper = Arc::new(RecordingSleeper::new());
+        let stream_client = GraphClient::with_sleeper(
+            GraphClientConfig::with_base_url(server.base_url()).with_max_retries(0),
+            Arc::new(StaticTokenProvider::new(SECRET_TOKEN)),
+            stream_sleeper.clone(),
+        )
+        .expect("build stream client");
+        let stream_err = stream_client
+            .send_stream(GraphRequest::get("/me/drive/items/abc/content"))
+            .await
+            .expect_err("send_stream must fail after 1 attempt");
+        if expected_throttled {
+            assert!(
+                matches!(stream_err, StorageError::Throttled { .. }),
+                "{stream_err:?}"
+            );
+        } else {
+            assert!(
+                matches!(stream_err, StorageError::Transient(_)),
+                "{stream_err:?}"
+            );
+        }
+        assert_eq!(
+            server.recorded_requests().len(),
+            2,
+            "send_stream with max_retries=0 must issue strictly 1 attempt for HTTP {status}"
+        );
+        assert_eq!(stream_sleeper.delays(), Vec::<Duration>::new());
+    }
+
+    // 3. High `max_retries = 20`: non-retryable Graph responses (403, 412, 400, 410) MUST
+    //    still execute strictly 1 attempt with zero retries.
+    for status in [
+        StatusCode::FORBIDDEN,
+        StatusCode::PRECONDITION_FAILED,
+        StatusCode::BAD_REQUEST,
+        StatusCode::GONE,
+    ] {
+        let server = MockGraphServer::start_with_handler(move |_req| {
+            MockResponse::json(
+                status,
+                &json!({"error":{"code":"nonRetryable","message":"fail fast"}}),
+            )
+        })
+        .await;
+        let sleeper = Arc::new(RecordingSleeper::default());
+        let cfg = GraphClientConfig::with_base_url(server.base_url()).with_max_retries(20);
+        let client = GraphClient::with_sleeper(
+            cfg,
+            Arc::new(StaticTokenProvider::new(SECRET_TOKEN)),
+            sleeper.clone(),
+        )
+        .expect("build client");
+
+        let _ = client
+            .send(GraphRequest::get("/me/drive/root").with_context_path(rel("doc.txt")))
+            .await
+            .expect_err("non-retryable must fail");
+        assert_eq!(
+            server.recorded_requests().len(),
+            1,
+            "HTTP {status} must NEVER be retried even with max_retries = 20"
+        );
+        assert_eq!(sleeper.delays(), Vec::<Duration>::new());
+    }
+}
+
 fn format_imf_fixdate(unix_secs: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

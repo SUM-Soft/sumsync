@@ -2566,3 +2566,302 @@ async fn remote_request_timeout_override_precedence_enforced_in_test_plan_and_sy
 
     stall_task.abort();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn remote_max_retries_persists_validates_shows_and_backward_compat() {
+    let env = RemoteCliTestEnv::new("max-retries-cli");
+
+    // 1. Add a profile with explicit `--max-retries 8` (and verify JSON + remotes.json).
+    let add_custom = env.run(&[
+        "remote",
+        "add",
+        "sftp",
+        "--name",
+        "flaky-nas",
+        "--host",
+        "nas.local",
+        "--user",
+        "backup",
+        "--agent",
+        "--max-retries",
+        "8",
+        "--json",
+    ]);
+    assert!(add_custom.status.success(), "{}", stderr_of(&add_custom));
+    let add_json: Value = serde_json::from_str(stdout_of(&add_custom).trim()).unwrap();
+    assert_eq!(add_json["max_retries"], 8);
+
+    // 2. Add a profile with explicit `--max-retries 0` (fast-fail).
+    let add_zero = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "fast-dav",
+        "--url",
+        "https://dav.example.com",
+        "--max-retries",
+        "0",
+        "--json",
+    ]);
+    assert!(add_zero.status.success(), "{}", stderr_of(&add_zero));
+    let zero_json: Value = serde_json::from_str(stdout_of(&add_zero).trim()).unwrap();
+    assert_eq!(zero_json["max_retries"], 0);
+
+    // 3. Add a profile without `--max-retries` (omitted in remotes.json; defaults to 3).
+    let add_default = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "default-dav",
+        "--url",
+        "https://dav.example.com",
+        "--json",
+    ]);
+    assert!(add_default.status.success(), "{}", stderr_of(&add_default));
+    let def_json: Value = serde_json::from_str(stdout_of(&add_default).trim()).unwrap();
+    assert!(def_json.get("max_retries").is_none());
+
+    // 4. `remote show` human and `--json` surface both configured and effective values.
+    let show_custom_human = env.run(&["remote", "show", "flaky-nas"]);
+    assert!(show_custom_human.status.success());
+    assert!(stdout_of(&show_custom_human).contains("Max retries:     8"));
+
+    let show_zero_human = env.run(&["remote", "show", "fast-dav"]);
+    assert!(show_zero_human.status.success());
+    assert!(stdout_of(&show_zero_human).contains("Max retries:     0"));
+
+    let show_default_human = env.run(&["remote", "show", "default-dav"]);
+    assert!(show_default_human.status.success());
+    assert!(stdout_of(&show_default_human).contains("Max retries:     3 (default)"));
+
+    let show_custom_json: Value = serde_json::from_str(
+        stdout_of(&env.run(&["remote", "show", "flaky-nas", "--json"])).trim(),
+    )
+    .unwrap();
+    assert_eq!(show_custom_json["max_retries"], 8);
+    assert_eq!(show_custom_json["effective_max_retries"], 8);
+
+    let show_default_json: Value = serde_json::from_str(
+        stdout_of(&env.run(&["remote", "show", "default-dav", "--json"])).trim(),
+    )
+    .unwrap();
+    assert!(show_default_json.get("max_retries").is_none());
+    assert_eq!(show_default_json["effective_max_retries"], 3);
+
+    // 5. Out-of-range values fail closed at CLI parse time.
+    for bad in ["21", "100", "-1", "abc"] {
+        let out = env.run(&[
+            "remote",
+            "add",
+            "webdav",
+            "--name",
+            "bad-retries",
+            "--url",
+            "https://dav.example.com",
+            "--max-retries",
+            bad,
+        ]);
+        assert!(
+            !out.status.success(),
+            "remote add must reject --max-retries {bad}"
+        );
+    }
+
+    // 6. Tampered remotes.json with `max_retries > 20` fails closed on load.
+    let tampered = r#"{"version":1,"remotes":[{"name":"tampered","protocol":"webdav","secret_backend":"os-keyring","created_at_ms":1,"max_retries":21,"config":{"endpoint_url":"https://dav.example.com","allow_insecure_http":false}}]}"#;
+    fs::write(env.remotes_json_path(), tampered).unwrap();
+    let show_bad = env.run(&["remote", "show", "tampered"]);
+    assert!(!show_bad.status.success());
+    assert!(
+        stderr_of(&show_bad).contains("max_retries"),
+        "expected diagnostic mentioning max_retries, got: {}",
+        stderr_of(&show_bad)
+    );
+
+    // 7. Legacy remotes.json without `max_retries` loads cleanly with default = 3.
+    let legacy = r#"{"version":1,"remotes":[{"name":"legacy-dav","protocol":"webdav","secret_backend":"os-keyring","created_at_ms":1,"config":{"endpoint_url":"https://dav.example.com","allow_insecure_http":false}}]}"#;
+    fs::write(env.remotes_json_path(), legacy).unwrap();
+    let show_legacy = env.run(&["remote", "show", "legacy-dav", "--json"]);
+    assert!(show_legacy.status.success(), "{}", stderr_of(&show_legacy));
+    let legacy_json: Value = serde_json::from_str(stdout_of(&show_legacy).trim()).unwrap();
+    assert!(legacy_json.get("max_retries").is_none());
+    assert_eq!(legacy_json["effective_max_retries"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn remote_max_retries_override_precedence_enforced_in_test_plan_and_sync() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let env = RemoteCliTestEnv::new("max-retries-e2e");
+
+    // Local HTTP/WebDAV server returning a controllable HTTP status (`503` or `403`) with
+    // `Retry-After: 0` while counting every incoming request.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind status HTTP listener");
+    let port = listener.local_addr().expect("local_addr").port();
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let status_code = Arc::new(AtomicU16::new(503));
+    let counter_bg = Arc::clone(&req_counter);
+    let status_bg = Arc::clone(&status_code);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counter_conn = Arc::clone(&counter_bg);
+            let status_conn = Arc::clone(&status_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    counter_conn.fetch_add(1, Ordering::SeqCst);
+                    let code = status_conn.load(Ordering::SeqCst);
+                    let reason = if code == 403 {
+                        "Forbidden"
+                    } else {
+                        "Service Unavailable"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {reason}\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+    let endpoint_url = format!("http://127.0.0.1:{port}");
+
+    // Profile 1: configured with `--max-retries 0` (single attempt, zero retries).
+    let add_zero = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "dav-retry-0",
+        "--url",
+        &endpoint_url,
+        "--max-retries",
+        "0",
+    ]);
+    assert!(add_zero.status.success(), "{}", stderr_of(&add_zero));
+
+    // Profile 2: configured with `--max-retries 2` (1 initial + 2 retries = 3 attempts).
+    let add_two = env.run(&[
+        "remote",
+        "add",
+        "webdav",
+        "--name",
+        "dav-retry-2",
+        "--url",
+        &endpoint_url,
+        "--max-retries",
+        "2",
+    ]);
+    assert!(add_two.status.success(), "{}", stderr_of(&add_two));
+
+    // (a) `remote test dav-retry-0` honors profile `max_retries = 0` -> strictly 1 attempt.
+    req_counter.store(0, Ordering::SeqCst);
+    let out = env.run(&["remote", "test", "dav-retry-0"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "profile max_retries=0 must issue strictly 1 HTTP attempt"
+    );
+
+    // (b) `remote test dav-retry-0 --max-retries 2` CLI override beats profile `0` -> 3 attempts.
+    req_counter.store(0, Ordering::SeqCst);
+    let out = env.run(&["remote", "test", "dav-retry-0", "--max-retries", "2"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        3,
+        "CLI --max-retries 2 must override profile max_retries=0 (1 initial + 2 retries)"
+    );
+
+    // (c) `remote test dav-retry-2 --max-retries 0` CLI override beats profile `2` -> 1 attempt.
+    req_counter.store(0, Ordering::SeqCst);
+    let out = env.run(&["remote", "test", "dav-retry-2", "--max-retries", "0"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "CLI --max-retries 0 must override profile max_retries=2"
+    );
+
+    // (d) Create a job referencing `dav-retry-2` and verify `plan`, `sync`, and `sync --dry-run`
+    //     all honor `--max-retries 0` override (1 attempt) vs profile `2` (3 attempts).
+    let job_create = env.run(&[
+        "job",
+        "create",
+        "Dav-Retry-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &env.right_uri(),
+        "--right",
+        "webdav://dav-retry-2",
+    ]);
+    assert!(job_create.status.success(), "{}", stderr_of(&job_create));
+
+    req_counter.store(0, Ordering::SeqCst);
+    let plan_zero = env.run(&["plan", "Dav-Retry-Job", "--max-retries", "0"]);
+    assert!(!plan_zero.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "plan --max-retries 0 must override profile max_retries=2"
+    );
+
+    req_counter.store(0, Ordering::SeqCst);
+    let sync_zero = env.run(&[
+        "sync",
+        "Dav-Retry-Job",
+        "--non-interactive",
+        "--max-retries",
+        "0",
+    ]);
+    assert!(!sync_zero.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "sync --max-retries 0 must override profile max_retries=2"
+    );
+
+    req_counter.store(0, Ordering::SeqCst);
+    let dry_run_zero = env.run(&["sync", "Dav-Retry-Job", "--dry-run", "--max-retries", "0"]);
+    assert!(!dry_run_zero.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "sync --dry-run --max-retries 0 must forward override to cmd_plan"
+    );
+
+    req_counter.store(0, Ordering::SeqCst);
+    let plan_profile = env.run(&["plan", "Dav-Retry-Job"]);
+    assert!(!plan_profile.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        3,
+        "plan without CLI override must apply profile max_retries=2 (3 attempts)"
+    );
+
+    // (e) Non-retryable HTTP 403 MUST execute strictly 1 attempt even with `--max-retries 5`.
+    status_code.store(403, Ordering::SeqCst);
+    req_counter.store(0, Ordering::SeqCst);
+    let test_403 = env.run(&["remote", "test", "dav-retry-2", "--max-retries", "5"]);
+    assert!(!test_403.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "HTTP 403 must NEVER be retried regardless of --max-retries"
+    );
+
+    server_task.abort();
+}

@@ -102,6 +102,15 @@ impl OneDriveEndpointConfig {
         self
     }
 
+    /// Overrides the maximum retry attempts on the underlying [`GraphClientConfig`] (`0` executes a
+    /// single attempt with zero retries; default: `5`) without modifying timeouts, backoff delays,
+    /// concurrency, or other fields.
+    #[must_use]
+    pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.graph.max_retries = max_retries;
+        self
+    }
+
     /// Configures the initial chunk size in bytes for resumable uploads (must be a positive
     /// multiple of `320 KiB`, up to `60 MiB`).
     #[must_use]

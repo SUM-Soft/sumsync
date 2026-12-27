@@ -8,7 +8,7 @@ use sumsync_model::{
     Action, ConflictKind, DiffPlan, EntryKind, ExecutionEvent, FileEntry, HashAlgorithm,
     JournalStatus, RelPath, Side, SyncMode,
 };
-use sumsync_remote::DEFAULT_CONNECT_TIMEOUT_SECS;
+use sumsync_remote::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_RETRIES};
 use sumsync_runner::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, EndpointConfig,
     ScanCounts, SyncOutcome, VersionListOutcome, VersionRestoreOutcome,
@@ -1138,6 +1138,9 @@ pub struct RemoteAddReport {
     /// backend default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_timeout_secs: Option<u64>,
+    /// Configured per-profile maximum retry attempts (omitted when using the default of 3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
     /// One-line human-readable summary of the non-secret configuration.
     pub summary: String,
 }
@@ -1152,6 +1155,8 @@ pub struct RemoteShowReport {
     /// Effective per-request / idle-read timeout in seconds (configured `request_timeout_secs`,
     /// or the backend default: `30s` for SFTP/SMB, `60s` for WebDAV/S3).
     pub effective_request_timeout_secs: u64,
+    /// Effective maximum retry attempts (configured `max_retries`, or the default of 3).
+    pub effective_max_retries: u32,
 }
 
 /// Structured JSON payload for `sumsync remote test --json` (contains ZERO secrets).
@@ -1270,6 +1275,14 @@ pub fn format_remote_show(record: &RemoteProfileRecord) -> String {
                 "  Request timeout: {}s (default)",
                 record.default_request_timeout_secs()
             );
+        }
+    }
+    match record.max_retries {
+        Some(count) => {
+            let _ = writeln!(out, "  Max retries:     {count}");
+        }
+        None => {
+            let _ = writeln!(out, "  Max retries:     {DEFAULT_MAX_RETRIES} (default)");
         }
     }
     match &record.config {

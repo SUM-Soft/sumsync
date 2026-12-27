@@ -19,8 +19,9 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use sumsync_remote::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_HTTP_READ_TIMEOUT_MS,
-    DEFAULT_HTTP_READ_TIMEOUT_SECS, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_SECS,
-    RemoteProtocol, validate_connect_timeout_secs, validate_request_timeout_secs,
+    DEFAULT_HTTP_READ_TIMEOUT_SECS, DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_SECS, RemoteProtocol, validate_connect_timeout_secs,
+    validate_max_retries, validate_request_timeout_secs,
 };
 use sumsync_state::permissions::{
     check_not_symlink_or_reparse_dir, create_new_owner_only_file_handle, ensure_owner_only_dir,
@@ -208,6 +209,10 @@ pub struct RemoteProfileRecord {
     /// Omitted in `remotes.json` when `None` (uses the backend default: `30s` for SFTP/SMB,
     /// `60s` for WebDAV/S3) for backward compatibility with existing `remotes.json` files.
     pub request_timeout_secs: Option<u64>,
+    /// Optional per-profile maximum retry attempts (`0..=20`; `0` disables retries).
+    /// Omitted in `remotes.json` when `None` (uses the shared default of `3`) for backward
+    /// compatibility with existing `remotes.json` files.
+    pub max_retries: Option<u32>,
     /// Per-protocol non-secret connection metadata.
     pub config: RemoteConfig,
 }
@@ -224,6 +229,8 @@ struct RemoteRecordWire {
     connect_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_retries: Option<u32>,
     config: serde_json::Value,
 }
 
@@ -236,6 +243,7 @@ impl Serialize for RemoteProfileRecord {
             created_at_ms: self.created_at_ms,
             connect_timeout_secs: self.connect_timeout_secs,
             request_timeout_secs: self.request_timeout_secs,
+            max_retries: self.max_retries,
             config: serde_json::to_value(&self.config).map_err(ser::Error::custom)?,
         };
         wire.serialize(serializer)
@@ -257,6 +265,14 @@ impl<'de> Deserialize<'de> for RemoteProfileRecord {
             validate_request_timeout_secs(secs).map_err(|err| {
                 de::Error::custom(format!(
                     "remote profile '{}' has invalid request_timeout_secs: {err}",
+                    wire.name
+                ))
+            })?;
+        }
+        if let Some(count) = wire.max_retries {
+            validate_max_retries(count).map_err(|err| {
+                de::Error::custom(format!(
+                    "remote profile '{}' has invalid max_retries: {err}",
                     wire.name
                 ))
             })?;
@@ -292,6 +308,7 @@ impl<'de> Deserialize<'de> for RemoteProfileRecord {
             created_at_ms: wire.created_at_ms,
             connect_timeout_secs: wire.connect_timeout_secs,
             request_timeout_secs: wire.request_timeout_secs,
+            max_retries: wire.max_retries,
             config,
         })
     }
@@ -373,6 +390,27 @@ impl RemoteProfileRecord {
             RemoteConfig::WebDav(_) | RemoteConfig::S3(_) => DEFAULT_HTTP_READ_TIMEOUT_MS,
         };
         Ok(Duration::from_millis(default_ms))
+    }
+
+    /// Returns the effective maximum retry count for this profile (persisted `max_retries`
+    /// when set, otherwise [`DEFAULT_MAX_RETRIES`] = `3`).
+    #[must_use]
+    pub fn effective_max_retries(&self) -> u32 {
+        self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES)
+    }
+
+    /// Resolves the effective maximum retry count with precedence:
+    /// CLI `--max-retries` override > profile `max_retries` > `3` default ([`DEFAULT_MAX_RETRIES`]).
+    ///
+    /// Fails closed if either the CLI override or the profile value exceeds `20`.
+    pub fn resolve_max_retries(&self, cli_override: Option<u32>) -> Result<u32, CliError> {
+        if let Some(count) = cli_override {
+            return validate_max_retries(count).map_err(CliError::RemoteConfig);
+        }
+        if let Some(count) = self.max_retries {
+            return validate_max_retries(count).map_err(CliError::RemoteConfig);
+        }
+        Ok(DEFAULT_MAX_RETRIES)
     }
 }
 
@@ -464,6 +502,9 @@ pub(crate) fn insert_remote_locked(
     }
     if let Some(secs) = entry.request_timeout_secs {
         validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
+    if let Some(count) = entry.max_retries {
+        validate_max_retries(count).map_err(CliError::RemoteConfig)?;
     }
     let mut remotes = load_remotes(state_db_path)?;
     if remotes.iter().any(|r| r.name == entry.name) {
@@ -570,6 +611,7 @@ mod tests {
             created_at_ms: 1_766_000_000_000,
             connect_timeout_secs: None,
             request_timeout_secs: None,
+            max_retries: None,
             config: RemoteConfig::Sftp(SftpRemoteConfig {
                 host: "nas.local".to_owned(),
                 port: DEFAULT_SFTP_PORT,
@@ -600,9 +642,10 @@ mod tests {
         assert_eq!(json["config"]["known_hosts_policy"], "strict");
         assert!(json["config"].get("kind").is_none());
 
-        // Round-trips back to an identical record and omits timeout fields when `None`.
+        // Round-trips back to an identical record and omits timeout/retry fields when `None`.
         assert!(json.get("connect_timeout_secs").is_none());
         assert!(json.get("request_timeout_secs").is_none());
+        assert!(json.get("max_retries").is_none());
         let restored: RemoteProfileRecord = serde_json::from_value(json).unwrap();
         assert_eq!(restored, record);
         assert_eq!(restored.effective_connect_timeout_secs(), 30);
@@ -615,6 +658,66 @@ mod tests {
             restored.effective_request_timeout(None).unwrap(),
             Duration::from_secs(30)
         );
+        assert_eq!(restored.effective_max_retries(), 3);
+        assert_eq!(restored.resolve_max_retries(None).unwrap(), 3);
+    }
+
+    #[test]
+    fn max_retries_backward_compat_defaults_roundtrip_validation_and_precedence() {
+        // Legacy remotes.json record without `max_retries` loads cleanly with default = 3.
+        let legacy: RemoteProfileRecord = serde_json::from_value(serde_json::json!({
+            "name": "legacy-nas",
+            "protocol": "sftp",
+            "secret_backend": "os-keyring",
+            "created_at_ms": 1_766_000_000_000_i64,
+            "config": {
+                "host": "nas.local",
+                "port": 22,
+                "username": "backup",
+                "auth_method": "ssh_agent",
+                "known_hosts_policy": "strict"
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy.max_retries, None);
+        assert_eq!(legacy.effective_max_retries(), 3);
+        assert_eq!(legacy.resolve_max_retries(None).unwrap(), 3);
+        assert_eq!(legacy.resolve_max_retries(Some(0)).unwrap(), 0);
+        assert_eq!(legacy.resolve_max_retries(Some(20)).unwrap(), 20);
+        assert!(legacy.resolve_max_retries(Some(21)).is_err());
+
+        // Round-trip with explicit `max_retries = 0` and `max_retries = 10` + CLI precedence.
+        for count in [0_u32, 10, 20] {
+            let mut custom = sample_record("retry-nas", "sftp");
+            custom.max_retries = Some(count);
+            let serialized = serde_json::to_value(&custom).unwrap();
+            assert_eq!(serialized["max_retries"], count);
+            let restored: RemoteProfileRecord = serde_json::from_value(serialized).unwrap();
+            assert_eq!(restored.max_retries, Some(count));
+            assert_eq!(restored.effective_max_retries(), count);
+            assert_eq!(restored.resolve_max_retries(None).unwrap(), count);
+            assert_eq!(restored.resolve_max_retries(Some(7)).unwrap(), 7);
+            assert_eq!(restored.resolve_max_retries(Some(0)).unwrap(), 0);
+            assert!(restored.resolve_max_retries(Some(21)).is_err());
+        }
+
+        // Corrupted/tampered remotes.json with >20 fails closed on load.
+        let dir =
+            std::env::temp_dir().join(format!("sumsync-remote-max-retries-bad-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        for bad in [21_u32, 999_u32] {
+            let tampered = format!(
+                r#"{{"version":1,"remotes":[{{"name":"bad","protocol":"sftp","secret_backend":"os-keyring","created_at_ms":1,"max_retries":{bad},"config":{{"host":"nas.local","port":22,"username":"u","auth_method":"ssh_agent","known_hosts_policy":"strict"}}}}]}}"#
+            );
+            fs::write(dir.join(REMOTES_FILENAME), tampered).unwrap();
+            let err = load_remotes(&db_path).expect_err("tampered max_retries must fail");
+            assert!(
+                err.to_string().contains("max_retries"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
