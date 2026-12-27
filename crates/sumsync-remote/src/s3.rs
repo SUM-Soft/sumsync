@@ -254,11 +254,17 @@ impl S3Endpoint {
         self
     }
 
-    /// Overrides the HTTP TCP/TLS connect timeout (default: `15s`).
+    /// Overrides the HTTP TCP/TLS connect timeout (default: `30s`).
     #[must_use]
     pub const fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
         self
+    }
+
+    /// Returns the configured HTTP TCP/TLS connect timeout.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 
     /// Overrides the per-read idle socket timeout for HTTP requests, streaming transfers, and

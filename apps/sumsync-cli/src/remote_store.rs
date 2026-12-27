@@ -14,9 +14,13 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
-use sumsync_remote::RemoteProtocol;
+use sumsync_remote::{
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_SECS, RemoteProtocol,
+    validate_connect_timeout_secs,
+};
 use sumsync_state::permissions::{
     check_not_symlink_or_reparse_dir, create_new_owner_only_file_handle, ensure_owner_only_dir,
     open_no_follow_regular_file_read, open_owner_only_lock_file, restrict_open_file_permissions,
@@ -195,6 +199,10 @@ pub struct RemoteProfileRecord {
     pub secret_backend: String,
     /// Unix epoch milliseconds when the profile was created.
     pub created_at_ms: i64,
+    /// Optional per-profile connect/session-establishment timeout in seconds (`1..=600`).
+    /// Omitted in `remotes.json` when `None` (uses the shared `30s` default) for backward
+    /// compatibility with existing `remotes.json` files.
+    pub connect_timeout_secs: Option<u64>,
     /// Per-protocol non-secret connection metadata.
     pub config: RemoteConfig,
 }
@@ -207,6 +215,8 @@ struct RemoteRecordWire {
     protocol: String,
     secret_backend: String,
     created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connect_timeout_secs: Option<u64>,
     config: serde_json::Value,
 }
 
@@ -217,6 +227,7 @@ impl Serialize for RemoteProfileRecord {
             protocol: self.protocol.clone(),
             secret_backend: self.secret_backend.clone(),
             created_at_ms: self.created_at_ms,
+            connect_timeout_secs: self.connect_timeout_secs,
             config: serde_json::to_value(&self.config).map_err(ser::Error::custom)?,
         };
         wire.serialize(serializer)
@@ -226,6 +237,14 @@ impl Serialize for RemoteProfileRecord {
 impl<'de> Deserialize<'de> for RemoteProfileRecord {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = RemoteRecordWire::deserialize(deserializer)?;
+        if let Some(secs) = wire.connect_timeout_secs {
+            validate_connect_timeout_secs(secs).map_err(|err| {
+                de::Error::custom(format!(
+                    "remote profile '{}' has invalid connect_timeout_secs: {err}",
+                    wire.name
+                ))
+            })?;
+        }
         let protocol = RemoteProtocol::from_protocol_str(&wire.protocol).ok_or_else(|| {
             de::Error::custom(format!(
                 "remote profile '{}' declares unsupported protocol '{}'",
@@ -255,6 +274,7 @@ impl<'de> Deserialize<'de> for RemoteProfileRecord {
             protocol: wire.protocol,
             secret_backend: wire.secret_backend,
             created_at_ms: wire.created_at_ms,
+            connect_timeout_secs: wire.connect_timeout_secs,
             config,
         })
     }
@@ -270,6 +290,32 @@ impl RemoteProfileRecord {
                 self.name, self.protocol
             ))
         })
+    }
+
+    /// Returns the effective connect timeout in seconds for this profile (persisted
+    /// `connect_timeout_secs` when set, otherwise [`DEFAULT_CONNECT_TIMEOUT_SECS`] = `30`).
+    #[must_use]
+    pub fn effective_connect_timeout_secs(&self) -> u64 {
+        self.connect_timeout_secs
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS)
+    }
+
+    /// Resolves the effective connect timeout [`Duration`] with precedence:
+    /// CLI `--connect-timeout` override > profile `connect_timeout_secs` > `30s` default
+    /// ([`DEFAULT_CONNECT_TIMEOUT_MS`]).
+    ///
+    /// Fails closed if either the CLI override or the profile value is outside `1..=600` seconds.
+    pub fn effective_connect_timeout(
+        &self,
+        cli_override_secs: Option<u64>,
+    ) -> Result<Duration, CliError> {
+        if let Some(secs) = cli_override_secs {
+            return validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig);
+        }
+        if let Some(secs) = self.connect_timeout_secs {
+            return validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig);
+        }
+        Ok(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
     }
 }
 
@@ -356,6 +402,9 @@ pub(crate) fn insert_remote_locked(
     state_db_path: &Path,
     entry: RemoteProfileRecord,
 ) -> Result<(), CliError> {
+    if let Some(secs) = entry.connect_timeout_secs {
+        validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
     let mut remotes = load_remotes(state_db_path)?;
     if remotes.iter().any(|r| r.name == entry.name) {
         return Err(CliError::Usage(format!(
@@ -459,6 +508,7 @@ mod tests {
             protocol: protocol.to_owned(),
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 1_766_000_000_000,
+            connect_timeout_secs: None,
             config: RemoteConfig::Sftp(SftpRemoteConfig {
                 host: "nas.local".to_owned(),
                 port: DEFAULT_SFTP_PORT,
@@ -489,9 +539,83 @@ mod tests {
         assert_eq!(json["config"]["known_hosts_policy"], "strict");
         assert!(json["config"].get("kind").is_none());
 
-        // Round-trips back to an identical record.
+        // Round-trips back to an identical record and omits `connect_timeout_secs` when `None`.
+        assert!(json.get("connect_timeout_secs").is_none());
         let restored: RemoteProfileRecord = serde_json::from_value(json).unwrap();
         assert_eq!(restored, record);
+        assert_eq!(restored.effective_connect_timeout_secs(), 30);
+        assert_eq!(
+            restored.effective_connect_timeout(None).unwrap(),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn connect_timeout_backward_compat_roundtrip_validation_and_precedence() {
+        // Legacy remotes.json record without `connect_timeout_secs` loads cleanly.
+        let legacy_json = serde_json::json!({
+            "name": "legacy-nas",
+            "protocol": "sftp",
+            "secret_backend": "os-keyring",
+            "created_at_ms": 1_766_000_000_000_i64,
+            "config": {
+                "host": "nas.local",
+                "port": 22,
+                "username": "backup",
+                "auth_method": "ssh_agent",
+                "known_hosts_policy": "strict"
+            }
+        });
+        let legacy: RemoteProfileRecord = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.connect_timeout_secs, None);
+        assert_eq!(legacy.effective_connect_timeout_secs(), 30);
+        assert_eq!(
+            legacy.effective_connect_timeout(None).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            legacy.effective_connect_timeout(Some(75)).unwrap(),
+            Duration::from_secs(75)
+        );
+
+        // Round-trip with explicit `connect_timeout_secs`.
+        let mut custom = sample_record("slow-nas", "sftp");
+        custom.connect_timeout_secs = Some(90);
+        let serialized = serde_json::to_value(&custom).unwrap();
+        assert_eq!(serialized["connect_timeout_secs"], 90);
+        let restored: RemoteProfileRecord = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.connect_timeout_secs, Some(90));
+        assert_eq!(restored.effective_connect_timeout_secs(), 90);
+        // Precedence: CLI override > profile setting > 30s default.
+        assert_eq!(
+            restored.effective_connect_timeout(None).unwrap(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            restored.effective_connect_timeout(Some(15)).unwrap(),
+            Duration::from_secs(15)
+        );
+        // Invalid CLI override fails closed.
+        assert!(restored.effective_connect_timeout(Some(0)).is_err());
+        assert!(restored.effective_connect_timeout(Some(601)).is_err());
+
+        // Corrupted/tampered remotes.json with 0 or >600 fails closed on load.
+        let dir =
+            std::env::temp_dir().join(format!("sumsync-remote-timeout-bad-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        for bad in [0_u64, 601_u64] {
+            let tampered = format!(
+                r#"{{"version":1,"remotes":[{{"name":"bad","protocol":"sftp","secret_backend":"os-keyring","created_at_ms":1,"connect_timeout_secs":{bad},"config":{{"host":"nas.local","port":22,"username":"u","auth_method":"ssh_agent","known_hosts_policy":"strict"}}}}]}}"#
+            );
+            fs::write(dir.join(REMOTES_FILENAME), tampered).unwrap();
+            let err = load_remotes(&db_path).expect_err("tampered connect_timeout_secs must fail");
+            assert!(
+                err.to_string().contains("connect_timeout_secs"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

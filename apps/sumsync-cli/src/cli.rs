@@ -8,7 +8,7 @@ use sumsync_model::{
     AuditOutcome, CompareMethod, ConflictPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy,
     VersioningPolicy,
 };
-use sumsync_remote::RemoteProtocol;
+use sumsync_remote::{RemoteProtocol, validate_connect_timeout_secs};
 use sumsync_runner::{ConflictChoice, DEFAULT_MAX_CONCURRENCY};
 
 use crate::remote_store::{DEFAULT_SFTP_PORT, DEFAULT_SMB_PORT};
@@ -241,6 +241,10 @@ pub struct RemoteAddCommonArgs {
     #[arg(long, value_name = "NAME")]
     pub name: String,
 
+    /// Connect/session-establishment timeout in seconds (`1..=600`; default: 30).
+    #[arg(long, value_name = "SECS", value_parser = parse_connect_timeout_secs)]
+    pub connect_timeout: Option<u64>,
+
     /// Path to an encrypted local secret vault file (used with `--keyfile`, `$SUMSYNC_KEYFILE`, or systemd `LoadCredential=`).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
@@ -461,6 +465,10 @@ pub struct RemoteShowArgs {
 pub struct RemoteTestArgs {
     /// Remote profile name.
     pub name: String,
+
+    /// Override the profile connect timeout in seconds (`1..=600`; overrides profile setting and 30s default).
+    #[arg(long, value_name = "SECS", value_parser = parse_connect_timeout_secs)]
+    pub connect_timeout: Option<u64>,
 
     /// Path to an encrypted local secret vault file.
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
@@ -864,6 +872,10 @@ pub struct PlanArgs {
     #[arg(long)]
     pub verbose: bool,
 
+    /// Override remote endpoint connect timeout in seconds (`1..=600`; overrides profile setting and 30s default).
+    #[arg(long, value_name = "SECS", value_parser = parse_connect_timeout_secs)]
+    pub connect_timeout: Option<u64>,
+
     /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
@@ -916,6 +928,10 @@ pub struct SyncArgs {
         value_name = "N"
     )]
     pub concurrency: usize,
+
+    /// Override remote endpoint connect timeout in seconds (`1..=600`; overrides profile setting and 30s default).
+    #[arg(long, value_name = "SECS", value_parser = parse_connect_timeout_secs)]
+    pub connect_timeout: Option<u64>,
 
     /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
@@ -1211,6 +1227,17 @@ impl From<OutcomeArg> for AuditOutcome {
             OutcomeArg::Failed => Self::Failed,
         }
     }
+}
+
+/// Parses and fail-closed validates `--connect-timeout <SECS>` (`1..=600` seconds).
+pub fn parse_connect_timeout_secs(raw: &str) -> Result<u64, String> {
+    let secs: u64 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid --connect-timeout value '{raw}': expected an integer between 1 and 600 seconds"
+        )
+    })?;
+    validate_connect_timeout_secs(secs).map_err(|err| err.to_string())?;
+    Ok(secs)
 }
 
 /// Parses `--versioning` CLI specifications:
@@ -2048,5 +2075,175 @@ mod tests {
             Cli::try_parse_from(["sumsync", "plan", "Home-Backup", "--concurrency", "abc"])
                 .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_connect_timeout_and_rejects_out_of_range_values() {
+        // Accepted across all four `remote add` protocols.
+        for (argv, expected) in [
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "sftp",
+                    "--name",
+                    "nas",
+                    "--host",
+                    "nas.local",
+                    "--user",
+                    "u",
+                    "--agent",
+                    "--connect-timeout",
+                    "45",
+                ],
+                Some(45),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "webdav",
+                    "--name",
+                    "dav",
+                    "--url",
+                    "https://dav.example.com",
+                    "--connect-timeout",
+                    "1",
+                ],
+                Some(1),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "s3",
+                    "--name",
+                    "s3p",
+                    "--bucket",
+                    "b",
+                    "--region",
+                    "us-east-1",
+                    "--access-key-id",
+                    "AKIA",
+                    "--secret-stdin",
+                    "--connect-timeout",
+                    "600",
+                ],
+                Some(600),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "smb",
+                    "--name",
+                    "smbp",
+                    "--host",
+                    "nas.local",
+                    "--share",
+                    "data",
+                    "--user",
+                    "u",
+                    "--password-stdin",
+                    "--connect-timeout",
+                    "90",
+                ],
+                Some(90),
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(argv).expect("valid --connect-timeout must parse");
+            let Command::Remote {
+                action: RemoteCommand::Add { protocol },
+            } = parsed.command
+            else {
+                panic!("expected remote add");
+            };
+            let actual = match protocol {
+                RemoteAddProtocol::Sftp(a) => a.common.connect_timeout,
+                RemoteAddProtocol::WebDav(a) => a.common.connect_timeout,
+                RemoteAddProtocol::S3(a) => a.common.connect_timeout,
+                RemoteAddProtocol::Smb(a) => a.common.connect_timeout,
+            };
+            assert_eq!(actual, expected);
+        }
+
+        // Accepted on `remote test`, `plan`, and `sync`.
+        let Command::Remote {
+            action: RemoteCommand::Test(test_args),
+        } = Cli::try_parse_from([
+            "sumsync",
+            "remote",
+            "test",
+            "nas",
+            "--connect-timeout",
+            "60",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected remote test");
+        };
+        assert_eq!(test_args.connect_timeout, Some(60));
+
+        let Command::Plan(plan_args) =
+            Cli::try_parse_from(["sumsync", "plan", "Home-Backup", "--connect-timeout", "120"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected plan");
+        };
+        assert_eq!(plan_args.connect_timeout, Some(120));
+
+        let Command::Sync(sync_args) =
+            Cli::try_parse_from(["sumsync", "sync", "Home-Backup", "--connect-timeout", "180"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected sync");
+        };
+        assert_eq!(sync_args.connect_timeout, Some(180));
+
+        // Fail-closed rejection of 0, >600, negative, and non-numeric values across commands.
+        for bad in ["0", "601", "9999", "-5", "abc"] {
+            assert!(
+                Cli::try_parse_from([
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "sftp",
+                    "--name",
+                    "nas",
+                    "--host",
+                    "nas.local",
+                    "--user",
+                    "u",
+                    "--agent",
+                    "--connect-timeout",
+                    bad,
+                ])
+                .is_err(),
+                "remote add must reject --connect-timeout {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["sumsync", "remote", "test", "nas", "--connect-timeout", bad,]
+                )
+                .is_err(),
+                "remote test must reject --connect-timeout {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(["sumsync", "plan", "Home", "--connect-timeout", bad]).is_err(),
+                "plan must reject --connect-timeout {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(["sumsync", "sync", "Home", "--connect-timeout", bad]).is_err(),
+                "sync must reject --connect-timeout {bad}"
+            );
+        }
     }
 }

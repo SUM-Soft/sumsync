@@ -300,9 +300,10 @@ impl SmbSessionFactory for LiveSmbSessionFactory {
             })?;
 
         let addr = format_host_port(&self.config.host, self.config.port);
+        let connect_timeout = self.retry_policy.connect_timeout;
         let client_cfg = ClientConfig {
             addr: addr.clone(),
-            timeout: self.retry_policy.connect_timeout,
+            timeout: connect_timeout,
             username: self.config.username.clone(),
             password: password.expose_secret().to_owned(),
             domain: self.config.domain.clone().unwrap_or_default(),
@@ -311,32 +312,44 @@ impl SmbSessionFactory for LiveSmbSessionFactory {
             // strictly before `connect_share` (never silently downgrading crypto state).
             auto_reconnect: false,
             dfs_enabled: false,
-            response_timeout: Some(self.retry_policy.request_timeout),
+            // Ensure `NEGOTIATE`/`SESSION_SETUP`/`TREE_CONNECT` are not cut short by a smaller
+            // `request_timeout` when a longer `connect_timeout` is configured (e.g. sleeping NAS).
+            response_timeout: Some(self.retry_policy.request_timeout.max(connect_timeout)),
             ..ClientConfig::default()
         };
 
-        let mut client = SmbClient::connect(client_cfg)
+        let establish = async {
+            let mut client = SmbClient::connect(client_cfg)
+                .await
+                .map_err(|err| map_smb_connect_error(&err, &addr))?;
+
+            // Enforce signing / encryption BEFORE `connect_share` so even `TREE_CONNECT` is protected.
+            enforce_security_policy(
+                &mut client,
+                self.config.require_signing,
+                self.config.require_encryption,
+            )?;
+
+            let tree = client
+                .connect_share(&self.config.share)
+                .await
+                .map_err(|err| map_smb_error(&err, None))?;
+
+            let conn = client.connection().clone();
+            Ok(Arc::new(LiveSmbSession {
+                _client: Mutex::new(client),
+                conn,
+                tree: Arc::new(tree),
+            }) as Arc<dyn SmbSessionOps>)
+        };
+
+        tokio::time::timeout(connect_timeout, establish)
             .await
-            .map_err(|err| map_smb_connect_error(&err, &addr))?;
-
-        // Enforce signing / encryption BEFORE `connect_share` so even `TREE_CONNECT` is protected.
-        enforce_security_policy(
-            &mut client,
-            self.config.require_signing,
-            self.config.require_encryption,
-        )?;
-
-        let tree = client
-            .connect_share(&self.config.share)
-            .await
-            .map_err(|err| map_smb_error(&err, None))?;
-
-        let conn = client.connection().clone();
-        Ok(Arc::new(LiveSmbSession {
-            _client: Mutex::new(client),
-            conn,
-            tree: Arc::new(tree),
-        }))
+            .map_err(|_| {
+                StorageError::RootUnavailable(format!(
+                    "SMB session establishment to '{addr}' timed out after {connect_timeout:?}"
+                ))
+            })?
     }
 }
 

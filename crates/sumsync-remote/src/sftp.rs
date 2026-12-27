@@ -36,8 +36,8 @@ use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::case_cache::DirCaseCache;
 use crate::common::{
-    RemoteProtocol, RemoteSecretField, RetryPolicy, is_cancel_active, remote_secret_key,
-    sleep_backoff_cancellable, validate_remote_base_path,
+    DEFAULT_CONNECT_TIMEOUT_MS, RemoteProtocol, RemoteSecretField, RetryPolicy, is_cancel_active,
+    remote_secret_key, sleep_backoff_cancellable, validate_remote_base_path,
 };
 
 mod connect;
@@ -162,6 +162,7 @@ impl fmt::Debug for SftpEndpoint {
             .field("capabilities", &self.capabilities_snapshot())
             .field("force_non_atomic", &self.force_non_atomic)
             .field("max_concurrency", &self.max_concurrency)
+            .field("connect_timeout", &self.spec.connect_timeout)
             // `spec` (holds the `SecretStore`), `pool`, and `state` are intentionally omitted.
             .finish_non_exhaustive()
     }
@@ -237,7 +238,7 @@ impl SftpEndpoint {
             secret_store: Arc::clone(&config.secret_store),
             password_secret_key,
             passphrase_secret_key,
-            connect_timeout: std::time::Duration::from_secs(15),
+            connect_timeout: std::time::Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             sftp_config,
         });
 
@@ -300,7 +301,8 @@ impl SftpEndpoint {
         self
     }
 
-    /// Overrides the end-to-end SSH/SFTP session establishment timeout (rebuilds the pool).
+    /// Overrides the end-to-end SSH/SFTP session establishment timeout (default: `30s`; rebuilds
+    /// the pool).
     #[must_use]
     pub fn with_connect_timeout(mut self, connect_timeout: std::time::Duration) -> Self {
         let mut spec = (*self.spec).clone();
@@ -309,6 +311,12 @@ impl SftpEndpoint {
         self.pool = SftpPool::new(Arc::clone(&spec), self.max_concurrency);
         self.spec = spec;
         self
+    }
+
+    /// Returns the configured end-to-end SSH/SFTP session establishment timeout.
+    #[must_use]
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        self.spec.connect_timeout
     }
 
     /// Overrides the bounded retry/backoff policy used for transient connect and idempotent
@@ -553,11 +561,11 @@ impl SftpEndpoint {
     }
 
     /// Returns `true` when an SFTP `acquire()` error is a retryable transient connect drop
-    /// (excluding end-to-end `connect_timeout` expirations so stalled handshakes/auth never
-    /// multiply the configured timeout by `1 + max_retries`).
+    /// (excluding timeout expirations so stalled handshakes/auth/init never multiply the
+    /// configured timeout by `1 + max_retries`).
     fn is_retryable_sftp_connect_err(err: &StorageError) -> bool {
         match err {
-            StorageError::Transient(msg) => !msg.contains("timed out after"),
+            StorageError::Transient(msg) => !msg.contains("timed out"),
             _ => false,
         }
     }
@@ -1022,5 +1030,43 @@ mod tests {
         assert_eq!(endpoint.version_folder, ".custom-trash");
         let unchanged = endpoint.with_version_folder("");
         assert_eq!(unchanged.version_folder, ".custom-trash");
+    }
+
+    #[test]
+    fn default_connect_timeout_is_30s_and_overridable() {
+        let endpoint = unit_endpoint();
+        assert_eq!(
+            endpoint.connect_timeout(),
+            std::time::Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            endpoint.connect_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+
+        let custom = endpoint.with_connect_timeout(std::time::Duration::from_secs(75));
+        assert_eq!(custom.connect_timeout(), std::time::Duration::from_secs(75));
+    }
+
+    #[test]
+    fn sftp_connect_retry_predicate_excludes_all_timeout_errors() {
+        for msg in [
+            "SFTP session establishment to nas:22 timed out after 30s",
+            "SFTP request timed out",
+            "SSH connection timed out: inactivity",
+        ] {
+            assert!(
+                !SftpEndpoint::is_retryable_sftp_connect_err(&StorageError::Transient(
+                    msg.to_owned()
+                )),
+                "timeout error must not be retried on connect: {msg}"
+            );
+        }
+        assert!(SftpEndpoint::is_retryable_sftp_connect_err(
+            &StorageError::Transient("connection reset by peer".to_owned())
+        ));
+        assert!(!SftpEndpoint::is_retryable_sftp_connect_err(
+            &StorageError::PermissionDenied("bad key".to_owned())
+        ));
     }
 }

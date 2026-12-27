@@ -18,8 +18,8 @@ use sumsync_onedrive::{
 };
 use sumsync_remote::RemoteProtocol;
 use sumsync_remote::common::{
-    RemoteConfigError, RemoteSecretField, remote_secret_key, validate_profile_name,
-    validate_remote_base_path, validate_remote_endpoint_url,
+    RemoteConfigError, RemoteSecretField, remote_secret_key, validate_connect_timeout_secs,
+    validate_profile_name, validate_remote_base_path, validate_remote_endpoint_url,
 };
 use sumsync_remote::s3::{S3Endpoint, S3EndpointConfig};
 use sumsync_remote::sftp::{
@@ -58,12 +58,13 @@ use crate::cli::{
 use crate::format::{
     AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
     AuthStatusReport, JobDeleteReport, JobShowReport, PlanReport, PlanScanReport, RemoteAddReport,
-    RemoteProbeReport, RemoteRemoveReport, RemoteTestReport, SyncReport, endpoint_uri_display,
-    format_audit_report, format_auth_login, format_auth_logout, format_auth_status,
-    format_conflict_list, format_conflict_resolve, format_execution_event, format_job_delete,
-    format_job_list, format_job_show, format_plan_report, format_remote_add, format_remote_list,
-    format_remote_remove, format_remote_show, format_remote_test, format_sync_outcome,
-    format_version_list, format_version_restore, remote_config_summary, summarize_plan,
+    RemoteProbeReport, RemoteRemoveReport, RemoteShowReport, RemoteTestReport, SyncReport,
+    endpoint_uri_display, format_audit_report, format_auth_login, format_auth_logout,
+    format_auth_status, format_conflict_list, format_conflict_resolve, format_execution_event,
+    format_job_delete, format_job_list, format_job_show, format_plan_report, format_remote_add,
+    format_remote_list, format_remote_remove, format_remote_show, format_remote_test,
+    format_sync_outcome, format_version_list, format_version_restore, remote_config_summary,
+    summarize_plan,
 };
 use crate::progress;
 use crate::remote_store::{
@@ -889,6 +890,9 @@ async fn cmd_plan(
     if args.concurrency == 0 {
         return Err(CliError::Usage("--concurrency must be >= 1".to_owned()));
     }
+    if let Some(secs) = args.connect_timeout {
+        validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
     let store = StateStore::open(state_db_path)?;
     let job = resolve_job(&store, &args.job)?;
 
@@ -904,7 +908,10 @@ async fn cmd_plan(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         false,
-        Some(args.concurrency),
+        RemoteBuildOptions {
+            max_concurrency: Some(args.concurrency),
+            connect_timeout_override: args.connect_timeout,
+        },
         &cancel,
     )
     .await?;
@@ -980,6 +987,9 @@ async fn cmd_sync(
     if args.concurrency == 0 {
         return Err(CliError::Usage("--concurrency must be >= 1".to_owned()));
     }
+    if let Some(secs) = args.connect_timeout {
+        validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
 
     if args.dry_run {
         return cmd_plan(
@@ -991,6 +1001,7 @@ async fn cmd_sync(
                 progress: args.progress,
                 concurrency: args.concurrency,
                 verbose: args.verbose,
+                connect_timeout: args.connect_timeout,
                 vault: args.vault,
                 keyfile: args.keyfile,
                 json: args.json,
@@ -1015,7 +1026,10 @@ async fn cmd_sync(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         true,
-        Some(args.concurrency),
+        RemoteBuildOptions {
+            max_concurrency: Some(args.concurrency),
+            connect_timeout_override: args.connect_timeout,
+        },
         &cancel,
     )
     .await?;
@@ -1148,7 +1162,10 @@ async fn cmd_conflicts_resolve(
         args.vault.as_deref(),
         args.keyfile.as_deref(),
         true,
-        Some(args.concurrency),
+        RemoteBuildOptions {
+            max_concurrency: Some(args.concurrency),
+            connect_timeout_override: None,
+        },
         &cancel,
     )
     .await?;
@@ -1667,6 +1684,10 @@ where
     // debug builds so the persisted record and secret keys can never diverge.
     debug_assert_eq!(config.protocol_id(), protocol.as_str());
 
+    if let Some(secs) = common.connect_timeout {
+        validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
+
     // Hold `<state_dir>/remotes.lock` across the duplicate-name check, secret write, and atomic
     // `remotes.json` insert so concurrent `remote add` calls with the same `--name` can never
     // clobber each other's secret, and concurrent calls with distinct names never lose updates.
@@ -1698,6 +1719,7 @@ where
         protocol: config.protocol_id().to_owned(),
         secret_backend: resolved.backend_name.to_owned(),
         created_at_ms: current_unix_ms(),
+        connect_timeout_secs: common.connect_timeout,
         config,
     };
     if let Err(err) = insert_fn(state_db_path, record.clone()) {
@@ -1719,6 +1741,7 @@ where
         protocol: record.protocol.clone(),
         secret_backend: record.secret_backend.clone(),
         secret_stored,
+        connect_timeout_secs: record.connect_timeout_secs,
         summary: remote_config_summary(&record.config),
     };
 
@@ -2000,7 +2023,11 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
         .ok_or_else(|| remote_not_found_error(&args.name))?;
 
     if args.json {
-        Ok(format!("{}\n", serde_json::to_string_pretty(&record)?))
+        let report = RemoteShowReport {
+            effective_connect_timeout_secs: record.effective_connect_timeout_secs(),
+            record,
+        };
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
     } else {
         Ok(format_remote_show(&record))
     }
@@ -2015,9 +2042,16 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
 /// probed capabilities.
 #[allow(clippy::too_many_lines)]
 async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<String, CliError> {
+    if let Some(secs) = args.connect_timeout {
+        validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
     let record = find_remote(state_db_path, &args.name)?
         .ok_or_else(|| remote_not_found_error(&args.name))?;
     let protocol = record.protocol_kind()?;
+    let build_opts = RemoteBuildOptions {
+        max_concurrency: None,
+        connect_timeout_override: args.connect_timeout,
+    };
 
     // Secretless profiles (agent auth / key files / anonymous access) never touch the
     // `SecretStore`; verifying them headless-safe requires no keyring access.
@@ -2071,7 +2105,7 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 None,
                 None,
                 &resolved,
-                None,
+                build_opts,
             )?;
             // Fails closed (non-zero exit) with the canonical storage error when the root is
             // unreachable, host-key verification fails, or the root is missing.
@@ -2111,7 +2145,7 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 Arc::new(sumsync_storage::MemorySecretStore::new())
             };
             let endpoint =
-                build_webdav_endpoint(&record.name, &record, None, None, store_arc, None)?;
+                build_webdav_endpoint(&record.name, &record, None, None, store_arc, build_opts)?;
             endpoint.probe_root().await?;
             let caps = endpoint.capabilities();
             let probe = RemoteProbeReport {
@@ -2138,8 +2172,14 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 args.keyfile.as_deref(),
             )?;
             ensure_secret_backend_matches(&record, resolved.backend_name)?;
-            let endpoint =
-                build_s3_endpoint(&record.name, &record, None, None, resolved.store, None)?;
+            let endpoint = build_s3_endpoint(
+                &record.name,
+                &record,
+                None,
+                None,
+                resolved.store,
+                build_opts,
+            )?;
             endpoint.probe_root().await?;
             let caps = endpoint.capabilities();
             let probe = RemoteProbeReport {
@@ -2166,8 +2206,14 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
                 args.keyfile.as_deref(),
             )?;
             ensure_secret_backend_matches(&record, resolved.backend_name)?;
-            let endpoint =
-                build_smb_endpoint(&record.name, &record, None, None, resolved.store, None)?;
+            let endpoint = build_smb_endpoint(
+                &record.name,
+                &record,
+                None,
+                None,
+                resolved.store,
+                build_opts,
+            )?;
             endpoint.probe_root().await?;
             let caps = endpoint.capabilities();
             let probe = RemoteProbeReport {
@@ -2403,6 +2449,12 @@ fn validate_remote_profile_for_job(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RemoteBuildOptions {
+    max_concurrency: Option<usize>,
+    connect_timeout_override: Option<u64>,
+}
+
 struct BuiltJobEndpoints {
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
@@ -2431,7 +2483,7 @@ async fn build_job_endpoints(
     vault_override: Option<&Path>,
     keyfile_override: Option<&Path>,
     need_session_protector: bool,
-    max_concurrency: Option<usize>,
+    build_opts: RemoteBuildOptions,
     cancel: &CancellationToken,
 ) -> Result<BuiltJobEndpoints, CliError> {
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
@@ -2464,7 +2516,7 @@ async fn build_job_endpoints(
         job,
         &accounts,
         &resolved_store,
-        max_concurrency,
+        build_opts,
         cancel,
     )?;
     let right = build_single_endpoint(
@@ -2474,7 +2526,7 @@ async fn build_job_endpoints(
         job,
         &accounts,
         &resolved_store,
-        max_concurrency,
+        build_opts,
         cancel,
     )?;
 
@@ -2512,7 +2564,7 @@ fn build_single_endpoint(
     job: &JobRecord,
     accounts: &[AuthAccountMetadata],
     resolved_store: &ResolvedSecretStore,
-    max_concurrency: Option<usize>,
+    build_opts: RemoteBuildOptions,
     cancel: &CancellationToken,
 ) -> Result<Arc<dyn StorageEndpoint>, CliError> {
     match cfg {
@@ -2561,7 +2613,7 @@ fn build_single_endpoint(
                 Ok(url) if !url.trim().is_empty() => GraphClientConfig::with_base_url(url.trim()),
                 _ => GraphClientConfig::default(),
             };
-            if let Some(limit) = max_concurrency {
+            if let Some(limit) = build_opts.max_concurrency {
                 graph_cfg.max_concurrent_requests = limit;
             }
 
@@ -2588,7 +2640,7 @@ fn build_single_endpoint(
                 root_path.clone(),
                 Some(job),
                 resolved_store,
-                max_concurrency,
+                build_opts,
             )?
             .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
@@ -2605,7 +2657,7 @@ fn build_single_endpoint(
                 root_path.clone(),
                 Some(job),
                 resolved_store.store.clone(),
-                max_concurrency,
+                build_opts,
             )?
             .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
@@ -2620,7 +2672,7 @@ fn build_single_endpoint(
                 root_path.clone(),
                 Some(job),
                 resolved_store.store.clone(),
-                max_concurrency,
+                build_opts,
             )?
             .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
@@ -2635,7 +2687,7 @@ fn build_single_endpoint(
                 root_path.clone(),
                 Some(job),
                 resolved_store.store.clone(),
-                max_concurrency,
+                build_opts,
             )?
             .with_cancel_signal(spawn_cancel_watch(cancel));
             Ok(Arc::new(endpoint))
@@ -2656,7 +2708,7 @@ fn build_sftp_endpoint(
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
     resolved_store: &ResolvedSecretStore,
-    max_concurrency: Option<usize>,
+    build_opts: RemoteBuildOptions,
 ) -> Result<SftpEndpoint, CliError> {
     let RemoteConfig::Sftp(sftp_cfg) = &record.config else {
         return Err(CliError::Usage(format!(
@@ -2711,8 +2763,10 @@ fn build_sftp_endpoint(
         secret_store: resolved_store.store.clone(),
     };
 
-    let mut endpoint = SftpEndpoint::new(endpoint_id, config)?;
-    if let Some(max_concurrency) = max_concurrency {
+    let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
+    let mut endpoint =
+        SftpEndpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
     let (job_id, symlink_policy) = match job {
@@ -2738,7 +2792,7 @@ fn build_webdav_endpoint(
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
     secret_store: Arc<dyn SecretStore>,
-    max_concurrency: Option<usize>,
+    build_opts: RemoteBuildOptions,
 ) -> Result<WebDavEndpoint, CliError> {
     let RemoteConfig::WebDav(dav_cfg) = &record.config else {
         return Err(CliError::Usage(format!(
@@ -2755,8 +2809,10 @@ fn build_webdav_endpoint(
         allow_insecure_http: dav_cfg.allow_insecure_http,
         secret_store,
     };
-    let mut endpoint = WebDavEndpoint::new(endpoint_id, config)?;
-    if let Some(max_concurrency) = max_concurrency {
+    let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
+    let mut endpoint =
+        WebDavEndpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
     let job_id = job.map_or("remote-test", |j| j.job_id.as_str());
@@ -2777,7 +2833,7 @@ fn build_s3_endpoint(
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
     secret_store: Arc<dyn SecretStore>,
-    max_concurrency: Option<usize>,
+    build_opts: RemoteBuildOptions,
 ) -> Result<S3Endpoint, CliError> {
     let RemoteConfig::S3(s3_cfg) = &record.config else {
         return Err(CliError::Usage(format!(
@@ -2797,8 +2853,9 @@ fn build_s3_endpoint(
         allow_insecure_http: s3_cfg.allow_insecure_http,
         secret_store,
     };
-    let mut endpoint = S3Endpoint::new(endpoint_id, config)?;
-    if let Some(max_concurrency) = max_concurrency {
+    let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
+    let mut endpoint = S3Endpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
     let job_id = job.map_or("remote-test", |j| j.job_id.as_str());
@@ -2819,7 +2876,7 @@ fn build_smb_endpoint(
     root_path: Option<RelPath>,
     job: Option<&JobRecord>,
     secret_store: Arc<dyn SecretStore>,
-    max_concurrency: Option<usize>,
+    build_opts: RemoteBuildOptions,
 ) -> Result<SmbEndpoint, CliError> {
     let RemoteConfig::Smb(smb_cfg) = &record.config else {
         return Err(CliError::Usage(format!(
@@ -2840,8 +2897,9 @@ fn build_smb_endpoint(
         require_signing: smb_cfg.require_signing,
         secret_store,
     };
-    let mut endpoint = SmbEndpoint::new(endpoint_id, config)?;
-    if let Some(max_concurrency) = max_concurrency {
+    let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
+    let mut endpoint = SmbEndpoint::new(endpoint_id, config)?.with_connect_timeout(connect_timeout);
+    if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
     let job_id = job.map_or("remote-test", |j| j.job_id.as_str());
@@ -3032,6 +3090,7 @@ mod tests {
         };
         let common = crate::cli::RemoteAddCommonArgs {
             name: "rollback-s3".to_owned(),
+            connect_timeout: None,
             vault: None,
             keyfile: None,
             json: false,
@@ -3114,11 +3173,12 @@ mod tests {
             updated_at_ms: 0,
         };
 
-        let sftp_rec = crate::remote_store::RemoteProfileRecord {
+        let mut sftp_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-nas".to_owned(),
             protocol: "sftp".to_owned(),
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
+            connect_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::Sftp(
                 crate::remote_store::SftpRemoteConfig {
                     host: "nas.local".to_owned(),
@@ -3132,6 +3192,12 @@ mod tests {
                 },
             ),
         };
+        let default_opts = super::RemoteBuildOptions::default();
+        let override_opts = super::RemoteBuildOptions {
+            max_concurrency: None,
+            connect_timeout_override: Some(12),
+        };
+
         let left_sftp = super::build_sftp_endpoint(
             &db_path,
             "left",
@@ -3139,7 +3205,7 @@ mod tests {
             None,
             Some(&job),
             &resolved,
-            None,
+            default_opts,
         )
         .unwrap();
         let right_sftp = super::build_sftp_endpoint(
@@ -3149,21 +3215,55 @@ mod tests {
             None,
             Some(&job),
             &resolved,
-            None,
+            default_opts,
         )
         .unwrap();
         assert_eq!(left_sftp.id(), "left");
         assert_eq!(right_sftp.id(), "right");
+        assert_eq!(
+            left_sftp.connect_timeout(),
+            std::time::Duration::from_secs(30)
+        );
         assert!(
             format!("{left_sftp:?}").contains(".my-trash"),
             "build_sftp_endpoint must wire .with_version_folder: {left_sftp:?}"
         );
+        sftp_rec.connect_timeout_secs = Some(75);
+        assert_eq!(
+            super::build_sftp_endpoint(
+                &db_path,
+                "left",
+                &sftp_rec,
+                None,
+                Some(&job),
+                &resolved,
+                default_opts,
+            )
+            .unwrap()
+            .connect_timeout(),
+            std::time::Duration::from_secs(75)
+        );
+        assert_eq!(
+            super::build_sftp_endpoint(
+                &db_path,
+                "left",
+                &sftp_rec,
+                None,
+                Some(&job),
+                &resolved,
+                override_opts,
+            )
+            .unwrap()
+            .connect_timeout(),
+            std::time::Duration::from_secs(12)
+        );
 
-        let dav_rec = crate::remote_store::RemoteProfileRecord {
+        let mut dav_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-dav".to_owned(),
             protocol: "webdav".to_owned(),
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
+            connect_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::WebDav(
                 crate::remote_store::WebDavRemoteConfig {
                     endpoint_url: "https://dav.example.com".to_owned(),
@@ -3173,18 +3273,33 @@ mod tests {
                 },
             ),
         };
+        let left_dav = super::build_webdav_endpoint(
+            "left",
+            &dav_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            default_opts,
+        )
+        .unwrap();
+        assert_eq!(left_dav.id(), "left");
+        assert_eq!(
+            left_dav.connect_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+        dav_rec.connect_timeout_secs = Some(55);
         assert_eq!(
             super::build_webdav_endpoint(
-                "left",
+                "right",
                 &dav_rec,
                 None,
                 Some(&job),
                 Arc::clone(&secret_store),
-                None
+                default_opts,
             )
             .unwrap()
-            .id(),
-            "left"
+            .connect_timeout(),
+            std::time::Duration::from_secs(55)
         );
         assert_eq!(
             super::build_webdav_endpoint(
@@ -3193,18 +3308,19 @@ mod tests {
                 None,
                 Some(&job),
                 Arc::clone(&secret_store),
-                None
+                override_opts,
             )
             .unwrap()
-            .id(),
-            "right"
+            .connect_timeout(),
+            std::time::Duration::from_secs(12)
         );
 
-        let s3_rec = crate::remote_store::RemoteProfileRecord {
+        let mut s3_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-s3".to_owned(),
             protocol: "s3".to_owned(),
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
+            connect_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::S3(crate::remote_store::S3RemoteConfig {
                 endpoint_url: None,
                 region: "us-east-1".to_owned(),
@@ -3215,6 +3331,21 @@ mod tests {
                 allow_insecure_http: false,
             }),
         };
+        let left_s3 = super::build_s3_endpoint(
+            "left",
+            &s3_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            default_opts,
+        )
+        .unwrap();
+        assert_eq!(left_s3.id(), "left");
+        assert_eq!(
+            left_s3.connect_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+        s3_rec.connect_timeout_secs = Some(65);
         assert_eq!(
             super::build_s3_endpoint(
                 "left",
@@ -3222,18 +3353,32 @@ mod tests {
                 None,
                 Some(&job),
                 Arc::clone(&secret_store),
-                None
+                default_opts,
             )
             .unwrap()
-            .id(),
-            "left"
+            .connect_timeout(),
+            std::time::Duration::from_secs(65)
+        );
+        assert_eq!(
+            super::build_s3_endpoint(
+                "left",
+                &s3_rec,
+                None,
+                Some(&job),
+                Arc::clone(&secret_store),
+                override_opts,
+            )
+            .unwrap()
+            .connect_timeout(),
+            std::time::Duration::from_secs(12)
         );
 
-        let smb_rec = crate::remote_store::RemoteProfileRecord {
+        let mut smb_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-smb".to_owned(),
             protocol: "smb".to_owned(),
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 0,
+            connect_timeout_secs: None,
             config: crate::remote_store::RemoteConfig::Smb(crate::remote_store::SmbRemoteConfig {
                 host: "nas.local".to_owned(),
                 port: 445,
@@ -3245,11 +3390,46 @@ mod tests {
                 require_signing: true,
             }),
         };
+        let right_smb = super::build_smb_endpoint(
+            "right",
+            &smb_rec,
+            None,
+            Some(&job),
+            Arc::clone(&secret_store),
+            default_opts,
+        )
+        .unwrap();
+        assert_eq!(right_smb.id(), "right");
         assert_eq!(
-            super::build_smb_endpoint("right", &smb_rec, None, Some(&job), secret_store, None)
-                .unwrap()
-                .id(),
-            "right"
+            right_smb.connect_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+        smb_rec.connect_timeout_secs = Some(85);
+        assert_eq!(
+            super::build_smb_endpoint(
+                "right",
+                &smb_rec,
+                None,
+                Some(&job),
+                Arc::clone(&secret_store),
+                default_opts,
+            )
+            .unwrap()
+            .connect_timeout(),
+            std::time::Duration::from_secs(85)
+        );
+        assert_eq!(
+            super::build_smb_endpoint(
+                "right",
+                &smb_rec,
+                None,
+                Some(&job),
+                secret_store,
+                override_opts,
+            )
+            .unwrap()
+            .connect_timeout(),
+            std::time::Duration::from_secs(12)
         );
     }
 }

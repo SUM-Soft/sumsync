@@ -228,8 +228,42 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Ve
 
 #[test]
 fn default_http_timeout_constants_match_spec() {
-    assert_eq!(DEFAULT_CONNECT_TIMEOUT_MS, 15_000);
+    assert_eq!(DEFAULT_CONNECT_TIMEOUT_MS, 30_000);
     assert_eq!(DEFAULT_HTTP_READ_TIMEOUT_MS, 60_000);
+
+    let store = Arc::new(MemorySecretStore::new());
+    let dav = WebDavEndpoint::new(
+        "dav-default",
+        WebDavEndpointConfig {
+            profile_name: "dav-default".to_owned(),
+            endpoint_url: "https://dav.example.com".to_owned(),
+            username: None,
+            base_path: None,
+            root_path: None,
+            allow_insecure_http: false,
+            secret_store: Arc::clone(&store) as Arc<dyn SecretStore>,
+        },
+    )
+    .expect("construct default WebDavEndpoint");
+    assert_eq!(dav.connect_timeout(), Duration::from_secs(30));
+
+    let s3 = S3Endpoint::new(
+        "s3-default",
+        S3EndpointConfig {
+            profile_name: "s3-default".to_owned(),
+            endpoint_url: None,
+            region: "us-east-1".to_owned(),
+            bucket: "default-bucket".to_owned(),
+            base_prefix: None,
+            root_path: None,
+            access_key_id: S3_ACCESS_KEY.to_owned(),
+            path_style: false,
+            allow_insecure_http: false,
+            secret_store: store,
+        },
+    )
+    .expect("construct default S3Endpoint");
+    assert_eq!(s3.connect_timeout(), Duration::from_secs(30));
 }
 
 #[tokio::test]
