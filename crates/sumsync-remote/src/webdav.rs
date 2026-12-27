@@ -268,6 +268,21 @@ impl WebDavEndpoint {
         self
     }
 
+    /// Overrides the maximum retry attempts after an initial retryable failure (default: `3`,
+    /// [`crate::common::DEFAULT_MAX_RETRIES`]; `0` disables retries) without clobbering
+    /// `connect_timeout`, `read_timeout`, `base_delay`, or `max_delay`.
+    #[must_use]
+    pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.retry_policy.max_retries = max_retries;
+        self
+    }
+
+    /// Returns the configured maximum retry attempts after an initial retryable failure.
+    #[must_use]
+    pub const fn max_retries(&self) -> u32 {
+        self.retry_policy.max_retries
+    }
+
     /// Attaches a cooperative cancel signal (`true` when cancelled) so in-flight WebDAV HTTP
     /// requests stop promptly on shutdown without stalling until socket timeouts expire.
     #[must_use]

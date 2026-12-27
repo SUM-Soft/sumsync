@@ -171,6 +171,15 @@ impl GraphClientConfig {
         self.request_timeout = request_timeout;
         self
     }
+
+    /// Overrides the maximum retry attempts after the initial request for `429`/`503`/transient
+    /// failures (`0` executes a single attempt with zero retries; default: `5`) without modifying
+    /// timeouts, backoff delays, concurrency, or other fields.
+    #[must_use]
+    pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
 }
 
 #[derive(Clone)]

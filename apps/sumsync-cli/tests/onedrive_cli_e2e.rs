@@ -626,3 +626,203 @@ async fn cli_onedrive_plan_and_sync_honor_request_timeout_override() {
 
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn cli_onedrive_plan_and_sync_honor_max_retries_override() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let env = OneDriveCliTestEnv::new("max_retries_override");
+
+    // Local OAuth token authority responding immediately with a valid bearer token.
+    let auth_server = MockGraphServer::start_with_handler(|_req| {
+        MockResponse::json(
+            reqwest::StatusCode::OK,
+            &json!({
+                "access_token": "TEST_ACCESS_TOKEN_MAX_RETRIES",
+                "refresh_token": "TEST_REFRESH_TOKEN_MAX_RETRIES",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }),
+        )
+    })
+    .await;
+    let authority_origin = auth_server.base_url().trim_end_matches("/v1.0").to_owned();
+    env.seed_authenticated_account("home", &authority_origin, "TEST_REFRESH_TOKEN_MAX_RETRIES")
+        .await;
+
+    // Local Graph server returning configurable status (`503` with `Retry-After: 0` or `403`)
+    // while counting every incoming request.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind Graph status listener");
+    let graph_addr = listener.local_addr().expect("graph local_addr");
+    let graph_url = format!("http://{graph_addr}/v1.0");
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let status_code = Arc::new(AtomicU16::new(503));
+    let counter_bg = Arc::clone(&req_counter);
+    let status_bg = Arc::clone(&status_code);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counter_conn = Arc::clone(&counter_bg);
+            let status_conn = Arc::clone(&status_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    counter_conn.fetch_add(1, Ordering::SeqCst);
+                    let code = status_conn.load(Ordering::SeqCst);
+                    let (reason, body) = if code == 403 {
+                        (
+                            "Forbidden",
+                            r#"{"error":{"code":"accessDenied","message":"forbidden"}}"#,
+                        )
+                    } else {
+                        (
+                            "Service Unavailable",
+                            r#"{"error":{"code":"serviceNotAvailable","message":"transient"}}"#,
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {reason}\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let left_uri = format!(
+        "local:///{}",
+        env.local_dir.to_string_lossy().replace('\\', "/")
+    );
+    let created = env
+        .base_cmd(None)
+        .args([
+            "job",
+            "create",
+            "Retry-OneDrive",
+            "--left",
+            &left_uri,
+            "--right",
+            "onedrive://home",
+        ])
+        .output()
+        .expect("create job");
+    assert!(created.status.success());
+
+    // 1. `plan --max-retries 0` executes strictly 1 Graph attempt on HTTP 503.
+    req_counter.store(0, Ordering::SeqCst);
+    let plan_zero = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "plan",
+            "Retry-OneDrive",
+            "--max-retries",
+            "0",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run plan --max-retries 0");
+    assert!(!plan_zero.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "OneDrive plan --max-retries 0 must execute strictly 1 attempt on 503"
+    );
+
+    // 2. `plan --max-retries 2` executes strictly 3 Graph attempts (1 initial + 2 retries).
+    req_counter.store(0, Ordering::SeqCst);
+    let plan_two = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "plan",
+            "Retry-OneDrive",
+            "--max-retries",
+            "2",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run plan --max-retries 2");
+    assert!(!plan_two.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        3,
+        "OneDrive plan --max-retries 2 must execute 3 attempts on 503"
+    );
+
+    // 3. `sync --non-interactive --max-retries 0` executes strictly 1 Graph attempt on HTTP 503.
+    req_counter.store(0, Ordering::SeqCst);
+    let sync_zero = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "sync",
+            "Retry-OneDrive",
+            "--non-interactive",
+            "--max-retries",
+            "0",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run sync --max-retries 0");
+    assert!(!sync_zero.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "OneDrive sync --max-retries 0 must execute strictly 1 attempt on 503"
+    );
+
+    // 4. `sync --non-interactive --max-retries 2` executes strictly 3 Graph attempts on HTTP 503.
+    req_counter.store(0, Ordering::SeqCst);
+    let sync_two = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "sync",
+            "Retry-OneDrive",
+            "--non-interactive",
+            "--max-retries",
+            "2",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run sync --max-retries 2");
+    assert!(!sync_two.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        3,
+        "OneDrive sync --max-retries 2 must execute 3 attempts on 503"
+    );
+
+    // 5. Non-retryable HTTP 403 executes strictly 1 attempt even with `--max-retries 5`.
+    status_code.store(403, Ordering::SeqCst);
+    req_counter.store(0, Ordering::SeqCst);
+    let plan_403 = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "plan",
+            "Retry-OneDrive",
+            "--max-retries",
+            "5",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run plan --max-retries 5 on 403");
+    assert!(!plan_403.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        1,
+        "OneDrive HTTP 403 must NEVER be retried regardless of --max-retries"
+    );
+
+    server_task.abort();
+}

@@ -814,6 +814,26 @@ pub fn classify_remote_failure(
 
 /// Default bounded retry attempts per remote operation (§8.3.5).
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Minimum allowed user-configured retry count (`0` executes a single attempt with zero retries).
+pub const MIN_MAX_RETRIES: u32 = 0;
+/// Maximum allowed user-configured retry count (`20` attempts; prevents runaway unattended hangs).
+pub const MAX_MAX_RETRIES: u32 = 20;
+
+/// Validates a user-supplied retry count within the fail-closed sane bound
+/// `[MIN_MAX_RETRIES, MAX_MAX_RETRIES]` (`0..=20`, where `0` disables retries).
+///
+/// # Errors
+/// Returns [`RemoteConfigError::InvalidMaxRetries`] when `count` exceeds [`MAX_MAX_RETRIES`].
+pub const fn validate_max_retries(count: u32) -> Result<u32, RemoteConfigError> {
+    if count > MAX_MAX_RETRIES {
+        return Err(RemoteConfigError::InvalidMaxRetries {
+            count,
+            min: MIN_MAX_RETRIES,
+            max: MAX_MAX_RETRIES,
+        });
+    }
+    Ok(count)
+}
 /// Default exponential-backoff base delay in milliseconds.
 pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
 /// Default exponential-backoff ceiling in milliseconds.
@@ -1006,6 +1026,14 @@ impl RetryPolicy {
             request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
         }
+    }
+
+    /// Returns a copy of this policy with [`Self::max_retries`] updated while preserving
+    /// `base_delay`, `max_delay`, `request_timeout`, and `connect_timeout`.
+    #[must_use]
+    pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
     }
 
     /// Returns `true` when another retry is allowed for a retryable failure after `attempt`
@@ -1671,6 +1699,10 @@ pub enum RemoteConfigError {
     /// A per-request / idle-read timeout failed fail-closed range validation (`1..=3600` seconds).
     #[error("invalid request timeout {secs}s: must be between {min} and {max} seconds")]
     InvalidRequestTimeout { secs: u64, min: u64, max: u64 },
+
+    /// A retry count failed fail-closed range validation (`0..=20`).
+    #[error("invalid max retries {count}: must be between {min} and {max}")]
+    InvalidMaxRetries { count: u32, min: u32, max: u32 },
 }
 
 #[cfg(test)]
@@ -2765,5 +2797,130 @@ mod tests {
         // Subsequent polls MUST return Poll::Ready(None) instead of re-polling the completed future.
         let second = Pin::new(&mut stream).poll_next(&mut cx);
         assert!(matches!(second, Poll::Ready(None)));
+    }
+
+    #[test]
+    fn validate_max_retries_enforces_zero_to_20_range() {
+        assert_eq!(DEFAULT_MAX_RETRIES, 3);
+        assert_eq!(MIN_MAX_RETRIES, 0);
+        assert_eq!(MAX_MAX_RETRIES, 20);
+
+        for ok in [0_u32, 1, 3, 5, 10, 20] {
+            assert_eq!(validate_max_retries(ok).unwrap(), ok);
+        }
+        for bad in [21_u32, 100, u32::MAX] {
+            let err = validate_max_retries(bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RemoteConfigError::InvalidMaxRetries {
+                        count,
+                        min: 0,
+                        max: 20,
+                    } if count == bad
+                ),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_policy_with_max_retries_preserves_other_fields() {
+        let custom = RetryPolicy {
+            max_retries: 3,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(12),
+            request_timeout: Duration::from_secs(90),
+            connect_timeout: Duration::from_secs(45),
+        };
+        let updated = custom.clone().with_max_retries(0);
+        assert_eq!(updated.max_retries, 0);
+        assert_eq!(updated.base_delay, custom.base_delay);
+        assert_eq!(updated.max_delay, custom.max_delay);
+        assert_eq!(updated.request_timeout, custom.request_timeout);
+        assert_eq!(updated.connect_timeout, custom.connect_timeout);
+        assert!(!updated.should_retry(0, true));
+        assert!(!updated.should_retry(0, false));
+    }
+
+    #[tokio::test]
+    async fn retry_with_cancel_zero_executes_single_attempt_and_high_budget_never_retries_non_retryable()
+     {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // `max_retries = 0`: executes strictly 1 attempt with zero retries and zero backoff sleep.
+        let fast_fail = RetryPolicy {
+            max_retries: 0,
+            base_delay: Duration::from_secs(30),
+            max_delay: Duration::from_secs(60),
+            ..RetryPolicy::bounded_defaults()
+        };
+        for make_err in [
+            || StorageError::Transient("network drop".to_owned()),
+            || StorageError::Throttled {
+                retry_after_secs: 60,
+            },
+        ] {
+            let calls = AtomicU32::new(0);
+            let started = std::time::Instant::now();
+            let err = fast_fail
+                .retry_with_cancel("zero-retry", None, true, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let e = make_err();
+                    async move { Err::<(), _>(e) }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "expected single attempt for {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "max_retries = 0 must not sleep"
+            );
+        }
+
+        // High `max_retries = 20`: non-retryable classes MUST still execute strictly 1 attempt.
+        let high_budget = RetryPolicy {
+            max_retries: MAX_MAX_RETRIES,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..RetryPolicy::bounded_defaults()
+        };
+        let p = RelPath::new("doc.txt").unwrap();
+        let non_retryable = vec![
+            StorageError::PermissionDenied("403".to_owned()),
+            StorageError::PreconditionFailed {
+                path: p.clone(),
+                reason: "412".to_owned(),
+            },
+            StorageError::VerificationMismatch {
+                path: p.clone(),
+                expected: "a".to_owned(),
+                actual: "b".to_owned(),
+            },
+            StorageError::Unsupported {
+                endpoint: "e".to_owned(),
+                op: "op".to_owned(),
+            },
+            StorageError::Permanent("400".to_owned()),
+            StorageError::RootUnavailable("down".to_owned()),
+            StorageError::CursorExpired,
+        ];
+        for err in non_retryable {
+            let calls = AtomicU32::new(0);
+            let mut slot = Some(err);
+            let res: Result<(), StorageError> = high_budget
+                .retry_with_cancel("non-retryable-high", None, false, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let e = slot.take().expect("called once");
+                    async move { Err(e) }
+                })
+                .await;
+            assert!(res.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

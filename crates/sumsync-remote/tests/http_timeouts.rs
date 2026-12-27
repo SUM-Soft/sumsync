@@ -1141,3 +1141,124 @@ async fn s3_move_copy_object_times_out_keeps_source_and_reuses_client() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn webdav_and_s3_with_max_retries_preserves_timeouts_enforces_zero_and_never_retries_403() {
+    use sumsync_remote::DEFAULT_MAX_RETRIES;
+
+    async fn spawn_status_server(
+        status_line: &'static str,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_bg = Arc::clone(&counter);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter_conn = Arc::clone(&counter_bg);
+                tokio::spawn(async move {
+                    if read_http_request(&mut stream).await.is_some() {
+                        counter_conn.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), counter, task)
+    }
+
+    // 1. Default max_retries == 3 and `with_max_retries` preserves connect/read timeouts.
+    let dav_default = make_webdav_endpoint("http://127.0.0.1:9".to_owned(), "dav-r", None).await;
+    assert_eq!(dav_default.max_retries(), DEFAULT_MAX_RETRIES);
+    let dav_updated = dav_default.with_max_retries(7);
+    assert_eq!(dav_updated.max_retries(), 7);
+    assert_eq!(dav_updated.connect_timeout(), TEST_TIMEOUT);
+    assert_eq!(dav_updated.read_timeout(), TEST_TIMEOUT);
+
+    let s3_default = make_s3_endpoint("http://127.0.0.1:9".to_owned(), "s3-r").await;
+    assert_eq!(s3_default.max_retries(), DEFAULT_MAX_RETRIES);
+    let s3_updated = s3_default.with_max_retries(7);
+    assert_eq!(s3_updated.max_retries(), 7);
+    assert_eq!(s3_updated.connect_timeout(), TEST_TIMEOUT);
+    assert_eq!(s3_updated.read_timeout(), TEST_TIMEOUT);
+
+    // 2. Local HTTP server returning configurable status code and counting requests.
+
+    // 2a. WebDAV: `max_retries = 0` sends strictly 1 request on HTTP 503; `max_retries = 10`
+    //     still sends strictly 1 request on non-retryable HTTP 403.
+    let (dav_503_url, dav_503_hits, dav_503_task) =
+        spawn_status_server("503 Service Unavailable").await;
+    let dav_zero = make_webdav_endpoint(dav_503_url, "dav-zero", None)
+        .await
+        .with_max_retries(0);
+    let err = dav_zero
+        .stat(&rel("file.txt"))
+        .await
+        .expect_err("503 must fail");
+    assert!(matches!(err, StorageError::Throttled { .. }));
+    assert_eq!(
+        dav_503_hits.load(Ordering::SeqCst),
+        1,
+        "WebDAV with_max_retries(0) must execute strictly 1 attempt on 503"
+    );
+    dav_503_task.abort();
+
+    let (dav_403_url, dav_403_hits, dav_403_task) = spawn_status_server("403 Forbidden").await;
+    let dav_high = make_webdav_endpoint(dav_403_url, "dav-403", None)
+        .await
+        .with_max_retries(10);
+    let err = dav_high
+        .stat(&rel("file.txt"))
+        .await
+        .expect_err("403 must fail");
+    assert!(matches!(err, StorageError::PermissionDenied(_)));
+    assert_eq!(
+        dav_403_hits.load(Ordering::SeqCst),
+        1,
+        "WebDAV must NEVER retry HTTP 403 even with max_retries = 10"
+    );
+    dav_403_task.abort();
+
+    // 2b. S3: `max_retries = 0` sends strictly 1 request on HTTP 503; `max_retries = 10`
+    //     still sends strictly 1 request on non-retryable HTTP 403.
+    let (s3_503_url, s3_503_hits, s3_503_task) =
+        spawn_status_server("503 Service Unavailable").await;
+    let s3_zero = make_s3_endpoint(s3_503_url, "s3-zero")
+        .await
+        .with_max_retries(0);
+    let err = s3_zero
+        .stat(&rel("file.txt"))
+        .await
+        .expect_err("503 must fail");
+    assert!(matches!(
+        err,
+        StorageError::Throttled { .. } | StorageError::Transient(_)
+    ));
+    assert_eq!(
+        s3_503_hits.load(Ordering::SeqCst),
+        1,
+        "S3 with_max_retries(0) must execute strictly 1 attempt on 503"
+    );
+    s3_503_task.abort();
+
+    let (s3_403_url, s3_403_hits, s3_403_task) = spawn_status_server("403 Forbidden").await;
+    let s3_high = make_s3_endpoint(s3_403_url, "s3-403")
+        .await
+        .with_max_retries(10);
+    let err = s3_high
+        .stat(&rel("file.txt"))
+        .await
+        .expect_err("403 must fail");
+    assert!(matches!(err, StorageError::PermissionDenied(_)));
+    assert_eq!(
+        s3_403_hits.load(Ordering::SeqCst),
+        1,
+        "S3 must NEVER retry HTTP 403 even with max_retries = 10"
+    );
+    s3_403_task.abort();
+}

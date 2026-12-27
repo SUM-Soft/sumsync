@@ -9,7 +9,8 @@ use sumsync_model::{
     VersioningPolicy,
 };
 use sumsync_remote::{
-    RemoteProtocol, validate_connect_timeout_secs, validate_request_timeout_secs,
+    RemoteProtocol, validate_connect_timeout_secs, validate_max_retries,
+    validate_request_timeout_secs,
 };
 use sumsync_runner::{ConflictChoice, DEFAULT_MAX_CONCURRENCY};
 
@@ -251,6 +252,10 @@ pub struct RemoteAddCommonArgs {
     #[arg(long, value_name = "SECS", value_parser = parse_request_timeout_secs)]
     pub request_timeout: Option<u64>,
 
+    /// Maximum retry attempts after an initial retryable failure (`0..=20`; `0` disables retries; default: 3).
+    #[arg(long, value_name = "COUNT", value_parser = parse_max_retries)]
+    pub max_retries: Option<u32>,
+
     /// Path to an encrypted local secret vault file (used with `--keyfile`, `$SUMSYNC_KEYFILE`, or systemd `LoadCredential=`).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
@@ -479,6 +484,10 @@ pub struct RemoteTestArgs {
     /// Override the profile per-request / idle-read timeout in seconds (`1..=3600`; overrides profile setting and backend default).
     #[arg(long, value_name = "SECS", value_parser = parse_request_timeout_secs)]
     pub request_timeout: Option<u64>,
+
+    /// Override the profile maximum retry attempts (`0..=20`; `0` disables retries; overrides profile setting and default).
+    #[arg(long, value_name = "COUNT", value_parser = parse_max_retries)]
+    pub max_retries: Option<u32>,
 
     /// Path to an encrypted local secret vault file.
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
@@ -890,6 +899,10 @@ pub struct PlanArgs {
     #[arg(long, value_name = "SECS", value_parser = parse_request_timeout_secs)]
     pub request_timeout: Option<u64>,
 
+    /// Override remote/OneDrive maximum retry attempts (`0..=20`; `0` disables retries; overrides profile setting and backend default).
+    #[arg(long, value_name = "COUNT", value_parser = parse_max_retries)]
+    pub max_retries: Option<u32>,
+
     /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
     pub vault: Option<PathBuf>,
@@ -950,6 +963,10 @@ pub struct SyncArgs {
     /// Override remote/OneDrive per-request / idle-read timeout in seconds (`1..=3600`; overrides profile setting and backend default).
     #[arg(long, value_name = "SECS", value_parser = parse_request_timeout_secs)]
     pub request_timeout: Option<u64>,
+
+    /// Override remote/OneDrive maximum retry attempts (`0..=20`; `0` disables retries; overrides profile setting and backend default).
+    #[arg(long, value_name = "COUNT", value_parser = parse_max_retries)]
+    pub max_retries: Option<u32>,
 
     /// Path to an encrypted local secret vault file (for remote and cloud jobs).
     #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
@@ -1267,6 +1284,15 @@ pub fn parse_request_timeout_secs(raw: &str) -> Result<u64, String> {
     })?;
     validate_request_timeout_secs(secs).map_err(|err| err.to_string())?;
     Ok(secs)
+}
+
+/// Parses and fail-closed validates `--max-retries <COUNT>` (`0..=20` attempts; `0` disables retries).
+pub fn parse_max_retries(raw: &str) -> Result<u32, String> {
+    let count: u32 = raw.trim().parse().map_err(|_| {
+        format!("invalid --max-retries value '{raw}': expected an integer between 0 and 20")
+    })?;
+    validate_max_retries(count).map_err(|err| err.to_string())?;
+    Ok(count)
 }
 
 /// Parses `--versioning` CLI specifications:
@@ -2445,6 +2471,180 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["sumsync", "sync", "Home", "--request-timeout", bad]).is_err(),
                 "sync must reject --request-timeout {bad}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_max_retries_and_rejects_out_of_range_values() {
+        // Accepted across all four `remote add` protocols (including 0 fast-fail and upper bound 20).
+        for (argv, expected) in [
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "sftp",
+                    "--name",
+                    "nas",
+                    "--host",
+                    "nas.local",
+                    "--user",
+                    "u",
+                    "--agent",
+                    "--max-retries",
+                    "0",
+                ],
+                Some(0),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "webdav",
+                    "--name",
+                    "dav",
+                    "--url",
+                    "https://dav.example.com",
+                    "--max-retries",
+                    "8",
+                ],
+                Some(8),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "s3",
+                    "--name",
+                    "arc",
+                    "--bucket",
+                    "b",
+                    "--region",
+                    "us-east-1",
+                    "--access-key-id",
+                    "AKIA",
+                    "--secret-stdin",
+                    "--max-retries",
+                    "20",
+                ],
+                Some(20),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "smb",
+                    "--name",
+                    "smb",
+                    "--host",
+                    "nas.local",
+                    "--share",
+                    "data",
+                    "--user",
+                    "u",
+                    "--password-stdin",
+                    "--max-retries",
+                    "1",
+                ],
+                Some(1),
+            ),
+            (
+                vec![
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "webdav",
+                    "--name",
+                    "dav-default",
+                    "--url",
+                    "https://dav.example.com",
+                ],
+                None,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed {argv:?}: {e}"));
+            let Command::Remote {
+                action: RemoteCommand::Add { protocol },
+            } = cli.command
+            else {
+                panic!("expected remote add");
+            };
+            let actual = match protocol {
+                RemoteAddProtocol::Sftp(a) => a.common.max_retries,
+                RemoteAddProtocol::WebDav(a) => a.common.max_retries,
+                RemoteAddProtocol::S3(a) => a.common.max_retries,
+                RemoteAddProtocol::Smb(a) => a.common.max_retries,
+            };
+            assert_eq!(actual, expected, "argv={argv:?}");
+        }
+
+        // Accepted on `remote test`, `plan`, and `sync` (including `0` and `20`).
+        let Command::Remote {
+            action: RemoteCommand::Test(test_args),
+        } = Cli::try_parse_from(["sumsync", "remote", "test", "nas", "--max-retries", "0"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected remote test");
+        };
+        assert_eq!(test_args.max_retries, Some(0));
+
+        let Command::Plan(plan_args) =
+            Cli::try_parse_from(["sumsync", "plan", "Home-Backup", "--max-retries", "10"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected plan");
+        };
+        assert_eq!(plan_args.max_retries, Some(10));
+
+        let Command::Sync(sync_args) =
+            Cli::try_parse_from(["sumsync", "sync", "Home-Backup", "--max-retries", "20"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected sync");
+        };
+        assert_eq!(sync_args.max_retries, Some(20));
+
+        // Fail-closed rejection of >20, negative, empty, and non-numeric values across commands.
+        for bad in ["21", "999", "-1", "abc", ""] {
+            assert!(
+                Cli::try_parse_from([
+                    "sumsync",
+                    "remote",
+                    "add",
+                    "sftp",
+                    "--name",
+                    "nas",
+                    "--host",
+                    "nas.local",
+                    "--user",
+                    "u",
+                    "--agent",
+                    "--max-retries",
+                    bad,
+                ])
+                .is_err(),
+                "remote add must reject --max-retries {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(["sumsync", "remote", "test", "nas", "--max-retries", bad])
+                    .is_err(),
+                "remote test must reject --max-retries {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(["sumsync", "plan", "Home", "--max-retries", bad]).is_err(),
+                "plan must reject --max-retries {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(["sumsync", "sync", "Home", "--max-retries", bad]).is_err(),
+                "sync must reject --max-retries {bad}"
             );
         }
     }

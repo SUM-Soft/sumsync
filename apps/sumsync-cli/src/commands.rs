@@ -19,8 +19,8 @@ use sumsync_onedrive::{
 use sumsync_remote::RemoteProtocol;
 use sumsync_remote::common::{
     RemoteConfigError, RemoteSecretField, remote_secret_key, validate_connect_timeout_secs,
-    validate_profile_name, validate_remote_base_path, validate_remote_endpoint_url,
-    validate_request_timeout_secs,
+    validate_max_retries, validate_profile_name, validate_remote_base_path,
+    validate_remote_endpoint_url, validate_request_timeout_secs,
 };
 use sumsync_remote::s3::{S3Endpoint, S3EndpointConfig};
 use sumsync_remote::sftp::{
@@ -897,6 +897,9 @@ async fn cmd_plan(
     if let Some(secs) = args.request_timeout {
         validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(count) = args.max_retries {
+        validate_max_retries(count).map_err(CliError::RemoteConfig)?;
+    }
     let store = StateStore::open(state_db_path)?;
     let job = resolve_job(&store, &args.job)?;
 
@@ -916,6 +919,7 @@ async fn cmd_plan(
             max_concurrency: Some(args.concurrency),
             connect_timeout_override: args.connect_timeout,
             request_timeout_override: args.request_timeout,
+            max_retries_override: args.max_retries,
         },
         &cancel,
     )
@@ -999,6 +1003,9 @@ async fn cmd_sync(
     if let Some(secs) = args.request_timeout {
         validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(count) = args.max_retries {
+        validate_max_retries(count).map_err(CliError::RemoteConfig)?;
+    }
 
     if args.dry_run {
         return cmd_plan(
@@ -1012,6 +1019,7 @@ async fn cmd_sync(
                 verbose: args.verbose,
                 connect_timeout: args.connect_timeout,
                 request_timeout: args.request_timeout,
+                max_retries: args.max_retries,
                 vault: args.vault,
                 keyfile: args.keyfile,
                 json: args.json,
@@ -1040,6 +1048,7 @@ async fn cmd_sync(
             max_concurrency: Some(args.concurrency),
             connect_timeout_override: args.connect_timeout,
             request_timeout_override: args.request_timeout,
+            max_retries_override: args.max_retries,
         },
         &cancel,
     )
@@ -1177,6 +1186,7 @@ async fn cmd_conflicts_resolve(
             max_concurrency: Some(args.concurrency),
             connect_timeout_override: None,
             request_timeout_override: None,
+            max_retries_override: None,
         },
         &cancel,
     )
@@ -1702,6 +1712,9 @@ where
     if let Some(secs) = common.request_timeout {
         validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(count) = common.max_retries {
+        validate_max_retries(count).map_err(CliError::RemoteConfig)?;
+    }
 
     // Hold `<state_dir>/remotes.lock` across the duplicate-name check, secret write, and atomic
     // `remotes.json` insert so concurrent `remote add` calls with the same `--name` can never
@@ -1736,6 +1749,7 @@ where
         created_at_ms: current_unix_ms(),
         connect_timeout_secs: common.connect_timeout,
         request_timeout_secs: common.request_timeout,
+        max_retries: common.max_retries,
         config,
     };
     if let Err(err) = insert_fn(state_db_path, record.clone()) {
@@ -1759,6 +1773,7 @@ where
         secret_stored,
         connect_timeout_secs: record.connect_timeout_secs,
         request_timeout_secs: record.request_timeout_secs,
+        max_retries: record.max_retries,
         summary: remote_config_summary(&record.config),
     };
 
@@ -2043,6 +2058,7 @@ fn cmd_remote_show(state_db_path: &Path, args: &RemoteShowArgs) -> Result<String
         let report = RemoteShowReport {
             effective_connect_timeout_secs: record.effective_connect_timeout_secs(),
             effective_request_timeout_secs: record.effective_request_timeout_secs(),
+            effective_max_retries: record.effective_max_retries(),
             record,
         };
         Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
@@ -2066,6 +2082,9 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
     if let Some(secs) = args.request_timeout {
         validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
+    if let Some(count) = args.max_retries {
+        validate_max_retries(count).map_err(CliError::RemoteConfig)?;
+    }
     let record = find_remote(state_db_path, &args.name)?
         .ok_or_else(|| remote_not_found_error(&args.name))?;
     let protocol = record.protocol_kind()?;
@@ -2073,6 +2092,7 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
         max_concurrency: None,
         connect_timeout_override: args.connect_timeout,
         request_timeout_override: args.request_timeout,
+        max_retries_override: args.max_retries,
     };
 
     // Secretless profiles (agent auth / key files / anonymous access) never touch the
@@ -2476,6 +2496,7 @@ struct RemoteBuildOptions {
     max_concurrency: Option<usize>,
     connect_timeout_override: Option<u64>,
     request_timeout_override: Option<u64>,
+    max_retries_override: Option<u32>,
 }
 
 struct BuiltJobEndpoints {
@@ -2649,6 +2670,10 @@ fn build_single_endpoint(
             if let Some(timeout) = request_timeout_override {
                 graph_cfg.request_timeout = timeout;
             }
+            if let Some(count) = build_opts.max_retries_override {
+                graph_cfg.max_retries =
+                    validate_max_retries(count).map_err(CliError::RemoteConfig)?;
+            }
 
             let mut od_cfg =
                 OneDriveEndpointConfig::personal_root(endpoint_id).with_graph_config(graph_cfg);
@@ -2798,9 +2823,11 @@ fn build_sftp_endpoint(
 
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
     let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let max_retries = record.resolve_max_retries(build_opts.max_retries_override)?;
     let mut endpoint = SftpEndpoint::new(endpoint_id, config)?
         .with_connect_timeout(connect_timeout)
-        .with_request_timeout(request_timeout);
+        .with_request_timeout(request_timeout)
+        .with_max_retries(max_retries);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2846,9 +2873,11 @@ fn build_webdav_endpoint(
     };
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
     let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let max_retries = record.resolve_max_retries(build_opts.max_retries_override)?;
     let mut endpoint = WebDavEndpoint::new(endpoint_id, config)?
         .with_connect_timeout(connect_timeout)
-        .with_read_timeout(request_timeout);
+        .with_read_timeout(request_timeout)
+        .with_max_retries(max_retries);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2892,9 +2921,11 @@ fn build_s3_endpoint(
     };
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
     let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let max_retries = record.resolve_max_retries(build_opts.max_retries_override)?;
     let mut endpoint = S3Endpoint::new(endpoint_id, config)?
         .with_connect_timeout(connect_timeout)
-        .with_read_timeout(request_timeout);
+        .with_read_timeout(request_timeout)
+        .with_max_retries(max_retries);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -2939,9 +2970,11 @@ fn build_smb_endpoint(
     };
     let connect_timeout = record.effective_connect_timeout(build_opts.connect_timeout_override)?;
     let request_timeout = record.effective_request_timeout(build_opts.request_timeout_override)?;
+    let max_retries = record.resolve_max_retries(build_opts.max_retries_override)?;
     let mut endpoint = SmbEndpoint::new(endpoint_id, config)?
         .with_connect_timeout(connect_timeout)
-        .with_request_timeout(request_timeout);
+        .with_request_timeout(request_timeout)
+        .with_max_retries(max_retries);
     if let Some(max_concurrency) = build_opts.max_concurrency {
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
@@ -3135,6 +3168,7 @@ mod tests {
             name: "rollback-s3".to_owned(),
             connect_timeout: None,
             request_timeout: None,
+            max_retries: None,
             vault: None,
             keyfile: None,
             json: false,
@@ -3224,6 +3258,7 @@ mod tests {
             created_at_ms: 0,
             connect_timeout_secs: None,
             request_timeout_secs: None,
+            max_retries: None,
             config: crate::remote_store::RemoteConfig::Sftp(
                 crate::remote_store::SftpRemoteConfig {
                     host: "nas.local".to_owned(),
@@ -3242,6 +3277,7 @@ mod tests {
             max_concurrency: None,
             connect_timeout_override: Some(12),
             request_timeout_override: Some(25),
+            max_retries_override: Some(0),
         };
 
         let left_sftp = super::build_sftp_endpoint(
@@ -3274,12 +3310,14 @@ mod tests {
             left_sftp.request_timeout(),
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(left_sftp.max_retries(), 3);
         assert!(
             format!("{left_sftp:?}").contains(".my-trash"),
             "build_sftp_endpoint must wire .with_version_folder: {left_sftp:?}"
         );
         sftp_rec.connect_timeout_secs = Some(75);
         sftp_rec.request_timeout_secs = Some(140);
+        sftp_rec.max_retries = Some(8);
         let built_sftp = super::build_sftp_endpoint(
             &db_path,
             "left",
@@ -3298,6 +3336,7 @@ mod tests {
             built_sftp.request_timeout(),
             std::time::Duration::from_secs(140)
         );
+        assert_eq!(built_sftp.max_retries(), 8);
         let overridden_sftp = super::build_sftp_endpoint(
             &db_path,
             "left",
@@ -3316,6 +3355,7 @@ mod tests {
             overridden_sftp.request_timeout(),
             std::time::Duration::from_secs(25)
         );
+        assert_eq!(overridden_sftp.max_retries(), 0);
 
         let mut dav_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-dav".to_owned(),
@@ -3324,6 +3364,7 @@ mod tests {
             created_at_ms: 0,
             connect_timeout_secs: None,
             request_timeout_secs: None,
+            max_retries: None,
             config: crate::remote_store::RemoteConfig::WebDav(
                 crate::remote_store::WebDavRemoteConfig {
                     endpoint_url: "https://dav.example.com".to_owned(),
@@ -3348,8 +3389,10 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         assert_eq!(left_dav.read_timeout(), std::time::Duration::from_secs(60));
+        assert_eq!(left_dav.max_retries(), 3);
         dav_rec.connect_timeout_secs = Some(55);
         dav_rec.request_timeout_secs = Some(150);
+        dav_rec.max_retries = Some(9);
         let built_dav = super::build_webdav_endpoint(
             "right",
             &dav_rec,
@@ -3367,6 +3410,7 @@ mod tests {
             built_dav.read_timeout(),
             std::time::Duration::from_secs(150)
         );
+        assert_eq!(built_dav.max_retries(), 9);
         let overridden_dav = super::build_webdav_endpoint(
             "right",
             &dav_rec,
@@ -3384,6 +3428,7 @@ mod tests {
             overridden_dav.read_timeout(),
             std::time::Duration::from_secs(25)
         );
+        assert_eq!(overridden_dav.max_retries(), 0);
 
         let mut s3_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-s3".to_owned(),
@@ -3392,6 +3437,7 @@ mod tests {
             created_at_ms: 0,
             connect_timeout_secs: None,
             request_timeout_secs: None,
+            max_retries: None,
             config: crate::remote_store::RemoteConfig::S3(crate::remote_store::S3RemoteConfig {
                 endpoint_url: None,
                 region: "us-east-1".to_owned(),
@@ -3417,8 +3463,10 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         assert_eq!(left_s3.read_timeout(), std::time::Duration::from_secs(60));
+        assert_eq!(left_s3.max_retries(), 3);
         s3_rec.connect_timeout_secs = Some(65);
         s3_rec.request_timeout_secs = Some(210);
+        s3_rec.max_retries = Some(11);
         let built_s3 = super::build_s3_endpoint(
             "left",
             &s3_rec,
@@ -3433,6 +3481,7 @@ mod tests {
             std::time::Duration::from_secs(65)
         );
         assert_eq!(built_s3.read_timeout(), std::time::Duration::from_secs(210));
+        assert_eq!(built_s3.max_retries(), 11);
         let overridden_s3 = super::build_s3_endpoint(
             "left",
             &s3_rec,
@@ -3450,6 +3499,7 @@ mod tests {
             overridden_s3.read_timeout(),
             std::time::Duration::from_secs(25)
         );
+        assert_eq!(overridden_s3.max_retries(), 0);
 
         let mut smb_rec = crate::remote_store::RemoteProfileRecord {
             name: "shared-smb".to_owned(),
@@ -3458,6 +3508,7 @@ mod tests {
             created_at_ms: 0,
             connect_timeout_secs: None,
             request_timeout_secs: None,
+            max_retries: None,
             config: crate::remote_store::RemoteConfig::Smb(crate::remote_store::SmbRemoteConfig {
                 host: "nas.local".to_owned(),
                 port: 445,
@@ -3487,8 +3538,10 @@ mod tests {
             right_smb.request_timeout(),
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(right_smb.max_retries(), 3);
         smb_rec.connect_timeout_secs = Some(85);
         smb_rec.request_timeout_secs = Some(190);
+        smb_rec.max_retries = Some(6);
         let built_smb = super::build_smb_endpoint(
             "right",
             &smb_rec,
@@ -3506,6 +3559,7 @@ mod tests {
             built_smb.request_timeout(),
             std::time::Duration::from_secs(190)
         );
+        assert_eq!(built_smb.max_retries(), 6);
         let overridden_smb = super::build_smb_endpoint(
             "right",
             &smb_rec,
@@ -3523,5 +3577,6 @@ mod tests {
             overridden_smb.request_timeout(),
             std::time::Duration::from_secs(25)
         );
+        assert_eq!(overridden_smb.max_retries(), 0);
     }
 }

@@ -312,6 +312,23 @@ impl SmbEndpoint {
         self
     }
 
+    /// Overrides the maximum retry attempts after an initial retryable failure (default: `3`,
+    /// [`crate::common::DEFAULT_MAX_RETRIES`]; `0` disables retries) without clobbering
+    /// `connect_timeout`, `request_timeout`, `base_delay`, or `max_delay`, rebuilding the live
+    /// session factory cleanly.
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.retry_policy.max_retries = max_retries;
+        self.rebuild_live_factory();
+        self
+    }
+
+    /// Returns the configured maximum retry attempts after an initial retryable failure.
+    #[must_use]
+    pub const fn max_retries(&self) -> u32 {
+        self.retry_policy.max_retries
+    }
+
     /// Attaches a cooperative cancel signal (`true` when cancelled) so `TargetLocked` retry
     /// backoff sleeps stop promptly on shutdown.
     #[must_use]
@@ -1151,6 +1168,47 @@ mod tests {
             Duration::from_secs(180)
         );
         assert!(custom.live_password_secret_key.is_some());
+    }
+
+    #[test]
+    fn default_max_retries_is_3_and_with_max_retries_preserves_timeouts_and_backoff() {
+        use std::time::Duration;
+
+        let cfg = SmbEndpointConfig {
+            profile_name: "nas".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: DEFAULT_SMB_PORT,
+            share: "backup".to_owned(),
+            domain: None,
+            username: "alice".to_owned(),
+            base_path: None,
+            root_path: None,
+            require_encryption: false,
+            require_signing: true,
+            secret_store: Arc::new(MemorySecretStore::new()),
+        };
+
+        let ep = SmbEndpoint::new("nas", cfg)
+            .expect("valid config")
+            .with_connect_timeout(Duration::from_secs(50))
+            .with_request_timeout(Duration::from_secs(110));
+        assert_eq!(ep.max_retries(), crate::common::DEFAULT_MAX_RETRIES);
+        assert_eq!(ep.max_retries(), 3);
+        let orig_base_delay = ep.retry_policy.base_delay;
+        let orig_max_delay = ep.retry_policy.max_delay;
+
+        let zero = ep.with_max_retries(0);
+        assert_eq!(zero.max_retries(), 0);
+        assert_eq!(zero.connect_timeout(), Duration::from_secs(50));
+        assert_eq!(zero.request_timeout(), Duration::from_secs(110));
+        assert_eq!(zero.retry_policy.base_delay, orig_base_delay);
+        assert_eq!(zero.retry_policy.max_delay, orig_max_delay);
+        assert!(zero.live_password_secret_key.is_some());
+
+        let high = zero.with_max_retries(9);
+        assert_eq!(high.max_retries(), 9);
+        assert_eq!(high.connect_timeout(), Duration::from_secs(50));
+        assert_eq!(high.request_timeout(), Duration::from_secs(110));
     }
 
     #[tokio::test]
