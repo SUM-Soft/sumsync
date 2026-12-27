@@ -260,6 +260,8 @@ struct ServerShared {
     fail_readdir_dirs: StdMutex<Vec<PathBuf>>,
     /// Optional delay injected inside `auth_password` (post-KEX stall for timeout testing).
     auth_delay: StdMutex<Option<std::time::Duration>>,
+    /// Optional delay injected inside `SSH_FXP_INIT` (simulates slow `sftp-server` spin-up).
+    init_delay: StdMutex<Option<std::time::Duration>>,
     /// Optional required `(username, password)` pair for `auth_password`.
     expected_password: StdMutex<Option<(String, String)>>,
     /// Optional allow-list of `(username, openssh_public_key_prefix)` pairs for `auth_publickey`.
@@ -318,6 +320,7 @@ impl ServerShared {
             fail_opendir_dirs: StdMutex::new(Vec::new()),
             fail_readdir_dirs: StdMutex::new(Vec::new()),
             auth_delay: StdMutex::new(None),
+            init_delay: StdMutex::new(None),
             expected_password: StdMutex::new(None),
             authorized_keys: StdMutex::new(None),
             readdir_batch_size: AtomicUsize::new(0),
@@ -640,6 +643,16 @@ impl TestSftpServer {
         *self
             .shared
             .auth_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
+    }
+
+    /// Configures an artificial delay inside `SSH_FXP_INIT` so timeout tests can verify
+    /// `sftp.init()` honors `connect_timeout` above `request_timeout_secs`.
+    pub fn set_init_delay(&self, delay: std::time::Duration) {
+        *self
+            .shared
+            .init_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
     }
@@ -1213,6 +1226,14 @@ impl russh_sftp::server::Handler for SftpFileHandler {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
+        let delay = *self
+            .shared
+            .init_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut version = Version::new();
         if self.shared.advertise_posix_rename {
             version

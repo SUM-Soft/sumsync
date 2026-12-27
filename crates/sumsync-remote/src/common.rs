@@ -820,8 +820,31 @@ pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
 pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 8_000;
 /// Default per-request timeout in milliseconds.
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
-/// Default connect/session-establishment timeout in milliseconds.
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
+/// Default connect/session-establishment timeout in milliseconds (`30s`).
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+/// Default connect/session-establishment timeout in seconds (`30s`).
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = DEFAULT_CONNECT_TIMEOUT_MS / 1_000;
+/// Minimum allowed user-configured connect timeout in seconds (`1s`).
+pub const MIN_CONNECT_TIMEOUT_SECS: u64 = 1;
+/// Maximum allowed user-configured connect timeout in seconds (`600s` / 10 minutes).
+pub const MAX_CONNECT_TIMEOUT_SECS: u64 = 600;
+
+/// Validates a user-supplied connect timeout (in seconds) within the fail-closed sane bound
+/// `[MIN_CONNECT_TIMEOUT_SECS, MAX_CONNECT_TIMEOUT_SECS]` (`1..=600` seconds).
+///
+/// # Errors
+/// Returns [`RemoteConfigError::InvalidConnectTimeout`] when `secs` is `0` or exceeds
+/// [`MAX_CONNECT_TIMEOUT_SECS`].
+pub const fn validate_connect_timeout_secs(secs: u64) -> Result<Duration, RemoteConfigError> {
+    if secs < MIN_CONNECT_TIMEOUT_SECS || secs > MAX_CONNECT_TIMEOUT_SECS {
+        return Err(RemoteConfigError::InvalidConnectTimeout {
+            secs,
+            min: MIN_CONNECT_TIMEOUT_SECS,
+            max: MAX_CONNECT_TIMEOUT_SECS,
+        });
+    }
+    Ok(Duration::from_secs(secs))
+}
 /// Default per-read idle socket timeout for WebDAV and S3 HTTP streaming clients (60 s).
 ///
 /// Matches `sumsync-onedrive`'s streaming client and SFTP's inactivity timeout. Applied via
@@ -942,7 +965,7 @@ pub struct RetryPolicy {
     pub max_delay: Duration,
     /// Per-request timeout (default: 30 s).
     pub request_timeout: Duration,
-    /// Connect/session-establishment timeout (default: 15 s).
+    /// Connect/session-establishment timeout (default: 30 s).
     pub connect_timeout: Duration,
 }
 
@@ -1614,6 +1637,10 @@ pub enum RemoteConfigError {
     /// A `remotes.json` base path failed validation.
     #[error("invalid remote base path '{path}': {reason}")]
     InvalidBasePath { path: String, reason: String },
+
+    /// A connect timeout failed fail-closed range validation (`1..=600` seconds).
+    #[error("invalid connect timeout {secs}s: must be between {min} and {max} seconds")]
+    InvalidConnectTimeout { secs: u64, min: u64, max: u64 },
 }
 
 #[cfg(test)]
@@ -2249,6 +2276,33 @@ mod tests {
         assert_eq!(policy.max_retries, 3);
         assert_eq!(policy.base_delay, Duration::from_millis(250));
         assert_eq!(policy.max_delay, Duration::from_millis(8_000));
+        assert_eq!(policy.request_timeout, Duration::from_secs(30));
+        assert_eq!(policy.connect_timeout, Duration::from_secs(30));
+        assert_eq!(DEFAULT_CONNECT_TIMEOUT_MS, 30_000);
+        assert_eq!(DEFAULT_CONNECT_TIMEOUT_SECS, 30);
+
+        // Connect timeout validation boundaries (1..=600 seconds).
+        assert_eq!(
+            validate_connect_timeout_secs(MIN_CONNECT_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            validate_connect_timeout_secs(DEFAULT_CONNECT_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            validate_connect_timeout_secs(MAX_CONNECT_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(600)
+        );
+        for invalid in [0, MAX_CONNECT_TIMEOUT_SECS + 1, u64::MAX] {
+            assert!(
+                matches!(
+                    validate_connect_timeout_secs(invalid),
+                    Err(RemoteConfigError::InvalidConnectTimeout { secs, .. }) if secs == invalid
+                ),
+                "expected invalid connect timeout {invalid} to be rejected"
+            );
+        }
 
         // Exponential backoff capped at max_delay, saturating for huge attempts.
         assert_eq!(policy.backoff_delay(0), Duration::from_millis(250));

@@ -134,6 +134,10 @@ pub struct SmbEndpoint {
     pub(crate) force_non_atomic: bool,
     pub(crate) retry_policy: RetryPolicy,
     pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Non-`None` when constructed via [`Self::new`] so [`Self::with_connect_timeout`] and
+    /// [`Self::with_retry_policy`] rebuild [`LiveSmbSessionFactory`] without overwriting custom
+    /// mock factories passed through [`Self::from_factory`].
+    pub(crate) live_password_secret_key: Option<String>,
     pub(crate) factory: Arc<dyn SmbSessionFactory>,
     pub(crate) session: tokio::sync::Mutex<Option<Arc<dyn SmbSessionOps>>>,
     pub(crate) state: Arc<RwLock<RuntimeState>>,
@@ -181,13 +185,9 @@ impl SmbEndpoint {
             retry_policy: retry_policy.clone(),
         });
 
-        Ok(Self::from_factory(
-            id,
-            config,
-            base_path,
-            factory,
-            retry_policy,
-        ))
+        let mut endpoint = Self::from_factory(id, config, base_path, factory, retry_policy);
+        endpoint.live_password_secret_key = Some(password_secret_key);
+        Ok(endpoint)
     }
 
     /// Constructs an [`SmbEndpoint`] backed by a custom [`SmbSessionFactory`] (used by the
@@ -211,6 +211,7 @@ impl SmbEndpoint {
             force_non_atomic: false,
             retry_policy,
             cancel: None,
+            live_password_secret_key: None,
             factory,
             session: tokio::sync::Mutex::new(None),
             state: Arc::new(RwLock::new(RuntimeState {
@@ -254,10 +255,38 @@ impl SmbEndpoint {
         self
     }
 
-    /// Overrides the bounded retry/backoff policy used for transient and `TargetLocked` retries.
+    fn rebuild_live_factory(&mut self) {
+        if let Some(ref password_secret_key) = self.live_password_secret_key {
+            self.factory = Arc::new(LiveSmbSessionFactory {
+                config: self.config.clone(),
+                password_secret_key: password_secret_key.clone(),
+                retry_policy: self.retry_policy.clone(),
+            });
+            self.session = tokio::sync::Mutex::new(None);
+        }
+    }
+
+    /// Overrides the SMB2/3 TCP/session connect timeout (default: `30s`) and rebuilds the live
+    /// session factory cleanly.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: std::time::Duration) -> Self {
+        self.retry_policy.connect_timeout = connect_timeout;
+        self.rebuild_live_factory();
+        self
+    }
+
+    /// Returns the configured SMB2/3 connect timeout.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> std::time::Duration {
+        self.retry_policy.connect_timeout
+    }
+
+    /// Overrides the bounded retry/backoff policy used for transient and `TargetLocked` retries,
+    /// rebuilding the live session factory so connect/request timeouts stay in sync.
     #[must_use]
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry_policy = policy;
+        self.rebuild_live_factory();
         self
     }
 
@@ -1026,6 +1055,108 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "SMB lock retry sleep did not cancel promptly: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn default_connect_timeout_is_30s_and_with_connect_timeout_updates_policy_and_live_factory() {
+        use crate::common::DEFAULT_CONNECT_TIMEOUT_MS;
+        use std::time::Duration;
+
+        let cfg = SmbEndpointConfig {
+            profile_name: "nas".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: DEFAULT_SMB_PORT,
+            share: "backup".to_owned(),
+            domain: None,
+            username: "alice".to_owned(),
+            base_path: None,
+            root_path: None,
+            require_encryption: false,
+            require_signing: true,
+            secret_store: Arc::new(MemorySecretStore::new()),
+        };
+
+        let ep = SmbEndpoint::new("nas", cfg).expect("valid config");
+        assert_eq!(
+            ep.connect_timeout(),
+            Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS)
+        );
+        assert_eq!(ep.connect_timeout(), Duration::from_secs(30));
+
+        let custom = ep.with_connect_timeout(Duration::from_secs(90));
+        assert_eq!(custom.connect_timeout(), Duration::from_secs(90));
+        assert_eq!(custom.retry_policy.connect_timeout, Duration::from_secs(90));
+        assert!(custom.live_password_secret_key.is_some());
+    }
+
+    #[tokio::test]
+    async fn with_connect_timeout_rebuilds_live_factory_and_enforces_timeout() {
+        use secrecy::SecretString;
+        use std::time::{Duration, Instant};
+        use sumsync_storage::{SecretStore, StorageEndpoint};
+
+        // Bind a local TCP listener that accepts and stalls without sending an SMB2 reply.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let store = Arc::new(MemorySecretStore::new());
+        let key = remote_secret_key(
+            RemoteProtocol::Smb,
+            RemoteSecretField::Password,
+            "stall-smb",
+        )
+        .expect("secret key");
+        store
+            .set_secret(&key, SecretString::from("pw".to_owned()))
+            .await
+            .expect("store password");
+
+        let cfg = SmbEndpointConfig {
+            profile_name: "stall-smb".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            share: "backup".to_owned(),
+            domain: None,
+            username: "alice".to_owned(),
+            base_path: None,
+            root_path: None,
+            require_encryption: false,
+            require_signing: true,
+            secret_store: store,
+        };
+
+        // Without rebuilding LiveSmbSessionFactory, this would wait 30s instead of ~250ms.
+        let ep = SmbEndpoint::new("stall-smb", cfg)
+            .expect("valid config")
+            .with_connect_timeout(Duration::from_millis(250));
+
+        let started = Instant::now();
+        let err = ep
+            .probe_root()
+            .await
+            .expect_err("stalled SMB handshake must time out");
+        let elapsed = started.elapsed();
+
+        stall_task.abort();
+        assert!(
+            matches!(
+                err,
+                StorageError::RootUnavailable(_) | StorageError::Transient(_)
+            ),
+            "expected timeout/root error, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "SmbEndpoint::with_connect_timeout did not propagate to LiveSmbSessionFactory (took {elapsed:?})"
         );
     }
 }

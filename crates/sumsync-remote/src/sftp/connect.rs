@@ -121,24 +121,47 @@ const SSH_KEEPALIVE_MAX: usize = 3;
 /// Default SSH session inactivity timeout (closes wedged half-open sessions).
 const SSH_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Computes the `russh` client configuration scaled so `inactivity_timeout` and `keepalive_max`
+/// never abort session establishment prematurely when `connect_timeout` exceeds the 60 s defaults
+/// (e.g. `--connect-timeout 61..=600` for sleeping NAS devices).
+pub(crate) fn build_ssh_client_config(connect_timeout: Duration) -> russh::client::Config {
+    let mut config = russh::client::Config::default();
+    config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+    let needed_keepalives = usize::try_from(
+        connect_timeout
+            .as_secs()
+            .div_ceil(SSH_KEEPALIVE_INTERVAL.as_secs()),
+    )
+    .unwrap_or(usize::MAX);
+    config.keepalive_max = SSH_KEEPALIVE_MAX.max(needed_keepalives);
+    config.inactivity_timeout =
+        Some(SSH_INACTIVITY_TIMEOUT.max(connect_timeout.saturating_add(Duration::from_secs(1))));
+    config
+}
+
+/// Computes the temporary `russh-sftp` request timeout used during `sftp.init()` so slow
+/// `sftp-server` startup (e.g. NAS disk spin-up with `--connect-timeout > 30`) is bounded by
+/// `connect_timeout` rather than cut short by `request_timeout_secs`.
+pub(crate) fn sftp_init_timeout_secs(request_timeout_secs: u64, connect_timeout: Duration) -> u64 {
+    request_timeout_secs.max(connect_timeout.as_secs().saturating_add(1))
+}
+
 /// Establishes one authenticated SFTP session: TCP + SSH handshake with strict host-key
 /// verification, profile authentication (including SSH agent RPCs), SFTP subsystem channel, and
 /// `SSH_FXP_VERSION` exchange (which advertises the server's v3 extensions such as
 /// `posix-rename@openssh.com`).
 ///
 /// The ENTIRE sequence is bounded by `spec.connect_timeout`, and `russh` keepalive / inactivity
-/// timeouts are configured so stalled handshakes, auth/agent RPCs, or dead peers can never hang.
+/// timeouts plus the temporary `sftp.init()` timeout scale with `spec.connect_timeout` so stalled
+/// handshakes, auth/agent RPCs, or dead peers can never hang while longer user-configured connect
+/// timeouts (`61..=600s`) are never cut short prematurely.
 pub(crate) async fn connect_session(spec: &SessionSpec) -> Result<PooledSession, StorageError> {
     let handler = SftpClientHandler {
         verifier: spec.known_hosts.clone(),
         host: spec.host.clone(),
         port: spec.port,
     };
-    let mut config = russh::client::Config::default();
-    config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
-    config.keepalive_max = SSH_KEEPALIVE_MAX;
-    config.inactivity_timeout = Some(SSH_INACTIVITY_TIMEOUT);
-    let config = Arc::new(config);
+    let config = Arc::new(build_ssh_client_config(spec.connect_timeout));
 
     let establish = async {
         let mut handle = russh::client::connect(config, (spec.host.as_str(), spec.port), handler)
@@ -156,8 +179,12 @@ pub(crate) async fn connect_session(spec: &SessionSpec) -> Result<PooledSession,
             .await
             .map_err(map_russh_error)?;
         let stream = channel.into_stream();
-        let sftp = RawSftpSession::new_with_config(stream, spec.sftp_config.clone());
+        let mut init_sftp_config = spec.sftp_config.clone();
+        init_sftp_config.request_timeout_secs =
+            sftp_init_timeout_secs(spec.sftp_config.request_timeout_secs, spec.connect_timeout);
+        let sftp = RawSftpSession::new_with_config(stream, init_sftp_config);
         let version = sftp.init().await.map_err(|err| map_sftp_error(&err))?;
+        sftp.set_timeout(spec.sftp_config.request_timeout_secs);
 
         Ok(PooledSession {
             handle,
@@ -1117,6 +1144,125 @@ mod tests {
             let pipe_err = AgentClient::connect_named_pipe(&missing_pipe).await;
             assert!(pipe_err.is_err(), "nonexistent agent named pipe must fail");
         }
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssh_client_config_and_init_timeout_scale_with_connect_timeout() {
+        // Default 30s keeps the baseline keepalive_max=3 and inactivity_timeout=60s.
+        let cfg_30 = build_ssh_client_config(Duration::from_secs(30));
+        assert_eq!(cfg_30.keepalive_interval, Some(SSH_KEEPALIVE_INTERVAL));
+        assert_eq!(cfg_30.keepalive_max, 3);
+        assert_eq!(cfg_30.inactivity_timeout, Some(Duration::from_secs(60)));
+
+        // 60s scales keepalive_max=4 (disconnect at 75s) and inactivity_timeout=61s so neither
+        // races the 60s outer connect_timeout.
+        let cfg_60 = build_ssh_client_config(Duration::from_secs(60));
+        assert_eq!(cfg_60.keepalive_max, 4);
+        assert_eq!(cfg_60.inactivity_timeout, Some(Duration::from_secs(61)));
+
+        // 61s..=600s scale keepalive_max and inactivity_timeout above connect_timeout.
+        let cfg_61 = build_ssh_client_config(Duration::from_secs(61));
+        assert_eq!(cfg_61.keepalive_max, 5);
+        assert_eq!(cfg_61.inactivity_timeout, Some(Duration::from_secs(62)));
+
+        let cfg_120 = build_ssh_client_config(Duration::from_secs(120));
+        assert_eq!(cfg_120.keepalive_max, 8);
+        assert_eq!(cfg_120.inactivity_timeout, Some(Duration::from_secs(121)));
+
+        let cfg_600 = build_ssh_client_config(Duration::from_secs(600));
+        assert_eq!(cfg_600.keepalive_max, 40);
+        assert_eq!(cfg_600.inactivity_timeout, Some(Duration::from_secs(601)));
+
+        // sftp.init() temporary timeout stays >= request_timeout_secs and >= connect_timeout + 1s.
+        assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(10)), 30);
+        assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(30)), 31);
+        assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(90)), 91);
+        assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(600)), 601);
+    }
+
+    #[tokio::test]
+    async fn connect_session_sftp_init_honors_connect_timeout_above_request_timeout_and_restores_it()
+     {
+        use secrecy::SecretString;
+        use sumsync_storage::{MemorySecretStore, SecretStore};
+
+        let root = std::env::temp_dir().join(format!(
+            "sumsync_sftp_init_timeout_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let server = TestSftpServer::start(root.clone(), true)
+            .await
+            .expect("start mock SFTP server");
+        // Delay SSH_FXP_INIT longer than `request_timeout_secs = 1` but shorter than
+        // `connect_timeout = 5s`.
+        server.set_init_delay(Duration::from_millis(1_500));
+
+        let kh_path = root.join("known_hosts");
+        std::fs::write(
+            &kh_path,
+            format!(
+                "[127.0.0.1]:{} {}\n",
+                server.port(),
+                server.host_key_public_openssh().trim()
+            ),
+        )
+        .expect("write known_hosts");
+
+        let store = Arc::new(MemorySecretStore::new());
+        store
+            .set_secret(
+                "sumsync:remote:sftp:password:v1:init-slow",
+                SecretString::from("pw".to_owned()),
+            )
+            .await
+            .expect("store password");
+
+        let spec = SessionSpec {
+            host: "127.0.0.1".to_owned(),
+            port: server.port(),
+            username: "testuser".to_owned(),
+            auth_method: SftpAuthMethod::Password,
+            private_key_path: None,
+            known_hosts: KnownHostsVerifier::new(kh_path, KnownHostsPolicy::Strict),
+            secret_store: store,
+            password_secret_key: "sumsync:remote:sftp:password:v1:init-slow".to_owned(),
+            passphrase_secret_key: "unused".to_owned(),
+            connect_timeout: Duration::from_secs(5),
+            sftp_config: russh_sftp::client::Config {
+                request_timeout_secs: 1,
+                ..russh_sftp::client::Config::default()
+            },
+        };
+
+        // 1. Session establishment MUST succeed despite init_delay (1.5s) > request_timeout_secs (1s).
+        let session = connect_session(&spec)
+            .await
+            .expect("sftp.init() must honor connect_timeout > request_timeout_secs");
+
+        // 2. Post-init request timeout MUST be restored to `request_timeout_secs` (1s), NOT left
+        //    at `connect_timeout + 1s` (6s).
+        server.set_opendir_delay("", Duration::from_secs(4));
+        let started = std::time::Instant::now();
+        let err = session
+            .sftp
+            .opendir(".")
+            .await
+            .expect_err("restored 1s request_timeout_secs must time out stalled opendir");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, SftpError::Timeout),
+            "expected SftpError::Timeout after restoring request_timeout_secs, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "post-init request timeout was not restored to 1s (took {elapsed:?})"
+        );
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&root);

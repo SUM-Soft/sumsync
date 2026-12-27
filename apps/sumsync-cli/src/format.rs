@@ -8,6 +8,7 @@ use sumsync_model::{
     Action, ConflictKind, DiffPlan, EntryKind, ExecutionEvent, FileEntry, HashAlgorithm,
     JournalStatus, RelPath, Side, SyncMode,
 };
+use sumsync_remote::DEFAULT_CONNECT_TIMEOUT_SECS;
 use sumsync_runner::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, EndpointConfig,
     ScanCounts, SyncOutcome, VersionListOutcome, VersionRestoreOutcome,
@@ -1130,8 +1131,20 @@ pub struct RemoteAddReport {
     pub protocol: String,
     pub secret_backend: String,
     pub secret_stored: bool,
+    /// Configured per-profile connect timeout in seconds (omitted when using the 30s default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
     /// One-line human-readable summary of the non-secret configuration.
     pub summary: String,
+}
+
+/// Structured JSON payload for `sumsync remote show --json` (contains ZERO secrets).
+#[derive(Debug, Serialize)]
+pub struct RemoteShowReport {
+    #[serde(flatten)]
+    pub record: RemoteProfileRecord,
+    /// Effective connect timeout in seconds (configured `connect_timeout_secs`, or the 30s default).
+    pub effective_connect_timeout_secs: u64,
 }
 
 /// Structured JSON payload for `sumsync remote test --json` (contains ZERO secrets).
@@ -1228,6 +1241,17 @@ pub fn format_remote_show(record: &RemoteProfileRecord) -> String {
     let _ = writeln!(out, "  Protocol:        {}", record.protocol);
     let _ = writeln!(out, "  Secret backend:  {}", record.secret_backend);
     let _ = writeln!(out, "  Created at (ms): {}", record.created_at_ms);
+    match record.connect_timeout_secs {
+        Some(secs) => {
+            let _ = writeln!(out, "  Connect timeout: {secs}s");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  Connect timeout: {DEFAULT_CONNECT_TIMEOUT_SECS}s (default)"
+            );
+        }
+    }
     match &record.config {
         RemoteConfig::Sftp(c) => {
             let _ = writeln!(out, "  Host:            {}:{}", c.host, c.port);

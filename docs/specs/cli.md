@@ -22,11 +22,11 @@ sumsync job update "Home-Backup" --exclude "**/node_modules/**" --exclude "**/*.
 sumsync job delete "Home-Backup" [--yes] [--force] [--json]
 
 # Dry-run diff preview (default safe workflow; supports --json)
-sumsync plan "Home-Backup" [--concurrency <N>] [--progress <auto|bar|plain|never>]
+sumsync plan "Home-Backup" [--concurrency <N>] [--connect-timeout <SECS>] [--progress <auto|bar|plain|never>]
 sumsync plan "Home-Backup" --json
 
 # Execute planned sync (--force-delete-override and --confirm-empty-root are interactive-only and forbidden with --non-interactive or non-TTY stdin)
-sumsync sync "Home-Backup" [--concurrency <N>] [--progress <auto|bar|plain|never>]
+sumsync sync "Home-Backup" [--concurrency <N>] [--connect-timeout <SECS>] [--progress <auto|bar|plain|never>]
 
 # Inspect audit trail, conflicts, and version snapshots (v0.2+)
 sumsync audit <run-id> --json
@@ -44,13 +44,13 @@ sumsync auth status [--name <name>] [--provider onedrive] [--json]
 sumsync auth logout onedrive --name home [--json]
 
 # Manage NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3; secrets via hidden prompt or piped stdin only)
-sumsync remote add sftp --name home-nas --host nas.local --user backup --key ~/.ssh/id_ed25519
-sumsync remote add webdav --name nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --user alice --password-stdin
-sumsync remote add s3 --name archive --bucket my-bucket --region us-east-1 --access-key-id <id> --secret-stdin
-sumsync remote add smb --name home-nas --host nas.local --share data --user backup --password-stdin
+sumsync remote add sftp --name home-nas --host nas.local --user backup --key ~/.ssh/id_ed25519 [--connect-timeout <SECS>]
+sumsync remote add webdav --name nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --user alice --password-stdin [--connect-timeout <SECS>]
+sumsync remote add s3 --name archive --bucket my-bucket --region us-east-1 --access-key-id <id> --secret-stdin [--connect-timeout <SECS>]
+sumsync remote add smb --name home-nas --host nas.local --share data --user backup --password-stdin [--connect-timeout <SECS>]
 sumsync remote list [--protocol sftp|webdav|s3|smb] [--json]
 sumsync remote show home-nas [--json]
-sumsync remote test home-nas [--json]
+sumsync remote test home-nas [--connect-timeout <SECS>] [--json]
 sumsync remote remove home-nas [--force] [--json]
 
 # Unattended scheduled runs (invoke via systemd timers, cron, launchd, or Windows Task Scheduler)
@@ -372,19 +372,21 @@ After `sumsync plan`, `sumsync sync`, and `sumsync sync --dry-run` (which delega
 
 ```bash
 # Configure non-secret profiles + store secrets via interactive hidden prompt or piped stdin
-sumsync remote add sftp   --name <name> --host <host> [--port 22] --user <user> [--base-path <path>] [--key <path> [--passphrase-stdin] | --agent | --password-stdin] [--accept-new-host-key] [--vault <path>] [--keyfile <path>] [--json]
-sumsync remote add webdav --name <name> --url <https://...> [--user <user>] [--base-path <path>] [--allow-insecure-http] [--password-stdin] [--vault <path>] [--keyfile <path>] [--json]
-sumsync remote add s3     --name <name> --bucket <bucket> --region <region> [--endpoint <https://...>] [--base-prefix <prefix>] --access-key-id <id> [--path-style] [--allow-insecure-http] [--secret-stdin] [--vault <path>] [--keyfile <path>] [--json]
-sumsync remote add smb    --name <name> --host <host> [--port 445] --share <share> --user <user> [--domain <domain>] [--base-path <path>] [--require-encryption] [--no-require-signing] [--password-stdin] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add sftp   --name <name> --host <host> [--port 22] --user <user> [--base-path <path>] [--key <path> [--passphrase-stdin] | --agent | --password-stdin] [--accept-new-host-key] [--connect-timeout <secs>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add webdav --name <name> --url <https://...> [--user <user>] [--base-path <path>] [--allow-insecure-http] [--password-stdin] [--connect-timeout <secs>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add s3     --name <name> --bucket <bucket> --region <region> [--endpoint <https://...>] [--base-prefix <prefix>] --access-key-id <id> [--path-style] [--allow-insecure-http] [--secret-stdin] [--connect-timeout <secs>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote add smb    --name <name> --host <host> [--port 445] --share <share> --user <user> [--domain <domain>] [--base-path <path>] [--require-encryption] [--no-require-signing] [--password-stdin] [--connect-timeout <secs>] [--vault <path>] [--keyfile <path>] [--json]
 
 # Inspect, verify metadata/secret availability, and delete profiles
 sumsync remote list   [--protocol <sftp|webdav|s3|smb>] [--json]
 sumsync remote show   <name> [--json]
-sumsync remote test   <name> [--vault <path>] [--keyfile <path>] [--json]
+sumsync remote test   <name> [--connect-timeout <secs>] [--vault <path>] [--keyfile <path>] [--json]
 sumsync remote remove <name> [--force] [--vault <path>] [--keyfile <path>] [--json]
 ```
 
 The normative contract (URI grammar, `remotes.json` wire format, per-protocol non-secret fields, versioned `SecretStore` keys `sumsync:remote:<proto>:<field>:v1:<name>`, and `remote test` behavior) lives in [`remote.md`](remote.md) §8.2; `sumsync-cli` implements it with these guarantees:
+
+- **Connect Timeout (`--connect-timeout <SECS>`):** Validated fail-closed to `1..=600` seconds (rejecting `0` and values `> 600`) both at CLI parse/command time and when loading `remotes.json`. Persisted as optional `connect_timeout_secs` in `remotes.json` (omitted when unset for backward compatibility with existing profiles), displayed in `sumsync remote show` (human output shows `{secs}s` or `30s (default)`; `--json` preserves all existing fields plus `connect_timeout_secs` when set and `effective_connect_timeout_secs`), and overridable per invocation on `remote test`, `plan`, and `sync` with precedence CLI `--connect-timeout` > profile `connect_timeout_secs` > `30 s` default (`DEFAULT_CONNECT_TIMEOUT_MS`). Remote endpoints built for other commands (e.g., `conflicts resolve`) also apply the profile's `connect_timeout_secs` (or `30 s` default).
 
 - **Zero CLI-Argument Secrets:** plain `--password <value>` / `--secret <value>` arguments do not exist (clap rejects them). Secrets are read ONLY from an interactive hidden TTY prompt (`rpassword`, prompt written to `stderr` so `--json` stdout stays strictly valid JSON) or `--password-stdin` / `--secret-stdin` / `--passphrase-stdin` piped stdin (exactly one trailing newline stripped; empty secrets fail closed; piped input is zeroized end-to-end via `Zeroizing` before moving into `SecretString`). Required secrets (S3 secret access key, SMB password, WebDAV password whenever `--user` is set — `--password-stdin` requires `--user` on `remote add webdav` so a stored password can never be orphaned — and encrypted SFTP `--key` passphrases) prompt hidden on an interactive TTY even without the flag, and fail closed with a usage hint in non-interactive runs — a secretless profile is never silently created. `sumsync remote add sftp` requires exactly one auth method (`--key` | `--agent` | `--password-stdin`); agent auth and unencrypted `--key` files store no secret (`--passphrase-stdin` is rejected for unencrypted keys). `remote test` / `remote remove` fail closed when the resolved `SecretStore` backend mismatches the recorded one, and skip `SecretStore` access entirely for secretless auth modes (headless-safe).
 - **Owner-Only Registry Writes & Locking:** `remotes.json` read-modify-write sequences (`insert_remote`, `remove_remote`, and `finalize_remote_add`'s duplicate check + secret write + insert) are serialized by an exclusive OS lockfile (`<state_dir>/remotes.lock`). Profile names are unique across protocols; duplicates fail closed under the lock without overwriting or deleting an existing profile's secret. If inserting into `remotes.json` fails after writing a secret, `finalize_remote_add` performs a compensating `delete_secret` rollback. Writes use `create_new_owner_only_file_handle` + rename (`0600` Unix / protected owner-only DACL Windows, `docs/specs/security.md` §9.4), `fsync` the parent `state_dir` after rename on Unix, reject symlink/junction/reparse `state_dir` directories, and open `remotes.json` with `O_NOFOLLOW` (Unix) / `FILE_FLAG_OPEN_REPARSE_POINT` + handle verification (Windows) to eliminate `lstat` -> read TOCTOU windows. `accounts.json` stays 100% backward-compatible (remote commands never touch it).
