@@ -278,6 +278,12 @@ impl S3Endpoint {
         self
     }
 
+    /// Returns the configured per-read idle HTTP socket timeout.
+    #[must_use]
+    pub const fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
     /// Overrides the bounded retry/backoff policy used for transient HTTP and transport retries.
     #[must_use]
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {

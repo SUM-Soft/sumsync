@@ -43,13 +43,15 @@ pub mod webdav_mock;
 
 pub use common::{
     CaseProbeOutcome, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_SECS,
-    MAX_CONNECT_TIMEOUT_SECS, MIN_CONNECT_TIMEOUT_SECS, RemoteConfigError, RemoteEndpointRef,
+    DEFAULT_HTTP_READ_TIMEOUT_MS, DEFAULT_HTTP_READ_TIMEOUT_SECS, DEFAULT_REQUEST_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_SECS, MAX_CONNECT_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS,
+    MIN_CONNECT_TIMEOUT_SECS, MIN_REQUEST_TIMEOUT_SECS, RemoteConfigError, RemoteEndpointRef,
     RemoteFailureKind, RemoteProtocol, RemoteSecretField, RetryPolicy, SiblingNfcNormalization,
     classify_remote_failure, is_loopback_host, is_system_scan_entry, normalize_sibling_names,
     parse_remote_uri, probe_case_sensitivity, probe_case_sensitivity_with_nonce,
     probe_case_sensitivity_with_report, remote_secret_key, set_warning_sink,
     validate_connect_timeout_secs, validate_profile_name, validate_remote_base_path,
-    validate_remote_endpoint_url,
+    validate_remote_endpoint_url, validate_request_timeout_secs,
 };
 pub use s3::{
     DEFAULT_MAX_CONCURRENCY as S3_DEFAULT_MAX_CONCURRENCY, S3_MULTIPART_PART_SIZE, S3Endpoint,

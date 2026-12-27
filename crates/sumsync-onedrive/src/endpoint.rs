@@ -94,6 +94,14 @@ impl OneDriveEndpointConfig {
         self
     }
 
+    /// Overrides the per-request HTTP timeout on the underlying [`GraphClientConfig`] (whole-request
+    /// timeout for JSON metadata calls; per-read idle timeout for streaming transfers).
+    #[must_use]
+    pub const fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {
+        self.graph.request_timeout = request_timeout;
+        self
+    }
+
     /// Configures the initial chunk size in bytes for resumable uploads (must be a positive
     /// multiple of `320 KiB`, up to `60 MiB`).
     #[must_use]

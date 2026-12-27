@@ -22,11 +22,11 @@ sumsync job update "Home-Backup" --exclude "**/node_modules/**" --exclude "**/*.
 sumsync job delete "Home-Backup" [--yes] [--force] [--json]
 
 # Dry-run diff preview (default safe workflow; supports --json)
-sumsync plan "Home-Backup" [--concurrency <N>] [--connect-timeout <SECS>] [--progress <auto|bar|plain|never>]
+sumsync plan "Home-Backup" [--concurrency <N>] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--progress <auto|bar|plain|never>]
 sumsync plan "Home-Backup" --json
 
 # Execute planned sync (--force-delete-override and --confirm-empty-root are interactive-only and forbidden with --non-interactive or non-TTY stdin)
-sumsync sync "Home-Backup" [--concurrency <N>] [--connect-timeout <SECS>] [--progress <auto|bar|plain|never>]
+sumsync sync "Home-Backup" [--concurrency <N>] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--progress <auto|bar|plain|never>]
 
 # Inspect audit trail, conflicts, and version snapshots (v0.2+)
 sumsync audit <run-id> --json
@@ -44,13 +44,13 @@ sumsync auth status [--name <name>] [--provider onedrive] [--json]
 sumsync auth logout onedrive --name home [--json]
 
 # Manage NAS/cloud remote profiles (SFTP, WebDAV, S3, SMB2/3; secrets via hidden prompt or piped stdin only)
-sumsync remote add sftp --name home-nas --host nas.local --user backup --key ~/.ssh/id_ed25519 [--connect-timeout <SECS>]
-sumsync remote add webdav --name nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --user alice --password-stdin [--connect-timeout <SECS>]
-sumsync remote add s3 --name archive --bucket my-bucket --region us-east-1 --access-key-id <id> --secret-stdin [--connect-timeout <SECS>]
-sumsync remote add smb --name home-nas --host nas.local --share data --user backup --password-stdin [--connect-timeout <SECS>]
+sumsync remote add sftp --name home-nas --host nas.local --user backup --key ~/.ssh/id_ed25519 [--connect-timeout <SECS>] [--request-timeout <SECS>]
+sumsync remote add webdav --name nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --user alice --password-stdin [--connect-timeout <SECS>] [--request-timeout <SECS>]
+sumsync remote add s3 --name archive --bucket my-bucket --region us-east-1 --access-key-id <id> --secret-stdin [--connect-timeout <SECS>] [--request-timeout <SECS>]
+sumsync remote add smb --name home-nas --host nas.local --share data --user backup --password-stdin [--connect-timeout <SECS>] [--request-timeout <SECS>]
 sumsync remote list [--protocol sftp|webdav|s3|smb] [--json]
 sumsync remote show home-nas [--json]
-sumsync remote test home-nas [--connect-timeout <SECS>] [--json]
+sumsync remote test home-nas [--connect-timeout <SECS>] [--request-timeout <SECS>] [--json]
 sumsync remote remove home-nas [--force] [--json]
 
 # Unattended scheduled runs (invoke via systemd timers, cron, launchd, or Windows Task Scheduler)
@@ -286,8 +286,8 @@ sumsync job create "Cloud-Docs" \
   --versioning trash:30d
 
 # Preview dry-run plan and execute sync (pass --vault / --keyfile on headless vault setups)
-sumsync plan "Cloud-Docs" [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
-sumsync sync "Cloud-Docs" [--dry-run] [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync plan "Cloud-Docs" [--concurrency <N>] [--request-timeout <SECS>] [--vault <path>] [--keyfile <path>] [--json]
+sumsync sync "Cloud-Docs" [--dry-run] [--concurrency <N>] [--request-timeout <SECS>] [--vault <path>] [--keyfile <path>] [--json]
 sumsync conflicts resolve "Cloud-Docs" --all --choose keep-both [--concurrency <N>] [--vault <path>] [--keyfile <path>] [--json]
 ```
 

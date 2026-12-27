@@ -818,8 +818,32 @@ pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
 /// Default exponential-backoff ceiling in milliseconds.
 pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 8_000;
-/// Default per-request timeout in milliseconds.
+/// Default per-request timeout in milliseconds (`30s`; used for SFTP and SMB2/3 RPCs).
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+/// Default per-request timeout in seconds (`30s`; used for SFTP and SMB2/3 RPCs).
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = DEFAULT_REQUEST_TIMEOUT_MS / 1_000;
+/// Minimum allowed user-configured per-request / idle-read timeout in seconds (`1s`).
+pub const MIN_REQUEST_TIMEOUT_SECS: u64 = 1;
+/// Maximum allowed user-configured per-request / idle-read timeout in seconds (`3600s` / 1 hour).
+pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 3_600;
+
+/// Validates a user-supplied per-request / idle-read timeout (in seconds) within the fail-closed
+/// sane bound `[MIN_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS]` (`1..=3600` seconds).
+///
+/// # Errors
+/// Returns [`RemoteConfigError::InvalidRequestTimeout`] when `secs` is `0` or exceeds
+/// [`MAX_REQUEST_TIMEOUT_SECS`].
+pub const fn validate_request_timeout_secs(secs: u64) -> Result<Duration, RemoteConfigError> {
+    if secs < MIN_REQUEST_TIMEOUT_SECS || secs > MAX_REQUEST_TIMEOUT_SECS {
+        return Err(RemoteConfigError::InvalidRequestTimeout {
+            secs,
+            min: MIN_REQUEST_TIMEOUT_SECS,
+            max: MAX_REQUEST_TIMEOUT_SECS,
+        });
+    }
+    Ok(Duration::from_secs(secs))
+}
+
 /// Default connect/session-establishment timeout in milliseconds (`30s`).
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 /// Default connect/session-establishment timeout in seconds (`30s`).
@@ -852,6 +876,8 @@ pub const fn validate_connect_timeout_secs(secs: u64) -> Result<Duration, Remote
 /// multi-minute large-file transfers over slow links are never aborted while bytes actively flow
 /// (`docs/specs/remote.md` §8.4.2, §8.4.3).
 pub const DEFAULT_HTTP_READ_TIMEOUT_MS: u64 = 60_000;
+/// Default per-read idle socket timeout for WebDAV and S3 HTTP streaming clients in seconds (`60s`).
+pub const DEFAULT_HTTP_READ_TIMEOUT_SECS: u64 = DEFAULT_HTTP_READ_TIMEOUT_MS / 1_000;
 /// Hard cap applied to server-supplied `Retry-After` hints (runaway protection).
 pub const MAX_RETRY_AFTER_CAP: Duration = Duration::from_secs(3_600);
 
@@ -1641,6 +1667,10 @@ pub enum RemoteConfigError {
     /// A connect timeout failed fail-closed range validation (`1..=600` seconds).
     #[error("invalid connect timeout {secs}s: must be between {min} and {max} seconds")]
     InvalidConnectTimeout { secs: u64, min: u64, max: u64 },
+
+    /// A per-request / idle-read timeout failed fail-closed range validation (`1..=3600` seconds).
+    #[error("invalid request timeout {secs}s: must be between {min} and {max} seconds")]
+    InvalidRequestTimeout { secs: u64, min: u64, max: u64 },
 }
 
 #[cfg(test)]
@@ -2269,6 +2299,39 @@ mod tests {
     // ------------------------------------------------------------------------
     // Retry policy
     // ------------------------------------------------------------------------
+
+    #[test]
+    fn request_timeout_defaults_and_validation_bounds() {
+        assert_eq!(DEFAULT_REQUEST_TIMEOUT_MS, 30_000);
+        assert_eq!(DEFAULT_REQUEST_TIMEOUT_SECS, 30);
+        assert_eq!(DEFAULT_HTTP_READ_TIMEOUT_MS, 60_000);
+        assert_eq!(DEFAULT_HTTP_READ_TIMEOUT_SECS, 60);
+        assert_eq!(
+            validate_request_timeout_secs(MIN_REQUEST_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            validate_request_timeout_secs(DEFAULT_REQUEST_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            validate_request_timeout_secs(DEFAULT_HTTP_READ_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            validate_request_timeout_secs(MAX_REQUEST_TIMEOUT_SECS).unwrap(),
+            Duration::from_secs(3_600)
+        );
+        for invalid in [0, MAX_REQUEST_TIMEOUT_SECS + 1, u64::MAX] {
+            assert!(
+                matches!(
+                    validate_request_timeout_secs(invalid),
+                    Err(RemoteConfigError::InvalidRequestTimeout { secs, .. }) if secs == invalid
+                ),
+                "expected invalid request timeout {invalid} to be rejected"
+            );
+        }
+    }
 
     #[test]
     fn retry_policy_defaults_and_bounds() {

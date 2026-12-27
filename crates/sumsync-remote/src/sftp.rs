@@ -36,8 +36,9 @@ use sumsync_storage::{SecretStore, StorageError, job_prefix, temp_file_name};
 
 use crate::case_cache::DirCaseCache;
 use crate::common::{
-    DEFAULT_CONNECT_TIMEOUT_MS, RemoteProtocol, RemoteSecretField, RetryPolicy, is_cancel_active,
-    remote_secret_key, sleep_backoff_cancellable, validate_remote_base_path,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_SECS, MIN_REQUEST_TIMEOUT_SECS,
+    RemoteProtocol, RemoteSecretField, RetryPolicy, is_cancel_active, remote_secret_key,
+    sleep_backoff_cancellable, validate_remote_base_path,
 };
 
 mod connect;
@@ -163,6 +164,7 @@ impl fmt::Debug for SftpEndpoint {
             .field("force_non_atomic", &self.force_non_atomic)
             .field("max_concurrency", &self.max_concurrency)
             .field("connect_timeout", &self.spec.connect_timeout)
+            .field("request_timeout", &self.request_timeout())
             // `spec` (holds the `SecretStore`), `pool`, and `state` are intentionally omitted.
             .finish_non_exhaustive()
     }
@@ -224,7 +226,7 @@ impl SftpEndpoint {
             KnownHostsVerifier::new(config.known_hosts_path.clone(), config.known_hosts_policy);
 
         let sftp_config = russh_sftp::client::Config {
-            request_timeout_secs: 30,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             ..russh_sftp::client::Config::default()
         };
 
@@ -317,6 +319,32 @@ impl SftpEndpoint {
     #[must_use]
     pub fn connect_timeout(&self) -> std::time::Duration {
         self.spec.connect_timeout
+    }
+
+    /// Overrides the per-RPC SFTP request timeout (default: `30s`, `DEFAULT_REQUEST_TIMEOUT_MS`;
+    /// rounds sub-second durations upward and clamps to `>= 1s`, updating `sftp_config` and
+    /// rebuilding the session pool).
+    #[must_use]
+    pub fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {
+        let secs = if request_timeout.subsec_nanos() > 0 {
+            request_timeout.as_secs().saturating_add(1)
+        } else {
+            request_timeout.as_secs()
+        }
+        .max(MIN_REQUEST_TIMEOUT_SECS);
+        let mut spec = (*self.spec).clone();
+        spec.sftp_config.request_timeout_secs = secs;
+        let spec = Arc::new(spec);
+        self.pool = SftpPool::new(Arc::clone(&spec), self.max_concurrency);
+        self.spec = spec;
+        self.retry_policy.request_timeout = std::time::Duration::from_secs(secs);
+        self
+    }
+
+    /// Returns the configured per-RPC SFTP request timeout.
+    #[must_use]
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.spec.sftp_config.request_timeout_secs)
     }
 
     /// Overrides the bounded retry/backoff policy used for transient connect and idempotent
@@ -1046,6 +1074,135 @@ mod tests {
 
         let custom = endpoint.with_connect_timeout(std::time::Duration::from_secs(75));
         assert_eq!(custom.connect_timeout(), std::time::Duration::from_secs(75));
+    }
+
+    #[test]
+    fn default_request_timeout_is_30s_and_with_request_timeout_clamps_and_updates() {
+        let endpoint = unit_endpoint();
+        assert_eq!(
+            endpoint.request_timeout(),
+            std::time::Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            endpoint.request_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+
+        // Zero and sub-second durations clamp to >= 1s; fractional durations round up.
+        let zero_clamped = endpoint.with_request_timeout(std::time::Duration::ZERO);
+        assert_eq!(
+            zero_clamped.request_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            zero_clamped.retry_policy.request_timeout,
+            std::time::Duration::from_secs(1)
+        );
+
+        let sub_sec = zero_clamped.with_request_timeout(std::time::Duration::from_millis(250));
+        assert_eq!(sub_sec.request_timeout(), std::time::Duration::from_secs(1));
+
+        let frac_sec = sub_sec.with_request_timeout(std::time::Duration::from_millis(1_500));
+        assert_eq!(
+            frac_sec.request_timeout(),
+            std::time::Duration::from_secs(2)
+        );
+
+        let custom = frac_sec.with_request_timeout(std::time::Duration::from_secs(180));
+        assert_eq!(
+            custom.request_timeout(),
+            std::time::Duration::from_secs(180)
+        );
+        assert_eq!(
+            custom.retry_policy.request_timeout,
+            std::time::Duration::from_secs(180)
+        );
+    }
+
+    #[tokio::test]
+    async fn with_request_timeout_rebuilds_pool_and_enforces_sftp_rpc_timeout() {
+        use crate::mock::TestSftpServer;
+        use secrecy::SecretString;
+        use sumsync_storage::{MemorySecretStore, SecretStore, StorageEndpoint};
+
+        let root = std::env::temp_dir().join(format!(
+            "sumsync_sftp_req_timeout_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+        let server = TestSftpServer::start(root.clone(), true)
+            .await
+            .expect("start mock SFTP server");
+
+        let kh_path = root.join("known_hosts");
+        std::fs::write(
+            &kh_path,
+            format!(
+                "[127.0.0.1]:{} {}\n",
+                server.port(),
+                server.host_key_public_openssh().trim()
+            ),
+        )
+        .expect("write known_hosts");
+
+        let store = Arc::new(MemorySecretStore::new());
+        let key = remote_secret_key(
+            RemoteProtocol::Sftp,
+            RemoteSecretField::Password,
+            "sftp-req-timeout",
+        )
+        .expect("secret key");
+        store
+            .set_secret(&key, SecretString::from("pw".to_owned()))
+            .await
+            .expect("store password");
+
+        let ep = SftpEndpoint::new(
+            "sftp-req-timeout",
+            SftpEndpointConfig {
+                profile_name: "sftp-req-timeout".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: server.port(),
+                username: "testuser".to_owned(),
+                base_path: None,
+                root_path: None,
+                auth_method: SftpAuthMethod::Password,
+                private_key_path: None,
+                known_hosts_policy: KnownHostsPolicy::Strict,
+                known_hosts_path: kh_path,
+                secret_store: store,
+            },
+        )
+        .expect("construct SftpEndpoint")
+        .with_retry_policy(RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::bounded_defaults()
+        })
+        .with_request_timeout(std::time::Duration::from_secs(1));
+
+        // Delay `opendir(".")` beyond the overridden 1s request timeout (well below the 30s default).
+        server.set_opendir_delay("", std::time::Duration::from_secs(4));
+        let started = std::time::Instant::now();
+        let err = ep
+            .scan(None)
+            .await
+            .expect_err("stalled opendir must time out under 1s with_request_timeout");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, StorageError::Transient(_)),
+            "expected Transient timeout error, got: {err:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "SftpEndpoint::with_request_timeout(1s) did not propagate to pool (took {elapsed:?})"
+        );
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

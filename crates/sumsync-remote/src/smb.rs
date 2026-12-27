@@ -281,6 +281,28 @@ impl SmbEndpoint {
         self.retry_policy.connect_timeout
     }
 
+    /// Overrides the per-RPC SMB2/3 response timeout (default: `30s`,
+    /// `DEFAULT_REQUEST_TIMEOUT_MS`; clamps `Duration::ZERO` to `1s`) and rebuilds the live
+    /// session factory cleanly so `ClientConfig::response_timeout` and post-connect
+    /// `Connection::set_response_timeout` reflect the override.
+    #[must_use]
+    pub fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {
+        let request_timeout = if request_timeout.is_zero() {
+            std::time::Duration::from_secs(crate::common::MIN_REQUEST_TIMEOUT_SECS)
+        } else {
+            request_timeout
+        };
+        self.retry_policy.request_timeout = request_timeout;
+        self.rebuild_live_factory();
+        self
+    }
+
+    /// Returns the configured per-RPC SMB2/3 response timeout.
+    #[must_use]
+    pub const fn request_timeout(&self) -> std::time::Duration {
+        self.retry_policy.request_timeout
+    }
+
     /// Overrides the bounded retry/backoff policy used for transient and `TargetLocked` retries,
     /// rebuilding the live session factory so connect/request timeouts stay in sync.
     #[must_use]
@@ -1087,6 +1109,47 @@ mod tests {
         let custom = ep.with_connect_timeout(Duration::from_secs(90));
         assert_eq!(custom.connect_timeout(), Duration::from_secs(90));
         assert_eq!(custom.retry_policy.connect_timeout, Duration::from_secs(90));
+        assert!(custom.live_password_secret_key.is_some());
+    }
+
+    #[test]
+    fn default_request_timeout_is_30s_and_with_request_timeout_updates_policy_and_live_factory() {
+        use crate::common::DEFAULT_REQUEST_TIMEOUT_MS;
+        use std::time::Duration;
+
+        let cfg = SmbEndpointConfig {
+            profile_name: "nas".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: DEFAULT_SMB_PORT,
+            share: "backup".to_owned(),
+            domain: None,
+            username: "alice".to_owned(),
+            base_path: None,
+            root_path: None,
+            require_encryption: false,
+            require_signing: true,
+            secret_store: Arc::new(MemorySecretStore::new()),
+        };
+
+        let ep = SmbEndpoint::new("nas", cfg).expect("valid config");
+        assert_eq!(
+            ep.request_timeout(),
+            Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)
+        );
+        assert_eq!(ep.request_timeout(), Duration::from_secs(30));
+
+        // Zero clamps to >= 1s.
+        let clamped = ep.with_request_timeout(Duration::ZERO);
+        assert_eq!(clamped.request_timeout(), Duration::from_secs(1));
+        assert_eq!(clamped.retry_policy.request_timeout, Duration::from_secs(1));
+
+        // Custom override propagates cleanly to retry_policy and rebuilds the live factory.
+        let custom = clamped.with_request_timeout(Duration::from_secs(180));
+        assert_eq!(custom.request_timeout(), Duration::from_secs(180));
+        assert_eq!(
+            custom.retry_policy.request_timeout,
+            Duration::from_secs(180)
+        );
         assert!(custom.live_password_secret_key.is_some());
     }
 

@@ -336,6 +336,10 @@ impl SmbSessionFactory for LiveSmbSessionFactory {
                 .map_err(|err| map_smb_error(&err, None))?;
 
             let conn = client.connection().clone();
+            // Restore the exact configured per-RPC `request_timeout` immediately after session
+            // establishment so post-connect RPCs honor `--request-timeout` even when smaller than
+            // `connect_timeout` (matching SFTP's post-init timeout restoration).
+            conn.set_response_timeout(Some(self.retry_policy.request_timeout));
             Ok(Arc::new(LiveSmbSession {
                 _client: Mutex::new(client),
                 conn,

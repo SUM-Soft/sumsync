@@ -245,6 +245,12 @@ impl WebDavEndpoint {
         self
     }
 
+    /// Returns the configured per-read idle HTTP socket timeout.
+    #[must_use]
+    pub const fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
     /// Sets the version folder name skipped during `scan()` (defaults to `.sumsync-versions`).
     #[must_use]
     pub fn with_version_folder(mut self, folder: impl Into<String>) -> Self {

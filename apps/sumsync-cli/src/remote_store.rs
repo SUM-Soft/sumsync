@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use sumsync_remote::{
-    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_SECS, RemoteProtocol,
-    validate_connect_timeout_secs,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_HTTP_READ_TIMEOUT_MS,
+    DEFAULT_HTTP_READ_TIMEOUT_SECS, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_SECS,
+    RemoteProtocol, validate_connect_timeout_secs, validate_request_timeout_secs,
 };
 use sumsync_state::permissions::{
     check_not_symlink_or_reparse_dir, create_new_owner_only_file_handle, ensure_owner_only_dir,
@@ -203,6 +204,10 @@ pub struct RemoteProfileRecord {
     /// Omitted in `remotes.json` when `None` (uses the shared `30s` default) for backward
     /// compatibility with existing `remotes.json` files.
     pub connect_timeout_secs: Option<u64>,
+    /// Optional per-profile request / idle-read timeout in seconds (`1..=3600`).
+    /// Omitted in `remotes.json` when `None` (uses the backend default: `30s` for SFTP/SMB,
+    /// `60s` for WebDAV/S3) for backward compatibility with existing `remotes.json` files.
+    pub request_timeout_secs: Option<u64>,
     /// Per-protocol non-secret connection metadata.
     pub config: RemoteConfig,
 }
@@ -217,6 +222,8 @@ struct RemoteRecordWire {
     created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connect_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_timeout_secs: Option<u64>,
     config: serde_json::Value,
 }
 
@@ -228,6 +235,7 @@ impl Serialize for RemoteProfileRecord {
             secret_backend: self.secret_backend.clone(),
             created_at_ms: self.created_at_ms,
             connect_timeout_secs: self.connect_timeout_secs,
+            request_timeout_secs: self.request_timeout_secs,
             config: serde_json::to_value(&self.config).map_err(ser::Error::custom)?,
         };
         wire.serialize(serializer)
@@ -241,6 +249,14 @@ impl<'de> Deserialize<'de> for RemoteProfileRecord {
             validate_connect_timeout_secs(secs).map_err(|err| {
                 de::Error::custom(format!(
                     "remote profile '{}' has invalid connect_timeout_secs: {err}",
+                    wire.name
+                ))
+            })?;
+        }
+        if let Some(secs) = wire.request_timeout_secs {
+            validate_request_timeout_secs(secs).map_err(|err| {
+                de::Error::custom(format!(
+                    "remote profile '{}' has invalid request_timeout_secs: {err}",
                     wire.name
                 ))
             })?;
@@ -275,6 +291,7 @@ impl<'de> Deserialize<'de> for RemoteProfileRecord {
             secret_backend: wire.secret_backend,
             created_at_ms: wire.created_at_ms,
             connect_timeout_secs: wire.connect_timeout_secs,
+            request_timeout_secs: wire.request_timeout_secs,
             config,
         })
     }
@@ -316,6 +333,46 @@ impl RemoteProfileRecord {
             return validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig);
         }
         Ok(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
+    }
+
+    /// Returns the backend's default per-request / idle-read timeout in seconds
+    /// (`30s` for SFTP/SMB RPCs, `60s` for WebDAV/S3 HTTP idle reads).
+    #[must_use]
+    pub const fn default_request_timeout_secs(&self) -> u64 {
+        match self.config {
+            RemoteConfig::Sftp(_) | RemoteConfig::Smb(_) => DEFAULT_REQUEST_TIMEOUT_SECS,
+            RemoteConfig::WebDav(_) | RemoteConfig::S3(_) => DEFAULT_HTTP_READ_TIMEOUT_SECS,
+        }
+    }
+
+    /// Returns the effective per-request / idle-read timeout in seconds for this profile
+    /// (persisted `request_timeout_secs` when set, otherwise the backend's default).
+    #[must_use]
+    pub fn effective_request_timeout_secs(&self) -> u64 {
+        self.request_timeout_secs
+            .unwrap_or_else(|| self.default_request_timeout_secs())
+    }
+
+    /// Resolves the effective per-request / idle-read timeout [`Duration`] with precedence:
+    /// CLI `--request-timeout` override > profile `request_timeout_secs` > backend default
+    /// (`30s` for SFTP/SMB, `60s` for WebDAV/S3).
+    ///
+    /// Fails closed if either the CLI override or the profile value is outside `1..=3600` seconds.
+    pub fn effective_request_timeout(
+        &self,
+        cli_override_secs: Option<u64>,
+    ) -> Result<Duration, CliError> {
+        if let Some(secs) = cli_override_secs {
+            return validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig);
+        }
+        if let Some(secs) = self.request_timeout_secs {
+            return validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig);
+        }
+        let default_ms = match self.config {
+            RemoteConfig::Sftp(_) | RemoteConfig::Smb(_) => DEFAULT_REQUEST_TIMEOUT_MS,
+            RemoteConfig::WebDav(_) | RemoteConfig::S3(_) => DEFAULT_HTTP_READ_TIMEOUT_MS,
+        };
+        Ok(Duration::from_millis(default_ms))
     }
 }
 
@@ -404,6 +461,9 @@ pub(crate) fn insert_remote_locked(
 ) -> Result<(), CliError> {
     if let Some(secs) = entry.connect_timeout_secs {
         validate_connect_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
+    }
+    if let Some(secs) = entry.request_timeout_secs {
+        validate_request_timeout_secs(secs).map_err(CliError::RemoteConfig)?;
     }
     let mut remotes = load_remotes(state_db_path)?;
     if remotes.iter().any(|r| r.name == entry.name) {
@@ -509,6 +569,7 @@ mod tests {
             secret_backend: "os-keyring".to_owned(),
             created_at_ms: 1_766_000_000_000,
             connect_timeout_secs: None,
+            request_timeout_secs: None,
             config: RemoteConfig::Sftp(SftpRemoteConfig {
                 host: "nas.local".to_owned(),
                 port: DEFAULT_SFTP_PORT,
@@ -539,8 +600,9 @@ mod tests {
         assert_eq!(json["config"]["known_hosts_policy"], "strict");
         assert!(json["config"].get("kind").is_none());
 
-        // Round-trips back to an identical record and omits `connect_timeout_secs` when `None`.
+        // Round-trips back to an identical record and omits timeout fields when `None`.
         assert!(json.get("connect_timeout_secs").is_none());
+        assert!(json.get("request_timeout_secs").is_none());
         let restored: RemoteProfileRecord = serde_json::from_value(json).unwrap();
         assert_eq!(restored, record);
         assert_eq!(restored.effective_connect_timeout_secs(), 30);
@@ -548,6 +610,134 @@ mod tests {
             restored.effective_connect_timeout(None).unwrap(),
             Duration::from_secs(30)
         );
+        assert_eq!(restored.effective_request_timeout_secs(), 30);
+        assert_eq!(
+            restored.effective_request_timeout(None).unwrap(),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn request_timeout_backward_compat_defaults_roundtrip_validation_and_precedence() {
+        // Legacy remotes.json records without `request_timeout_secs` load cleanly and preserve
+        // protocol-specific defaults (30s for SFTP/SMB, 60s for WebDAV/S3).
+        let legacy_sftp: RemoteProfileRecord = serde_json::from_value(serde_json::json!({
+            "name": "legacy-sftp",
+            "protocol": "sftp",
+            "secret_backend": "os-keyring",
+            "created_at_ms": 1_766_000_000_000_i64,
+            "config": {
+                "host": "nas.local",
+                "port": 22,
+                "username": "backup",
+                "auth_method": "ssh_agent",
+                "known_hosts_policy": "strict"
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_sftp.request_timeout_secs, None);
+        assert_eq!(legacy_sftp.effective_request_timeout_secs(), 30);
+        assert_eq!(
+            legacy_sftp.effective_request_timeout(None).unwrap(),
+            Duration::from_secs(30)
+        );
+
+        let legacy_dav: RemoteProfileRecord = serde_json::from_value(serde_json::json!({
+            "name": "legacy-dav",
+            "protocol": "webdav",
+            "secret_backend": "os-keyring",
+            "created_at_ms": 1_766_000_000_000_i64,
+            "config": {
+                "endpoint_url": "https://dav.example.com",
+                "allow_insecure_http": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_dav.request_timeout_secs, None);
+        assert_eq!(legacy_dav.effective_request_timeout_secs(), 60);
+        assert_eq!(
+            legacy_dav.effective_request_timeout(None).unwrap(),
+            Duration::from_secs(60)
+        );
+
+        let legacy_s3: RemoteProfileRecord = serde_json::from_value(serde_json::json!({
+            "name": "legacy-s3",
+            "protocol": "s3",
+            "secret_backend": "os-keyring",
+            "created_at_ms": 1_766_000_000_000_i64,
+            "config": {
+                "region": "us-east-1",
+                "bucket": "b",
+                "access_key_id": "AKIA",
+                "path_style": false,
+                "allow_insecure_http": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_s3.effective_request_timeout_secs(), 60);
+        assert_eq!(
+            legacy_s3.effective_request_timeout(None).unwrap(),
+            Duration::from_secs(60)
+        );
+
+        let legacy_smb: RemoteProfileRecord = serde_json::from_value(serde_json::json!({
+            "name": "legacy-smb",
+            "protocol": "smb",
+            "secret_backend": "os-keyring",
+            "created_at_ms": 1_766_000_000_000_i64,
+            "config": {
+                "host": "nas.local",
+                "port": 445,
+                "share": "data",
+                "username": "u",
+                "require_encryption": false,
+                "require_signing": true
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_smb.effective_request_timeout_secs(), 30);
+        assert_eq!(
+            legacy_smb.effective_request_timeout(None).unwrap(),
+            Duration::from_secs(30)
+        );
+
+        // Round-trip with explicit `request_timeout_secs` and precedence.
+        let mut custom = sample_record("slow-nas", "sftp");
+        custom.request_timeout_secs = Some(240);
+        let serialized = serde_json::to_value(&custom).unwrap();
+        assert_eq!(serialized["request_timeout_secs"], 240);
+        let restored: RemoteProfileRecord = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.request_timeout_secs, Some(240));
+        assert_eq!(restored.effective_request_timeout_secs(), 240);
+        assert_eq!(
+            restored.effective_request_timeout(None).unwrap(),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            restored.effective_request_timeout(Some(45)).unwrap(),
+            Duration::from_secs(45)
+        );
+        assert!(restored.effective_request_timeout(Some(0)).is_err());
+        assert!(restored.effective_request_timeout(Some(3_601)).is_err());
+
+        // Corrupted/tampered remotes.json with 0 or >3600 fails closed on load.
+        let dir =
+            std::env::temp_dir().join(format!("sumsync-remote-req-timeout-bad-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        for bad in [0_u64, 3_601_u64] {
+            let tampered = format!(
+                r#"{{"version":1,"remotes":[{{"name":"bad","protocol":"sftp","secret_backend":"os-keyring","created_at_ms":1,"request_timeout_secs":{bad},"config":{{"host":"nas.local","port":22,"username":"u","auth_method":"ssh_agent","known_hosts_policy":"strict"}}}}]}}"#
+            );
+            fs::write(dir.join(REMOTES_FILENAME), tampered).unwrap();
+            let err = load_remotes(&db_path).expect_err("tampered request_timeout_secs must fail");
+            assert!(
+                err.to_string().contains("request_timeout_secs"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

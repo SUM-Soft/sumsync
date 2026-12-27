@@ -122,20 +122,25 @@ const SSH_KEEPALIVE_MAX: usize = 3;
 const SSH_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Computes the `russh` client configuration scaled so `inactivity_timeout` and `keepalive_max`
-/// never abort session establishment prematurely when `connect_timeout` exceeds the 60 s defaults
-/// (e.g. `--connect-timeout 61..=600` for sleeping NAS devices).
-pub(crate) fn build_ssh_client_config(connect_timeout: Duration) -> russh::client::Config {
+/// never abort session establishment or slow SFTP RPCs prematurely when `connect_timeout` or
+/// `request_timeout_secs` exceeds the 60 s defaults (e.g. `--connect-timeout 61..=600` for
+/// sleeping NAS devices or `--request-timeout 61..=3600` for huge `readdir` listings).
+pub(crate) fn build_ssh_client_config(
+    connect_timeout: Duration,
+    request_timeout_secs: u64,
+) -> russh::client::Config {
     let mut config = russh::client::Config::default();
     config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+    let effective_timeout = connect_timeout.max(Duration::from_secs(request_timeout_secs));
     let needed_keepalives = usize::try_from(
-        connect_timeout
+        effective_timeout
             .as_secs()
             .div_ceil(SSH_KEEPALIVE_INTERVAL.as_secs()),
     )
     .unwrap_or(usize::MAX);
     config.keepalive_max = SSH_KEEPALIVE_MAX.max(needed_keepalives);
     config.inactivity_timeout =
-        Some(SSH_INACTIVITY_TIMEOUT.max(connect_timeout.saturating_add(Duration::from_secs(1))));
+        Some(SSH_INACTIVITY_TIMEOUT.max(effective_timeout.saturating_add(Duration::from_secs(1))));
     config
 }
 
@@ -161,7 +166,10 @@ pub(crate) async fn connect_session(spec: &SessionSpec) -> Result<PooledSession,
         host: spec.host.clone(),
         port: spec.port,
     };
-    let config = Arc::new(build_ssh_client_config(spec.connect_timeout));
+    let config = Arc::new(build_ssh_client_config(
+        spec.connect_timeout,
+        spec.sftp_config.request_timeout_secs,
+    ));
 
     let establish = async {
         let mut handle = russh::client::connect(config, (spec.host.as_str(), spec.port), handler)
@@ -1150,37 +1158,55 @@ mod tests {
     }
 
     #[test]
-    fn ssh_client_config_and_init_timeout_scale_with_connect_timeout() {
-        // Default 30s keeps the baseline keepalive_max=3 and inactivity_timeout=60s.
-        let cfg_30 = build_ssh_client_config(Duration::from_secs(30));
+    fn ssh_client_config_and_init_timeout_scale_with_connect_and_request_timeouts() {
+        // Default 30s connect + 30s request keeps the baseline keepalive_max=3 and
+        // inactivity_timeout=60s.
+        let cfg_30 = build_ssh_client_config(Duration::from_secs(30), 30);
         assert_eq!(cfg_30.keepalive_interval, Some(SSH_KEEPALIVE_INTERVAL));
         assert_eq!(cfg_30.keepalive_max, 3);
         assert_eq!(cfg_30.inactivity_timeout, Some(Duration::from_secs(60)));
 
         // 60s scales keepalive_max=4 (disconnect at 75s) and inactivity_timeout=61s so neither
         // races the 60s outer connect_timeout.
-        let cfg_60 = build_ssh_client_config(Duration::from_secs(60));
+        let cfg_60 = build_ssh_client_config(Duration::from_secs(60), 30);
         assert_eq!(cfg_60.keepalive_max, 4);
         assert_eq!(cfg_60.inactivity_timeout, Some(Duration::from_secs(61)));
 
         // 61s..=600s scale keepalive_max and inactivity_timeout above connect_timeout.
-        let cfg_61 = build_ssh_client_config(Duration::from_secs(61));
+        let cfg_61 = build_ssh_client_config(Duration::from_secs(61), 30);
         assert_eq!(cfg_61.keepalive_max, 5);
         assert_eq!(cfg_61.inactivity_timeout, Some(Duration::from_secs(62)));
 
-        let cfg_120 = build_ssh_client_config(Duration::from_secs(120));
+        let cfg_120 = build_ssh_client_config(Duration::from_secs(120), 30);
         assert_eq!(cfg_120.keepalive_max, 8);
         assert_eq!(cfg_120.inactivity_timeout, Some(Duration::from_secs(121)));
 
-        let cfg_600 = build_ssh_client_config(Duration::from_secs(600));
+        let cfg_600 = build_ssh_client_config(Duration::from_secs(600), 30);
         assert_eq!(cfg_600.keepalive_max, 40);
         assert_eq!(cfg_600.inactivity_timeout, Some(Duration::from_secs(601)));
+
+        // Long request_timeout (> connect_timeout & > 60s) also scales keepalive_max and
+        // inactivity_timeout so slow SFTP RPCs (e.g. huge readdir) are never killed by russh.
+        let cfg_req_180 = build_ssh_client_config(Duration::from_secs(30), 180);
+        assert_eq!(cfg_req_180.keepalive_max, 12);
+        assert_eq!(
+            cfg_req_180.inactivity_timeout,
+            Some(Duration::from_secs(181))
+        );
+
+        let cfg_req_3600 = build_ssh_client_config(Duration::from_secs(30), 3_600);
+        assert_eq!(cfg_req_3600.keepalive_max, 240);
+        assert_eq!(
+            cfg_req_3600.inactivity_timeout,
+            Some(Duration::from_secs(3_601))
+        );
 
         // sftp.init() temporary timeout stays >= request_timeout_secs and >= connect_timeout + 1s.
         assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(10)), 30);
         assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(30)), 31);
         assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(90)), 91);
         assert_eq!(sftp_init_timeout_secs(30, Duration::from_secs(600)), 601);
+        assert_eq!(sftp_init_timeout_secs(180, Duration::from_secs(30)), 180);
     }
 
     #[tokio::test]

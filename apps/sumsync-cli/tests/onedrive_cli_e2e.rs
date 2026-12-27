@@ -489,3 +489,140 @@ async fn cli_onedrive_rejects_unsafe_non_loopback_http_graph_url_override() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn cli_onedrive_plan_and_sync_honor_request_timeout_override() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let env = OneDriveCliTestEnv::new("request_timeout_override");
+
+    // Local OAuth token authority that responds immediately with a valid bearer token.
+    let auth_server = MockGraphServer::start_with_handler(|_req| {
+        MockResponse::json(
+            reqwest::StatusCode::OK,
+            &json!({
+                "access_token": "TEST_ACCESS_TOKEN_REQ_TIMEOUT",
+                "refresh_token": "TEST_REFRESH_TOKEN_REQ_TIMEOUT",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }),
+        )
+    })
+    .await;
+    let authority_origin = auth_server.base_url().trim_end_matches("/v1.0").to_owned();
+    env.seed_authenticated_account("home", &authority_origin, "TEST_REFRESH_TOKEN_REQ_TIMEOUT")
+        .await;
+
+    // Local Graph server: on the first request per CLI run it stalls 4s (well over `--request-timeout 1`,
+    // well below the 60s default) so attempt 0 times out and retries; on the second request it
+    // responds immediately with non-retryable HTTP 403 so the CLI exits promptly while proving
+    // attempt 0 timed out under `--request-timeout 1`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalling Graph listener");
+    let graph_addr = listener.local_addr().expect("graph local_addr");
+    let graph_url = format!("http://{graph_addr}/v1.0");
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let counter_bg = Arc::clone(&req_counter);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let n = counter_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                if n % 2 == 0 {
+                    // Stall longer than 1s `--request-timeout` so attempt 0 MUST time out.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+                let body = r#"{"error":{"code":"accessDenied","message":"stop after retry"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let left_uri = format!(
+        "local:///{}",
+        env.local_dir.to_string_lossy().replace('\\', "/")
+    );
+    let created = env
+        .base_cmd(None)
+        .args([
+            "job",
+            "create",
+            "Slow-OneDrive",
+            "--left",
+            &left_uri,
+            "--right",
+            "onedrive://home",
+        ])
+        .output()
+        .expect("create job");
+    assert!(created.status.success());
+
+    // 1. `plan --request-timeout 1` wires into OneDrive `GraphClientConfig.request_timeout`.
+    let started = Instant::now();
+    let plan_out = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "plan",
+            "Slow-OneDrive",
+            "--request-timeout",
+            "1",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run plan --request-timeout 1");
+    let plan_elapsed = started.elapsed();
+    assert!(!plan_out.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        2,
+        "plan --request-timeout 1 must time out attempt 0 and retry once before 403 (took {plan_elapsed:?})"
+    );
+    assert!(
+        plan_elapsed < Duration::from_secs(10),
+        "plan --request-timeout 1 took too long: {plan_elapsed:?}"
+    );
+
+    // 2. `sync --non-interactive --request-timeout 1` wires into OneDrive `GraphClientConfig.request_timeout`.
+    let started = Instant::now();
+    let sync_out = env
+        .base_cmd(Some(&graph_url))
+        .args([
+            "sync",
+            "Slow-OneDrive",
+            "--non-interactive",
+            "--request-timeout",
+            "1",
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run sync --request-timeout 1");
+    let sync_elapsed = started.elapsed();
+    assert!(!sync_out.status.success());
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        4,
+        "sync --request-timeout 1 must time out attempt 0 and retry once before 403 (took {sync_elapsed:?})"
+    );
+    assert!(
+        sync_elapsed < Duration::from_secs(10),
+        "sync --request-timeout 1 took too long: {sync_elapsed:?}"
+    );
+
+    server_task.abort();
+}
