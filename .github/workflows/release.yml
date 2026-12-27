@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Run macOS tests and build macOS release archives"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -251,24 +257,35 @@ jobs:
           path: dist/sumsync-${{ steps.meta.outputs.label }}-${{ matrix.platform }}.${{ matrix.archive }}
           if-no-files-found: error
 
-  # Single macOS job building BOTH Darwin targets from one arm64 runner:
-  # `macos-latest` is arm64-only, and Rust cross-compiles
+  # Single macOS job running full verification AND building BOTH Darwin targets
+  # from one arm64 runner: `macos-latest` is arm64-only, and Rust cross-compiles
   # x86_64-apple-darwin on an arm64 host natively (the Xcode SDK carries both
-  # slices). The x86_64 smoke check runs the binary under Rosetta 2. Asset
-  # names (macos-arm64 / macos-x86_64) and the publish pipeline are unchanged.
+  # slices). Running `verify.sh` here keeps macOS release verification on a single
+  # runner without competing against a second CI macOS runner. Set the repository
+  # Actions variable `SKIP_MACOS_RELEASE=true` (or `include_macos=false` on
+  # workflow_dispatch) to publish Linux/Windows releases without waiting on
+  # GitHub hosted macOS runner capacity.
   build-macos:
-    name: Build (macos)
+    name: Build & Test (macos)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.include_macos != false) ||
+      (github.event_name != 'workflow_dispatch' && vars.SKIP_MACOS_RELEASE != 'true')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-macos
+
+      - name: Run full verification (macOS)
+        shell: bash
+        run: bash scripts/verify.sh
 
       - name: Determine release label and expected version
         id: meta
@@ -363,7 +380,13 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [verify, build, build-macos]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.verify.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -395,7 +418,6 @@ jobs:
           python3 - "${TAG}" "${VERSION}" <<'PY' > release-notes.md
           import re
           import sys
-          import textwrap
           from pathlib import Path
 
           tag, version = sys.argv[1], sys.argv[2]
@@ -410,24 +432,28 @@ jobs:
           else:
               body = f"Release `{tag}` of SumSync."
 
-          footer = textwrap.dedent(f"""
-          ---
+          has_macos = any(Path("artifacts").glob(f"sumsync-{tag}-macos-*.tar.gz"))
+          bash_block = "# Linux\nsha256sum -c SHA256SUMS --ignore-missing"
+          if has_macos:
+              bash_block += (
+                  f"\n\n# macOS (replace <platform> with macos-arm64 or macos-x86_64)\n"
+                  f'grep "sumsync-{tag}-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -'
+              )
 
-          ### Checksum Verification (`SHA256SUMS`)
-
-          ```bash
-          # Linux
-          sha256sum -c SHA256SUMS --ignore-missing
-
-          # macOS (replace <platform> with macos-arm64 or macos-x86_64)
-          grep "sumsync-{tag}-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
-          ```
-
-          ```powershell
-          # Windows (PowerShell)
-          Get-FileHash .\\sumsync-{tag}-windows-x86_64.zip -Algorithm SHA256
-          ```
-          """).strip()
+          footer = "\n".join([
+              "---",
+              "",
+              "### Checksum Verification (`SHA256SUMS`)",
+              "",
+              "```bash",
+              bash_block,
+              "```",
+              "",
+              "```powershell",
+              "# Windows (PowerShell)",
+              f"Get-FileHash .\\sumsync-{tag}-windows-x86_64.zip -Algorithm SHA256",
+              "```",
+          ])
           print(f"{body}\n\n{footer}")
           PY
 

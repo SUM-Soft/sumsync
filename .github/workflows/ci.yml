@@ -5,6 +5,12 @@ on:
     branches: [master, main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run optional Test (macos-latest)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -140,7 +146,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # `macos-latest` runs in the separate optional `test-macos` job below
+        # (manual `workflow_dispatch`, plus single-runner verification inside
+        # `release.yml` on `v*` tags) so GitHub hosted macOS runner capacity
+        # cancellations never block PRs or `master`.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -165,6 +175,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts/verify-vhd-case-soundness.ps1
+
+  test-macos:
+    name: Test (macos-latest)
+    needs: changes
+    if: >-
+      needs.changes.outputs.code == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.run_macos != false
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full verification (macOS)
+        shell: bash
+        run: bash scripts/verify.sh
 
   msrv:
     name: MSRV (Rust 1.89.0)
@@ -207,7 +238,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, lint-and-dag, test, msrv, remote-docker-e2e]
+    needs: [changes, lint-and-dag, test, test-macos, msrv, remote-docker-e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -218,6 +249,7 @@ jobs:
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           LINT_RESULT: ${{ needs.lint-and-dag.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          MACOS_RESULT: ${{ needs.test-macos.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
           REMOTE_DOCKER_RESULT: ${{ needs.remote-docker-e2e.result }}
         run: |
@@ -225,6 +257,7 @@ jobs:
           echo "changes=${CHANGES_RESULT} (code=${CODE_CHANGED})"
           echo "lint-and-dag=${LINT_RESULT}"
           echo "test=${TEST_RESULT}"
+          echo "test-macos=${MACOS_RESULT}"
           echo "msrv=${MSRV_RESULT}"
           echo "remote-docker-e2e=${REMOTE_DOCKER_RESULT}"
 
@@ -242,9 +275,13 @@ jobs:
                 exit 1
               fi
             done
+            if [[ "${MACOS_RESULT}" != "success" && "${MACOS_RESULT}" != "skipped" ]]; then
+              echo "::error::Optional job 'test-macos' did not succeed (${MACOS_RESULT})."
+              exit 1
+            fi
             echo "All required CI jobs succeeded."
           else
-            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "msrv:${MSRV_RESULT}" "remote-docker-e2e:${REMOTE_DOCKER_RESULT}"; do
+            for pair in "lint-and-dag:${LINT_RESULT}" "test:${TEST_RESULT}" "test-macos:${MACOS_RESULT}" "msrv:${MSRV_RESULT}" "remote-docker-e2e:${REMOTE_DOCKER_RESULT}"; do
               job="${pair%%:*}"
               res="${pair#*:}"
               if [[ "${res}" != "skipped" && "${res}" != "success" ]]; then
