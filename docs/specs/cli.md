@@ -35,6 +35,8 @@ sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|ne
 sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--concurrency <N>] [--non-interactive] [--force-delete-override] [--json]
 sumsync versions list "Home-Backup" [--side <left|right>] [--path <rel-path>] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
 sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
+sumsync versions history "Home-Backup" [--side <left|right>] [--path <rel-path>] [--status <completed|aborted|failed>] [--limit <N>] [--json]
+sumsync versions history "Home-Backup" --restore-id <restore-id> [--json]
 
 # Authenticate Microsoft account (v0.3+: PKCE or --device-code)
 sumsync auth login onedrive --name home
@@ -66,7 +68,7 @@ sumsync job delete <job> [--yes] [--force] [--json]
 ```
 
 - **Target Resolution:** Resolves `<job>` by unique job name first, then by `job_id` (consistent with `job show`, `plan`, and `sync`). Fails with `JobNotFound` if no matching job exists without creating a lock file.
-- **Metadata-Only Guarantee:** Deletes **only** the `jobs` row and its cascaded SQLite state (`job_locks`, `endpoint_cursors`, `remote_item_index`, `baseline_entries`, `sync_runs`, `transfer_journal`, `run_audit_events`). It MUST NEVER modify or delete files on Left/Right endpoints or `.sumsync-versions` snapshots.
+- **Metadata-Only Guarantee:** Deletes **only** the `jobs` row and its cascaded SQLite state (`job_locks`, `endpoint_cursors`, `remote_item_index`, `baseline_entries`, `sync_runs`, `transfer_journal`, `run_audit_events`, `version_restores`). It MUST NEVER modify or delete files on Left/Right endpoints or `.sumsync-versions` snapshots.
 - **Mutual Exclusion & Lock Cleanup (never bypassed by `--force`):**
   1. Acquires the Layer-1 kernel-enforced OS exclusive lock (`<canonical_db_dir>/locks/<job_id>.lock`) **before** inspecting recovery state, prompting, or deleting. Fails immediately with `RunnerError::JobAlreadyRunning` if another process holds the OS lock.
   2. Re-verifies the job row exists under the OS lock and checks `job_locks.owner_id`: fails cleanly with `StateError::JobLocked` if an unexpired SQLite lease is held without `--force`. While holding the OS lock (proving no local sync process is alive), an expired stale lease (or any orphaned SQLite lease when `--force` is passed) is cleared safely via `StateStore::clear_stale_lease` (preserving `fencing_token` monotonicity) right before `StateStore::delete_job` commits, preventing permanent wedging when a local root disappears after a crash.
@@ -78,7 +80,7 @@ sumsync job delete <job> [--yes] [--force] [--json]
   - Unless `--yes` is passed, requires interactive TTY confirmation (`yes`), clearly stating that deletion permanently wipes the job's 3-way baseline and audit history while leaving endpoint files and `.sumsync-versions` snapshots untouched (and calling out discarded recovery rows if `--force` is active).
   - Fails closed when stdin is not a TTY and `--yes` is omitted (never bypassed by `--force`).
   - Interrupt signals (`SIGINT`/`SIGTERM`) cancel the interactive prompt cooperatively, releasing the OS lock cleanly without deleting the job or unlinking the lock file.
-- **Structured Output (`--json`):** Emits a `JobDeleteReport` JSON object containing `job_id`, `job_name`, `deleted`, `endpoint_files_touched` (`false`), `baseline_entries_removed`, `sync_runs_removed`, `discarded_recovery_entries`, `forced`, and `lock_file_removed`.
+- **Structured Output (`--json`):** Emits a `JobDeleteReport` JSON object containing `job_id`, `job_name`, `deleted`, `endpoint_files_touched` (`false`), `baseline_entries_removed`, `sync_runs_removed`, `version_restores_removed`, `discarded_recovery_entries`, `forced`, and `lock_file_removed`.
 
 ### 11.2 Safe Job Updates (`sumsync job update`)
 
@@ -163,11 +165,13 @@ sumsync conflicts resolve <job> --all --choose <left|right|keep-both|newer> [--n
     - `actions_executed`, `actions_skipped_concurrent`, `actions_failed`, `versions_pruned`, `history_runs_pruned`
   - Exits `0` when the run finishes with `status = completed` (including clean equal-mtime tie preservation under `--choose newer` and zero-conflict `--all` runs); exits non-zero on invalid flags, `JobNotFound`, `ConflictNotFound`, `JobAlreadyRunning`, `LeaseLost`, `SafetyBlocked`, cancellation, or `failed`/`aborted` runs.
 
-### 11.4 Version Snapshot Inspection & Atomic Restore (`sumsync versions list` / `restore`)
+### 11.4 Version Snapshot Inspection, Atomic Restore & Restore History (`sumsync versions list` / `restore` / `history`)
 
 ```bash
 sumsync versions list <job> [--side <left|right>] [--path <rel-path>] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
 sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
+sumsync versions history <job> [--side <left|right>] [--path <rel-path>] [--status <completed|aborted|failed>] [--limit <N>] [--json]
+sumsync versions history <job> --restore-id <restore-id> [--json]
 ```
 
 - **Version Root Resolution:**
@@ -245,7 +249,9 @@ sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-i
   - Restores the file via `StorageEndpoint::write_stream` with `expected_target = Some(&ExpectedEntryState::absent())` (`O_EXCL` temp + `rename_noreplace`), `VerifyPolicy::VerifyReadBack`, and a `PreCommitHook` verifying source snapshot stability (`size`, `mtime_ms`, `file_id`, `etag`, `ctag`) and absence of an active SQLite lease strictly before atomic rename.
   - Keeps the original snapshot intact in `<version_folder>` (`original_snapshot_intact: true`).
 - **Structured Output (`--json`) & Exit Status:**
+  - Human-readable output includes `restore_id`, snapshot provenance, destination path, bytes written, verified read-back hash, preserved backup path (when `--overwrite` replaced an entry), and non-destructive history confirmation.
   - `--json` emits a `VersionRestoreOutcome` JSON object containing:
+    - `restore_id`: UUID string persisted in SQLite `version_restores`
     - `job_id`: string
     - `job_name`: string
     - `version_folder`: string
@@ -258,6 +264,22 @@ sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-i
     - `preserved_existing_path`: relative path inside `<version_folder>` or `null`
     - `original_snapshot_intact`: boolean (`true`)
   - Exits `0` on successful verified restore; exits non-zero on invalid flags/paths, `JobNotFound`, `VersionNotFound`, `AmbiguousVersionSide`, `AmbiguousVersionSelection`, `DestinationExists`, `UnsupportedSnapshotKind`, `JobAlreadyRunning`, `JobLocked`, containment/case-aliasing rejection, cancellation, or storage/verification failure.
+
+#### Inspecting Snapshot Restore History (`sumsync versions history`)
+
+- **Offline, Strictly Read-Only Operation:** Resolves `<job>` by unique job name first, then by `job_id` strictly against SQLite (`state.db`), without acquiring locks, creating lock files, opening storage endpoints (works even when local, remote, or OneDrive endpoints are unmounted or unreachable), or touching OS keyrings / secret vaults.
+- **List Filters & Validation:**
+  - `--side <left|right>` restricts results to one side.
+  - `--path <rel-path>` is validated and NFC-normalized upfront via `RelPath::new` and matches records where either `source_rel_path` or `dest_rel_path` equals `<rel-path>` or is a strict segment-boundary descendant.
+  - `--status <completed|aborted|failed>` filters by terminal restore status.
+  - `--limit <N>` (optional, validated `>= 1`) caps returned records newest-first (`started_at_ms DESC, finished_at_ms DESC, restore_id DESC`).
+- **Single-Record Detail Mode (`--restore-id <restore-id>`):**
+  - Mutually exclusive with list-only filters (`--side`, `--path`, `--status`, `--limit`).
+  - Validates that the restore record exists (`RunnerError::RestoreNotFound`) and belongs to `<job>` (`RunnerError::RestoreJobMismatch`), consistent with `conflicts list --run-id`.
+  - In human-readable mode, renders a full vertical key-value detail view displaying every persisted field (`restore_id`, `job`, `status`, `side`, `version_folder`, `source_rel_path`, `source_run_id`, `source_op_id`, `source_timestamp_ms`, `dest_rel_path`, `overwritten`, `preserved_existing_path`, `bytes_written`, full `verified_hash`, `journal_run_id`, `started_at_ms`, `finished_at_ms`, and `error_summary`).
+- **Default Table & Structured Output (`--json`):**
+  - Default human-readable output displays job identity, active filters, record count, and a concise table (`timestamp`, `status`, `side`, `overwritten`, `bytes`, `source_run_id`, `restore_id`, and `source_rel_path` / `dest_rel_path`).
+  - `--json` emits a uniform `VersionRestoreHistoryOutcome` JSON object containing `job_id`, `job_name`, `side_filter`, `path_filter`, `status_filter`, `limit`, `restore_id_filter`, and `restores` (array of `VersionRestoreRecord` objects).
 
 ### 11.5 OneDrive Authentication (`sumsync auth login` / `logout` / `status`)
 

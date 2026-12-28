@@ -1832,8 +1832,9 @@ fn update_sync_run_enforces_fencing_and_terminal_immutability_and_abort_interrup
 fn sync_run_counters_listing_baseline_delete_journal_queries_and_atomic_rollback() {
     let mut store = StateStore::open_in_memory_at_time(1_700_000_000_000).unwrap();
     let migrations = store.list_schema_migrations().unwrap();
-    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations.len(), 2);
     assert_eq!(migrations[0].applied_at_ms, 1_700_000_000_000);
+    assert_eq!(migrations[1].applied_at_ms, 1_700_000_000_000);
 
     store.create_job(&sample_job("job-1", "Docs")).unwrap();
     let lease1 = store
@@ -2991,6 +2992,464 @@ fn bulk_abort_unstarted_ops_is_fast_preserves_resumable_and_enforces_fencing_i12
     assert_eq!(preserved.bytes_transferred, 327_680);
 
     store.release_lease(&lease2).unwrap();
+}
+
+#[test]
+fn version_restores_crud_filtering_ordering_fencing_cascade_and_retention() {
+    use sumsync_state::{NewVersionRestore, RestoreStatus, VersionRestoreFilter};
+
+    let mut store = StateStore::open_in_memory().unwrap();
+    store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    store.create_job(&sample_job("job-2", "Photos")).unwrap();
+
+    let hash_a = ContentHash::new(HashAlgorithm::Blake3, "a".repeat(64)).unwrap();
+
+    // Helper to build a NewVersionRestore.
+    let make_restore = |id: &str,
+                        job_id: &str,
+                        side: Side,
+                        src: &str,
+                        dst: &str,
+                        status: RestoreStatus,
+                        started: i64,
+                        finished: i64,
+                        journal_run_id: Option<&str>| {
+        NewVersionRestore {
+            restore_id: id.to_owned(),
+            job_id: job_id.to_owned(),
+            side,
+            version_folder: ".sumsync-versions".to_owned(),
+            source_run_id: "sync-run-1".to_owned(),
+            source_op_id: "op-1".to_owned(),
+            source_timestamp_ms: 1_700_000_000_000,
+            source_rel_path: RelPath::new(src).unwrap(),
+            dest_rel_path: RelPath::new(dst).unwrap(),
+            status,
+            overwritten: status == RestoreStatus::Completed && src == dst,
+            preserved_existing_path: (status == RestoreStatus::Completed && src == dst).then(
+                || {
+                    RelPath::new(format!(
+                        ".sumsync-versions/2026-01-01_00-00-00_restore-1/op-b/{dst}"
+                    ))
+                    .unwrap()
+                },
+            ),
+            bytes_written: if status == RestoreStatus::Completed {
+                42
+            } else {
+                0
+            },
+            verified_hash: (status == RestoreStatus::Completed).then(|| hash_a.clone()),
+            journal_run_id: journal_run_id.map(str::to_owned),
+            started_at_ms: started,
+            finished_at_ms: finished,
+            error_summary: (status != RestoreStatus::Completed).then(|| "failed safely".to_owned()),
+        }
+    };
+
+    // 1. Insert without lease when unlocked (non-vacating restore path).
+    let r1 = store
+        .record_version_restore(
+            None,
+            &make_restore(
+                "res-1",
+                "job-1",
+                Side::Left,
+                "docs/a.txt",
+                "docs/a.txt",
+                RestoreStatus::Completed,
+                1_000,
+                1_100,
+                None,
+            ),
+        )
+        .unwrap();
+    assert_eq!(r1.restore_id, "res-1");
+    assert_eq!(
+        store.get_version_restore("res-1").unwrap(),
+        Some(r1.clone())
+    );
+    assert_eq!(store.get_version_restore("missing").unwrap(), None);
+
+    // 2. I12 Lease Fencing: while a foreign active lease is held, lease=None MUST fail with
+    //    JobLocked and write zero rows; stale lease MUST fail with LeaseLost and write zero rows.
+    let lease1 = store
+        .acquire_lease("job-1", "owner-1", DEFAULT_LEASE_TTL_MS, 2_000)
+        .unwrap();
+    let locked_err = store
+        .record_version_restore(
+            None,
+            &make_restore(
+                "res-blocked",
+                "job-1",
+                Side::Left,
+                "docs/b.txt",
+                "docs/b.txt",
+                RestoreStatus::Completed,
+                2_000,
+                2_100,
+                None,
+            ),
+        )
+        .expect_err("foreign active lease must reject lease=None write");
+    assert!(matches!(locked_err, StateError::JobLocked { .. }));
+    assert!(store.get_version_restore("res-blocked").unwrap().is_none());
+
+    // Valid active lease can insert with a linked `journal_run_id`.
+    store
+        .start_sync_run(&lease1, "restore-run-done", RunStatus::Running, 2_000)
+        .unwrap();
+    store
+        .update_sync_run(
+            &lease1,
+            "restore-run-done",
+            RunStatus::Completed,
+            SyncRunCounters::default(),
+            Some(2_050),
+            None,
+        )
+        .unwrap();
+    let r2 = store
+        .record_version_restore(
+            Some(&lease1),
+            &make_restore(
+                "res-2",
+                "job-1",
+                Side::Right,
+                "docs/nested/c.txt",
+                "restored/c-copy.txt",
+                RestoreStatus::Aborted,
+                2_000,
+                2_200,
+                Some("restore-run-done"),
+            ),
+        )
+        .unwrap();
+    assert_eq!(r2.journal_run_id.as_deref(), Some("restore-run-done"));
+
+    // Supersede lease1 -> lease2, verify stale lease1 fails with LeaseLost (I12).
+    let lease2 = store
+        .acquire_lease("job-1", "owner-2", DEFAULT_LEASE_TTL_MS, 2_500)
+        .unwrap();
+    let lost_err = store
+        .record_version_restore(
+            Some(&lease1),
+            &make_restore(
+                "res-stale",
+                "job-1",
+                Side::Left,
+                "docs/c.txt",
+                "docs/c.txt",
+                RestoreStatus::Failed,
+                2_600,
+                2_700,
+                None,
+            ),
+        )
+        .expect_err("stale lease must fail with LeaseLost");
+    assert!(matches!(lost_err, StateError::LeaseLost { .. }));
+    assert!(store.get_version_restore("res-stale").unwrap().is_none());
+
+    // Release lease2 and insert more rows for ordering & filtering checks (including tie-breakers
+    // and prefix boundary `docs2/x.txt` vs `docs`).
+    store.release_lease(&lease2).unwrap();
+    store
+        .record_version_restore(
+            None,
+            &make_restore(
+                "res-3a",
+                "job-1",
+                Side::Left,
+                "docs2/x.txt",
+                "docs2/x.txt",
+                RestoreStatus::Failed,
+                3_000,
+                3_100,
+                None,
+            ),
+        )
+        .unwrap();
+    store
+        .record_version_restore(
+            None,
+            &make_restore(
+                "res-3b",
+                "job-1",
+                Side::Left,
+                "other/src.txt",
+                "docs/moved-in.txt",
+                RestoreStatus::Completed,
+                3_000,
+                3_100,
+                None,
+            ),
+        )
+        .unwrap();
+    store
+        .record_version_restore(
+            None,
+            &make_restore(
+                "res-job2",
+                "job-2",
+                Side::Left,
+                "docs/a.txt",
+                "docs/a.txt",
+                RestoreStatus::Completed,
+                4_000,
+                4_100,
+                None,
+            ),
+        )
+        .unwrap();
+
+    // 3. Newest-first ordering: (started_at_ms DESC, finished_at_ms DESC, restore_id DESC).
+    let all_job1 = store
+        .list_version_restores("job-1", &VersionRestoreFilter::default())
+        .unwrap();
+    let ids: Vec<&str> = all_job1.iter().map(|r| r.restore_id.as_str()).collect();
+    assert_eq!(ids, vec!["res-3b", "res-3a", "res-2", "res-1"]);
+    assert_eq!(store.count_version_restores("job-1").unwrap(), 4);
+
+    // 4. Filters: side, status, path (exact + strict segment-boundary descendant on source OR dest), limit.
+    let by_side = store
+        .list_version_restores(
+            "job-1",
+            &VersionRestoreFilter {
+                side: Some(Side::Right),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_side.len(), 1);
+    assert_eq!(by_side[0].restore_id, "res-2");
+
+    let by_status = store
+        .list_version_restores(
+            "job-1",
+            &VersionRestoreFilter {
+                status: Some(RestoreStatus::Failed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_status.len(), 1);
+    assert_eq!(by_status[0].restore_id, "res-3a");
+
+    // `docs` must match `docs/moved-in.txt` (dest), `docs/nested/c.txt` (source), and `docs/a.txt`,
+    // and MUST NOT match `docs2/x.txt` (segment boundary!).
+    let by_path = store
+        .list_version_restores(
+            "job-1",
+            &VersionRestoreFilter {
+                path: Some(RelPath::new("docs").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let path_ids: Vec<&str> = by_path.iter().map(|r| r.restore_id.as_str()).collect();
+    assert_eq!(path_ids, vec!["res-3b", "res-2", "res-1"]);
+
+    // Limit works newest-first and rejects 0.
+    let limited = store
+        .list_version_restores(
+            "job-1",
+            &VersionRestoreFilter {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[0].restore_id, "res-3b");
+    assert_eq!(limited[1].restore_id, "res-3a");
+    assert!(matches!(
+        store.list_version_restores(
+            "job-1",
+            &VersionRestoreFilter {
+                limit: Some(0),
+                ..Default::default()
+            },
+        ),
+        Err(StateError::InvalidArgument(_))
+    ));
+
+    // 5. `ON DELETE SET NULL` when `sync_runs` is pruned + `prune_history` retention skipping
+    //    rows whose `journal_run_id` still has a non-terminal `transfer_journal` row.
+    let lease3 = store
+        .acquire_lease("job-1", "owner-3", DEFAULT_LEASE_TTL_MS, 5_000)
+        .unwrap();
+    // Create an old vacating restore run with a `reconcile_required` journal row.
+    store
+        .start_sync_run(&lease3, "restore-run-reconcile", RunStatus::Running, 500)
+        .unwrap();
+    let path_rec = RelPath::new("vacated.txt").unwrap();
+    store
+        .insert_journal_entries(
+            &lease3,
+            &[NewJournalEntry {
+                run_id: "restore-run-reconcile".to_owned(),
+                op_index: 0,
+                op_id: "op-rec".to_owned(),
+                action_group_id: None,
+                resumed_from_op_id: None,
+                rel_path: path_rec.clone(),
+                action: Action::Delete {
+                    side: Side::Left,
+                    path: path_rec,
+                    kind: EntryKind::File,
+                    expected_target: ExpectedEntryState::absent(),
+                    pre_replace: true,
+                    action_group_id: None,
+                },
+                status: JournalStatus::ReconcileRequired,
+                source_pre_state: None,
+                target_pre_state: None,
+                expected_size: Some(10),
+                expected_hash: None,
+                upload_session_url_enc: None,
+                session_expires_ms: None,
+                bytes_transferred: 0,
+                total_bytes: 10,
+                last_error: Some("awaiting reconcile".to_owned()),
+                updated_at_ms: 500,
+            }],
+        )
+        .unwrap();
+    store
+        .update_sync_run(
+            &lease3,
+            "restore-run-reconcile",
+            RunStatus::Failed,
+            SyncRunCounters::default(),
+            Some(600),
+            Some("incomplete rollback"),
+        )
+        .unwrap();
+    store
+        .record_version_restore(
+            Some(&lease3),
+            &make_restore(
+                "res-protected-reconcile",
+                "job-1",
+                Side::Left,
+                "vacated.txt",
+                "vacated.txt",
+                RestoreStatus::Failed,
+                500,
+                600,
+                Some("restore-run-reconcile"),
+            ),
+        )
+        .unwrap();
+
+    // First verify `ON DELETE SET NULL`: prune `sync_runs` (cutoff prunes `restore-run-done` at 2_050,
+    // keeping `res-2` by having `res-2` newer than `res-1`? Let's set `retention_days = 1`, `max_runs = 2`
+    // at `now_ms = 2_000 + 2 * 86_400_000`? Wait: let's test `ON DELETE SET NULL` specifically first!).
+    // Seed a newer `sync_run` so `max_runs = 1` prunes `restore-run-done` while `res-2` (with `finished_at_ms = 2_200`)
+    // is within `retention_days = 10` and `max_runs = 10`? No, `policy.max_runs` applies to both, so
+    // seed 2 newer `sync_runs` (total 3 terminal runs) while `res-2` is still among top 3 restores!
+    for (run_id, ts) in [("run-keep-1", 4_000), ("run-keep-2", 4_500)] {
+        store
+            .start_sync_run(&lease3, run_id, RunStatus::Running, ts)
+            .unwrap();
+        store
+            .update_sync_run(
+                &lease3,
+                run_id,
+                RunStatus::Completed,
+                SyncRunCounters::default(),
+                Some(ts + 100),
+                None,
+            )
+            .unwrap();
+    }
+    // Now we have 4 terminal sync_runs: run-keep-2 (4600), run-keep-1 (4100), restore-run-done (2050),
+    // restore-run-reconcile (600, protected by reconcile_required).
+    // And 5 version_restores: res-3b (3100), res-3a (3100), res-2 (2200, journal=restore-run-done),
+    // res-1 (1100), res-protected-reconcile (600, journal=restore-run-reconcile).
+    // With `max_runs = 3`, `retention_days = 30`, `now_ms = 5_000`:
+    // - `sync_runs`: top 3 are `run-keep-2`, `run-keep-1`, `restore-run-done` -> wait: `restore-run-reconcile`
+    //   is #4 (oldest) and protected, so let's add 1 more run `run-keep-3` so `restore-run-done` is #4!
+    store
+        .start_sync_run(&lease3, "run-keep-3", RunStatus::Running, 4_800)
+        .unwrap();
+    store
+        .update_sync_run(
+            &lease3,
+            "run-keep-3",
+            RunStatus::Completed,
+            SyncRunCounters::default(),
+            Some(4_900),
+            None,
+        )
+        .unwrap();
+
+    let stats = store
+        .prune_history(
+            &lease3,
+            &RetentionPolicy {
+                retention_days: 30,
+                max_runs: 3,
+            },
+            5_000,
+        )
+        .unwrap();
+    // `restore-run-done` was pruned (1 run); `res-1` was pruned (1 restore), while `res-protected-reconcile`
+    // was SKIPPED despite being #5 because its `journal_run_id` still has a `reconcile_required` row!
+    assert_eq!(stats.runs_deleted, 1);
+    assert_eq!(stats.restores_deleted, 1);
+    assert!(store.get_sync_run("restore-run-done").unwrap().is_none());
+    assert!(store.get_version_restore("res-1").unwrap().is_none());
+
+    // `res-2` survived AND its `journal_run_id` was cleared to NULL via `ON DELETE SET NULL`!
+    let r2_after = store.get_version_restore("res-2").unwrap().unwrap();
+    assert_eq!(r2_after.journal_run_id, None);
+
+    // `res-protected-reconcile` MUST still exist!
+    let protected = store
+        .get_version_restore("res-protected-reconcile")
+        .unwrap()
+        .expect("restore tied to non-terminal transfer_journal MUST NOT be pruned");
+    assert_eq!(
+        protected.journal_run_id.as_deref(),
+        Some("restore-run-reconcile")
+    );
+
+    // Age-based pruning (`retention_days = 1` at `now_ms = 5_000 + 2 * 86_400_000`) prunes all
+    // unprotected restores while STILL keeping `res-protected-reconcile`!
+    let stats_age = store
+        .prune_history(
+            &lease3,
+            &RetentionPolicy {
+                retention_days: 1,
+                max_runs: 200,
+            },
+            5_000 + 2 * 86_400_000,
+        )
+        .unwrap();
+    assert_eq!(stats_age.restores_deleted, 3); // res-3b, res-3a, res-2
+    assert!(
+        store
+            .get_version_restore("res-protected-reconcile")
+            .unwrap()
+            .is_some()
+    );
+
+    // 6. `ON DELETE CASCADE` on `delete_job`.
+    store.release_lease(&lease3).unwrap();
+    assert_eq!(store.count_version_restores("job-1").unwrap(), 1);
+    assert_eq!(store.count_version_restores("job-2").unwrap(), 1);
+    assert!(store.delete_job("job-1").unwrap());
+    assert_eq!(store.count_version_restores("job-1").unwrap(), 0);
+    assert!(
+        store
+            .get_version_restore("res-protected-reconcile")
+            .unwrap()
+            .is_none()
+    );
+    // job-2 rows remain completely unaffected.
+    assert_eq!(store.count_version_restores("job-2").unwrap(), 1);
+    assert!(store.get_version_restore("res-job2").unwrap().is_some());
 }
 
 /// Reads the current SQLite WAL header salts and valid commit-frame count

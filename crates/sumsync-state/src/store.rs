@@ -23,9 +23,10 @@ use crate::schema::{
 };
 use crate::types::{
     AuditInsertStats, BaselineMutation, EndpointCursor, IncompleteGroupJournalTransition, JobLease,
-    JobLockRecord, JobRecord, NewAuditEvent, NewJob, NewJournalEntry, PruneStats, RemoteItemRecord,
-    RetentionPolicy, RunAuditEvent, RunStatus, SchemaMigrationRecord, SyncRun, SyncRunCounters,
-    TransferJournalEntry, UpsertRemoteItem, audit_outcome_from_str, audit_outcome_to_str,
+    JobLockRecord, JobRecord, NewAuditEvent, NewJob, NewJournalEntry, NewVersionRestore,
+    PruneStats, RemoteItemRecord, RestoreStatus, RetentionPolicy, RunAuditEvent, RunStatus,
+    SchemaMigrationRecord, SyncRun, SyncRunCounters, TransferJournalEntry, UpsertRemoteItem,
+    VersionRestoreFilter, VersionRestoreRecord, audit_outcome_from_str, audit_outcome_to_str,
     compare_method_from_str, compare_method_to_str, conflict_policy_from_str,
     conflict_policy_to_str, entry_kind_from_str, entry_kind_to_str, hash_alg_from_str,
     hash_alg_to_str, is_terminal_journal_status, is_valid_journal_transition,
@@ -349,7 +350,8 @@ impl StateStore {
     }
 
     /// Deletes a job and cascades all child state (`job_locks`, `endpoint_cursors`,
-    /// `remote_item_index`, `baseline_entries`, `sync_runs`, `transfer_journal`, `run_audit_events`).
+    /// `remote_item_index`, `baseline_entries`, `sync_runs`, `transfer_journal`, `run_audit_events`,
+    /// `version_restores`).
     ///
     /// Fails with [`StateError::JobLocked`] if an active lease is currently held.
     pub fn delete_job(&mut self, job_id: &str) -> Result<bool, StateError> {
@@ -2068,15 +2070,248 @@ impl StateStore {
     }
 
     // -------------------------------------------------------------------------
+    // Version Snapshot Restore History (`version_restores`)
+    // -------------------------------------------------------------------------
+
+    /// Persists a terminal version snapshot restore audit row in `version_restores` inside a
+    /// `BEGIN IMMEDIATE` transaction with **I12** lease fencing:
+    /// - When `lease` is `Some(active_lease)`, validates `record.job_id == active_lease.job_id`
+    ///   and verifies the active fencing lease via `job_locks`, failing closed with
+    ///   [`StateError::LeaseLost`] without mutating SQLite if the lease was superseded or released.
+    /// - When `lease` is `None`, verifies that no active foreign SQLite lease is currently held
+    ///   for `record.job_id`, failing closed with [`StateError::JobLocked`] without mutating
+    ///   SQLite if locked.
+    pub fn record_version_restore(
+        &mut self,
+        lease: Option<&JobLease>,
+        record: &NewVersionRestore,
+    ) -> Result<VersionRestoreRecord, StateError> {
+        validate_new_version_restore(lease, record)?;
+
+        let bytes_written_i64 = u64_to_i64("bytes_written", record.bytes_written)?;
+        let overwritten_i64 = i64::from(record.overwritten);
+        let (verified_hash_alg, verified_hash_value) = match &record.verified_hash {
+            Some(h) => (Some(hash_alg_to_str(h.alg)), Some(h.value.as_str())),
+            None => (None, None),
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_restore_write_access_tx(
+            &tx,
+            lease,
+            &record.job_id,
+            record.journal_run_id.as_deref(),
+        )?;
+
+        tx.execute(
+            "INSERT INTO version_restores (
+                restore_id, job_id, side, version_folder,
+                source_run_id, source_op_id, source_timestamp_ms,
+                source_rel_path, dest_rel_path, status,
+                overwritten, preserved_existing_path, bytes_written,
+                verified_hash_alg, verified_hash_value,
+                journal_run_id, started_at_ms, finished_at_ms, error_summary
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7,
+                ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, ?15,
+                ?16, ?17, ?18, ?19
+             )",
+            params![
+                record.restore_id,
+                record.job_id,
+                side_to_str(record.side),
+                record.version_folder,
+                record.source_run_id,
+                record.source_op_id,
+                record.source_timestamp_ms,
+                record.source_rel_path.as_str(),
+                record.dest_rel_path.as_str(),
+                record.status.as_str(),
+                overwritten_i64,
+                record.preserved_existing_path.as_ref().map(RelPath::as_str),
+                bytes_written_i64,
+                verified_hash_alg,
+                verified_hash_value,
+                record.journal_run_id,
+                record.started_at_ms,
+                record.finished_at_ms,
+                record.error_summary,
+            ],
+        )?;
+
+        tx.commit()?;
+        self.restrict_sidecars_if_file_backed()?;
+
+        Ok(VersionRestoreRecord {
+            restore_id: record.restore_id.clone(),
+            job_id: record.job_id.clone(),
+            side: record.side,
+            version_folder: record.version_folder.clone(),
+            source_run_id: record.source_run_id.clone(),
+            source_op_id: record.source_op_id.clone(),
+            source_timestamp_ms: record.source_timestamp_ms,
+            source_rel_path: record.source_rel_path.clone(),
+            dest_rel_path: record.dest_rel_path.clone(),
+            status: record.status,
+            overwritten: record.overwritten,
+            preserved_existing_path: record.preserved_existing_path.clone(),
+            bytes_written: record.bytes_written,
+            verified_hash: record.verified_hash.clone(),
+            journal_run_id: record.journal_run_id.clone(),
+            started_at_ms: record.started_at_ms,
+            finished_at_ms: record.finished_at_ms,
+            error_summary: record.error_summary.clone(),
+        })
+    }
+
+    /// Loads a single persisted `version_restores` record by its UUID primary key `restore_id`.
+    pub fn get_version_restore(
+        &self,
+        restore_id: &str,
+    ) -> Result<Option<VersionRestoreRecord>, StateError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT restore_id, job_id, side, version_folder,
+                        source_run_id, source_op_id, source_timestamp_ms,
+                        source_rel_path, dest_rel_path, status,
+                        overwritten, preserved_existing_path, bytes_written,
+                        verified_hash_alg, verified_hash_value,
+                        journal_run_id, started_at_ms, finished_at_ms, error_summary
+                 FROM version_restores
+                 WHERE restore_id = ?1",
+                [restore_id],
+                decode_version_restore_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lists persisted `version_restores` records for `job_id` ordered newest-first
+    /// (`started_at_ms DESC, finished_at_ms DESC, restore_id DESC`), filtered by optional
+    /// `side`, `path` (matching `source_rel_path` or `dest_rel_path` equal to or strictly
+    /// descending from `path`), `status`, and `limit` (`>= 1`).
+    pub fn list_version_restores(
+        &self,
+        job_id: &str,
+        filter: &VersionRestoreFilter,
+    ) -> Result<Vec<VersionRestoreRecord>, StateError> {
+        if let Some(limit) = filter.limit
+            && limit == 0
+        {
+            return Err(StateError::InvalidArgument(
+                "version restore filter limit must be >= 1".to_owned(),
+            ));
+        }
+
+        let side_param: Option<&str> = filter.side.map(side_to_str);
+        let status_param: Option<&str> = filter.status.map(RestoreStatus::as_str);
+        let path_exact: Option<&str> = filter.path.as_ref().map(RelPath::as_str);
+        let path_prefix: Option<String> = filter.path.as_ref().map(|p| format!("{}/", p.as_str()));
+        let limit_i64: Option<i64> = filter.limit.map(|n| usize_to_i64("limit", n)).transpose()?;
+
+        let mut records = Vec::new();
+        if let Some(limit_val) = limit_i64 {
+            let mut stmt = self.conn.prepare(
+                "SELECT restore_id, job_id, side, version_folder,
+                        source_run_id, source_op_id, source_timestamp_ms,
+                        source_rel_path, dest_rel_path, status,
+                        overwritten, preserved_existing_path, bytes_written,
+                        verified_hash_alg, verified_hash_value,
+                        journal_run_id, started_at_ms, finished_at_ms, error_summary
+                 FROM version_restores
+                 WHERE job_id = ?1
+                   AND (?2 IS NULL OR side = ?2)
+                   AND (?3 IS NULL OR status = ?3)
+                   AND (
+                       ?4 IS NULL
+                       OR source_rel_path = ?4
+                       OR substr(source_rel_path, 1, length(?5)) = ?5
+                       OR dest_rel_path = ?4
+                       OR substr(dest_rel_path, 1, length(?5)) = ?5
+                   )
+                 ORDER BY started_at_ms DESC, finished_at_ms DESC, restore_id DESC
+                 LIMIT ?6",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    job_id,
+                    side_param,
+                    status_param,
+                    path_exact,
+                    path_prefix.as_deref(),
+                    limit_val,
+                ],
+                decode_version_restore_row,
+            )?;
+            for row in rows {
+                records.push(row??);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT restore_id, job_id, side, version_folder,
+                        source_run_id, source_op_id, source_timestamp_ms,
+                        source_rel_path, dest_rel_path, status,
+                        overwritten, preserved_existing_path, bytes_written,
+                        verified_hash_alg, verified_hash_value,
+                        journal_run_id, started_at_ms, finished_at_ms, error_summary
+                 FROM version_restores
+                 WHERE job_id = ?1
+                   AND (?2 IS NULL OR side = ?2)
+                   AND (?3 IS NULL OR status = ?3)
+                   AND (
+                       ?4 IS NULL
+                       OR source_rel_path = ?4
+                       OR substr(source_rel_path, 1, length(?5)) = ?5
+                       OR dest_rel_path = ?4
+                       OR substr(dest_rel_path, 1, length(?5)) = ?5
+                   )
+                 ORDER BY started_at_ms DESC, finished_at_ms DESC, restore_id DESC",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    job_id,
+                    side_param,
+                    status_param,
+                    path_exact,
+                    path_prefix.as_deref(),
+                ],
+                decode_version_restore_row,
+            )?;
+            for row in rows {
+                records.push(row??);
+            }
+        }
+        Ok(records)
+    }
+
+    /// Returns the total number of persisted `version_restores` rows for `job_id`.
+    pub fn count_version_restores(&self, job_id: &str) -> Result<usize, StateError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM version_restores WHERE job_id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )?;
+        i64_to_usize("version_restores.count", count)
+    }
+
+    // -------------------------------------------------------------------------
     // Retention & Maintenance Pruning
     // -------------------------------------------------------------------------
 
     /// Prunes historical terminal `sync_runs` (cascading their `transfer_journal` and
-    /// `run_audit_events` rows) exceeding `policy.retention_days` or `policy.max_runs`.
+    /// `run_audit_events` rows) and historical `version_restores` rows exceeding
+    /// `policy.retention_days` or `policy.max_runs`.
     ///
     /// **Safety Guarantee (`docs/SPEC.md` §13):** NEVER prunes active runs (`planned`,
-    /// `reconciling`, `running`) or ANY run that still contains a `pending`, `in_progress`,
-    /// `reconcile_required`, or `resumable` `transfer_journal` row.
+    /// `reconciling`, `running`), ANY run that still contains a `pending`, `in_progress`,
+    /// `reconcile_required`, or `resumable` `transfer_journal` row, or ANY `version_restores`
+    /// row whose `journal_run_id` still has a non-terminal `transfer_journal` row.
     pub fn prune_history(
         &mut self,
         lease: &JobLease,
@@ -2115,8 +2350,35 @@ impl StateStore {
             params![lease.job_id, cutoff_ms, max_runs_i64],
         )?;
 
+        let restores_deleted = tx.execute(
+            "DELETE FROM version_restores
+             WHERE job_id = ?1
+               AND (
+                   journal_run_id IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM transfer_journal tj
+                       WHERE tj.run_id = version_restores.journal_run_id
+                         AND tj.status IN ('pending', 'in_progress', 'reconcile_required', 'resumable')
+                   )
+               )
+               AND (
+                   finished_at_ms < ?2
+                   OR restore_id NOT IN (
+                       SELECT vr2.restore_id
+                       FROM version_restores vr2
+                       WHERE vr2.job_id = ?1
+                       ORDER BY vr2.started_at_ms DESC, vr2.finished_at_ms DESC, vr2.restore_id DESC
+                       LIMIT ?3
+                   )
+               )",
+            params![lease.job_id, cutoff_ms, max_runs_i64],
+        )?;
+
         tx.commit()?;
-        Ok(PruneStats { runs_deleted })
+        Ok(PruneStats {
+            runs_deleted,
+            restores_deleted,
+        })
     }
 
     fn restrict_sidecars_if_file_backed(&self) -> Result<(), StateError> {
@@ -3016,6 +3278,137 @@ fn decode_audit_event_row(row: &Row<'_>) -> rusqlite::Result<Result<RunAuditEven
             outcome,
             detail_json,
             timestamp_ms,
+        })
+    })())
+}
+
+fn validate_new_version_restore(
+    lease: Option<&JobLease>,
+    record: &NewVersionRestore,
+) -> Result<(), StateError> {
+    validate_non_empty("restore_id", &record.restore_id)?;
+    validate_non_empty("job_id", &record.job_id)?;
+    validate_non_empty("version_folder", &record.version_folder)?;
+    validate_non_empty("source_run_id", &record.source_run_id)?;
+    validate_non_empty("source_op_id", &record.source_op_id)?;
+    if let Some(ref hash) = record.verified_hash {
+        hash.validate()?;
+    }
+    if let Some(ref journal_run_id) = record.journal_run_id {
+        validate_non_empty("journal_run_id", journal_run_id)?;
+    }
+    if let Some(active_lease) = lease
+        && record.job_id != active_lease.job_id
+    {
+        return Err(StateError::InvalidArgument(format!(
+            "version restore job_id `{}` does not match lease.job_id `{}`",
+            record.job_id, active_lease.job_id
+        )));
+    }
+    Ok(())
+}
+
+fn verify_restore_write_access_tx(
+    tx: &Transaction<'_>,
+    lease: Option<&JobLease>,
+    job_id: &str,
+    journal_run_id: Option<&str>,
+) -> Result<(), StateError> {
+    if let Some(active_lease) = lease {
+        verify_lease_tx(tx, active_lease)?;
+    } else {
+        ensure_job_not_locked_tx(tx, job_id)?;
+        let job_exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM jobs WHERE job_id = ?1", [job_id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if job_exists.is_none() {
+            return Err(StateError::JobNotFound(job_id.to_owned()));
+        }
+    }
+
+    if let Some(run_id) = journal_run_id {
+        let run_job_id: Option<String> = tx
+            .query_row(
+                "SELECT job_id FROM sync_runs WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match run_job_id {
+            None => return Err(StateError::RunNotFound(run_id.to_owned())),
+            Some(ref actual_job_id) if actual_job_id != job_id => {
+                return Err(StateError::InvalidArgument(format!(
+                    "journal_run_id `{run_id}` belongs to job `{actual_job_id}`, not `{job_id}`"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn decode_version_restore_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<VersionRestoreRecord, StateError>> {
+    let restore_id: String = row.get(0)?;
+    let job_id: String = row.get(1)?;
+    let side_str: String = row.get(2)?;
+    let version_folder: String = row.get(3)?;
+    let source_run_id: String = row.get(4)?;
+    let source_op_id: String = row.get(5)?;
+    let source_timestamp_ms: i64 = row.get(6)?;
+    let source_rel_path_raw: String = row.get(7)?;
+    let dest_rel_path_raw: String = row.get(8)?;
+    let status_str: String = row.get(9)?;
+    let overwritten_i64: i64 = row.get(10)?;
+    let preserved_existing_path_raw: Option<String> = row.get(11)?;
+    let bytes_written_i64: i64 = row.get(12)?;
+    let verified_hash_alg_raw: Option<String> = row.get(13)?;
+    let verified_hash_val_raw: Option<String> = row.get(14)?;
+    let journal_run_id: Option<String> = row.get(15)?;
+    let started_at_ms: i64 = row.get(16)?;
+    let finished_at_ms: i64 = row.get(17)?;
+    let error_summary: Option<String> = row.get(18)?;
+
+    Ok((|| -> Result<VersionRestoreRecord, StateError> {
+        let side = side_from_str(&side_str)?;
+        let source_rel_path = RelPath::new(source_rel_path_raw)?;
+        let dest_rel_path = RelPath::new(dest_rel_path_raw)?;
+        let status = RestoreStatus::from_db_str(&status_str)?;
+        let overwritten = match overwritten_i64 {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(StateError::CorruptData(format!(
+                    "invalid version_restores.overwritten value: {other}"
+                )));
+            }
+        };
+        let preserved_existing_path = preserved_existing_path_raw.map(RelPath::new).transpose()?;
+        let bytes_written = i64_to_u64("bytes_written", bytes_written_i64)?;
+        let verified_hash = decode_optional_hash(verified_hash_alg_raw, verified_hash_val_raw)?;
+
+        Ok(VersionRestoreRecord {
+            restore_id,
+            job_id,
+            side,
+            version_folder,
+            source_run_id,
+            source_op_id,
+            source_timestamp_ms,
+            source_rel_path,
+            dest_rel_path,
+            status,
+            overwritten,
+            preserved_existing_path,
+            bytes_written,
+            verified_hash,
+            journal_run_id,
+            started_at_ms,
+            finished_at_ms,
+            error_summary,
         })
     })())
 }

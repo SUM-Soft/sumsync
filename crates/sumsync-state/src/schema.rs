@@ -1,4 +1,4 @@
-//! SQLite connection pragma enforcement, `v1` schema DDL, downgrade guard,
+//! SQLite connection pragma enforcement, `v1`/`v2` schema DDL, downgrade guard,
 //! pre-migration online backup (`state.db.bak.v<N>`), and transactional migrations.
 
 use std::fs;
@@ -18,7 +18,7 @@ use crate::permissions::{
 static BACKUP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Current SQLite schema version supported by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite busy timeout enforced on every connection (milliseconds).
 pub const BUSY_TIMEOUT_MS: i64 = 5_000;
@@ -194,11 +194,49 @@ CREATE TABLE run_audit_events (
 );
 ";
 
+/// Normative SQLite `v1 -> v2` migration (`docs/specs/state.md` §7.2): adds the
+/// `version_restores` audit history table and newest-first job index.
+pub(crate) const SCHEMA_V2_SQL: &str = r"
+CREATE TABLE version_restores (
+    restore_id              TEXT PRIMARY KEY,
+    job_id                  TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    side                    TEXT NOT NULL CHECK (side IN ('left', 'right')),
+    version_folder          TEXT NOT NULL,
+    source_run_id           TEXT NOT NULL,
+    source_op_id            TEXT NOT NULL,
+    source_timestamp_ms     INTEGER NOT NULL,
+    source_rel_path         TEXT NOT NULL,
+    dest_rel_path           TEXT NOT NULL,
+    status                  TEXT NOT NULL CHECK (status IN ('completed', 'aborted', 'failed')),
+    overwritten             INTEGER NOT NULL CHECK (overwritten IN (0, 1)),
+    preserved_existing_path TEXT,
+    bytes_written           INTEGER NOT NULL DEFAULT 0 CHECK (bytes_written >= 0),
+    verified_hash_alg       TEXT CHECK (verified_hash_alg IS NULL OR verified_hash_alg IN ('blake3', 'quick_xor', 'sha256')),
+    verified_hash_value     TEXT,
+    journal_run_id          TEXT REFERENCES sync_runs(run_id) ON DELETE SET NULL,
+    started_at_ms           INTEGER NOT NULL,
+    finished_at_ms          INTEGER NOT NULL,
+    error_summary           TEXT,
+    CHECK ((verified_hash_alg IS NULL) = (verified_hash_value IS NULL))
+);
+CREATE INDEX idx_version_restores_job_recent
+    ON version_restores(job_id, started_at_ms DESC, finished_at_ms DESC, restore_id DESC);
+CREATE INDEX idx_version_restores_journal_run
+    ON version_restores(journal_run_id)
+    WHERE journal_run_id IS NOT NULL;
+";
+
 /// Built-in forward-only migration sequence.
-pub(crate) const BUILTIN_MIGRATIONS: &[Migration] = &[Migration {
-    target_version: 1,
-    sql: SCHEMA_V1_SQL,
-}];
+pub(crate) const BUILTIN_MIGRATIONS: &[Migration] = &[
+    Migration {
+        target_version: 1,
+        sql: SCHEMA_V1_SQL,
+    },
+    Migration {
+        target_version: 2,
+        sql: SCHEMA_V2_SQL,
+    },
+];
 
 /// Configures mandatory durability, WAL, foreign-key, and busy-timeout pragmas on every connection.
 pub(crate) fn configure_connection(

@@ -12,7 +12,9 @@ use sumsync_model::{
 
 use crate::error::StateError;
 use crate::permissions::append_suffix;
-use crate::schema::{BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, Migration, SCHEMA_V1_SQL};
+use crate::schema::{
+    BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, Migration, SCHEMA_V1_SQL, SCHEMA_V2_SQL,
+};
 use crate::store::StateStore;
 use crate::types::{
     DEFAULT_LEASE_TTL_MS, IncompleteGroupJournalTransition, NewJob, NewJournalEntry, RunStatus,
@@ -64,10 +66,13 @@ fn file_backed_open_enforces_all_durability_pragmas() {
 
     assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
     let migrations = store.list_schema_migrations().unwrap();
-    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations.len(), 2);
     assert_eq!(migrations[0].version, 1);
     assert_eq!(migrations[0].app_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(migrations[0].applied_at_ms, 1_700_000_000_000);
+    assert_eq!(migrations[1].version, 2);
+    assert_eq!(migrations[1].app_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(migrations[1].applied_at_ms, 1_700_000_000_000);
 
     // Directly assert all four mandatory pragmas on the live StateStore connection.
     let live_journal: String = store
@@ -137,25 +142,42 @@ fn forward_migration_creates_online_backup_and_upgrades_atomically() {
     let dir = TempDir::new("migrate-v2");
     let db_path = dir.db_path();
 
-    // Initialize v1 DB and insert a job to prove backup preserves live data.
+    let v1_only = [Migration {
+        target_version: 1,
+        sql: SCHEMA_V1_SQL,
+    }];
+
+    // Initialize a real v1 DB and populate existing tables to prove v1 -> v2 migration + backup
+    // preserve all live data.
     {
-        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v1");
+        let mut store =
+            StateStore::open_with_migrations(Some(&db_path), &v1_only, 1_000).expect("open v1");
+        assert_eq!(store.schema_version().unwrap(), 1);
         store.create_job(&sample_job("job-1", "Docs")).unwrap();
+        let lease = store
+            .acquire_lease("job-1", "host:1:v1", DEFAULT_LEASE_TTL_MS, 1_000)
+            .unwrap();
+        store
+            .start_sync_run(&lease, "run-v1", RunStatus::Running, 1_000)
+            .unwrap();
+        store
+            .update_sync_run(
+                &lease,
+                "run-v1",
+                RunStatus::Completed,
+                crate::types::SyncRunCounters {
+                    files_copied: 2,
+                    ..Default::default()
+                },
+                Some(1_500),
+                None,
+            )
+            .unwrap();
+        store.release_lease(&lease).unwrap();
     }
 
-    let v1_and_v2 = [
-        Migration {
-            target_version: 1,
-            sql: SCHEMA_V1_SQL,
-        },
-        Migration {
-            target_version: 2,
-            sql: "ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT '';",
-        },
-    ];
-
-    let upgraded = StateStore::open_with_migrations(Some(&db_path), &v1_and_v2, 2_000)
-        .expect("upgrade v1 -> v2");
+    // Upgrade via built-in `StateStore::open_at_time` (v1 -> v2).
+    let upgraded = StateStore::open_at_time(&db_path, 2_000).expect("upgrade v1 -> v2");
     assert_eq!(upgraded.schema_version().unwrap(), 2);
     let migrations = upgraded.list_schema_migrations().unwrap();
     assert_eq!(migrations.len(), 2);
@@ -163,6 +185,16 @@ fn forward_migration_creates_online_backup_and_upgrades_atomically() {
     assert_eq!(migrations[1].version, 2);
     assert_eq!(migrations[1].applied_at_ms, 2_000);
     assert!(upgraded.get_job("job-1").unwrap().is_some());
+    assert_eq!(
+        upgraded
+            .get_sync_run("run-v1")
+            .unwrap()
+            .expect("v1 sync_run preserved")
+            .counters
+            .files_copied,
+        2
+    );
+    assert_eq!(upgraded.count_version_restores("job-1").unwrap(), 0);
 
     // Pre-migration online backup `state.db.bak.v1` must exist and hold valid v1 schema + data.
     let backup_path = append_suffix(&db_path, ".bak.v1");
@@ -170,13 +202,25 @@ fn forward_migration_creates_online_backup_and_upgrades_atomically() {
         backup_path.exists(),
         "expected online backup at {backup_path:?}"
     );
-    let backup_store = StateStore::open(&backup_path).expect("open v1 backup cleanly");
+    let backup_store = StateStore::open_with_migrations(Some(&backup_path), &v1_only, 2_000)
+        .expect("open v1 backup cleanly with v1 reader");
     assert_eq!(backup_store.schema_version().unwrap(), 1);
     let backed_up_job = backup_store
         .get_job("job-1")
         .unwrap()
         .expect("job-1 present in backup");
     assert_eq!(backed_up_job.name, "Docs");
+
+    // Downgrade guard: a v1-only binary MUST refuse to open the upgraded v2 DB.
+    let downgrade_err = StateStore::open_with_migrations(Some(&db_path), &v1_only, 2_500)
+        .expect_err("v1 reader must reject upgraded v2 DB");
+    assert!(matches!(
+        downgrade_err,
+        StateError::NewerSchemaVersion {
+            found: 2,
+            supported: 1
+        }
+    ));
 
     #[cfg(unix)]
     {
@@ -197,38 +241,42 @@ fn failed_forward_migration_rolls_back_and_preserves_online_backup() {
     let db_path = dir.db_path();
 
     {
-        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v1");
+        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v2");
         store.create_job(&sample_job("job-1", "Docs")).unwrap();
     }
 
-    let broken_v2 = [
+    let broken_v3 = [
         Migration {
             target_version: 1,
             sql: SCHEMA_V1_SQL,
         },
         Migration {
             target_version: 2,
+            sql: SCHEMA_V2_SQL,
+        },
+        Migration {
+            target_version: 3,
             sql: "CREATE TABLE partial_table (id INTEGER PRIMARY KEY); THIS IS INVALID SQL;",
         },
     ];
 
-    let err = StateStore::open_with_migrations(Some(&db_path), &broken_v2, 2_000)
+    let err = StateStore::open_with_migrations(Some(&db_path), &broken_v3, 2_000)
         .expect_err("broken migration must fail");
     assert!(matches!(
         err,
         StateError::MigrationFailed {
-            target_version: 2,
+            target_version: 3,
             ..
         }
     ));
 
-    // Backup exists and live DB rolled back cleanly to v1 with no partial table.
-    let backup_path = append_suffix(&db_path, ".bak.v1");
+    // Backup exists and live DB rolled back cleanly to v2 with no partial table.
+    let backup_path = append_suffix(&db_path, ".bak.v2");
     assert!(backup_path.exists());
 
-    let reopened = StateStore::open(&db_path).expect("live DB still opens at v1");
-    assert_eq!(reopened.schema_version().unwrap(), 1);
-    assert_eq!(reopened.list_schema_migrations().unwrap().len(), 1);
+    let reopened = StateStore::open(&db_path).expect("live DB still opens at v2");
+    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.list_schema_migrations().unwrap().len(), 2);
     assert!(reopened.get_job("job-1").unwrap().is_some());
 
     let raw = Connection::open(&db_path).unwrap();
@@ -438,9 +486,14 @@ fn concurrent_open_initializes_and_migrates_without_race_or_backup_collision() {
         let p = db_path.clone();
         let b = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
+            let v1_only = [Migration {
+                target_version: 1,
+                sql: SCHEMA_V1_SQL,
+            }];
             b.wait();
-            let store = StateStore::open_at_time(&p, 1_000).expect("concurrent v0->v1 open");
-            assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+            let store = StateStore::open_with_migrations(Some(&p), &v1_only, 1_000)
+                .expect("concurrent v0->v1 open");
+            assert_eq!(store.schema_version().unwrap(), 1);
         }));
     }
     for h in handles {
@@ -449,7 +502,11 @@ fn concurrent_open_initializes_and_migrates_without_race_or_backup_collision() {
 
     // Insert a v1 job before testing concurrent v1 -> v2 upgrade.
     {
-        let mut store = StateStore::open_at_time(&db_path, 1_000).unwrap();
+        let v1_only = [Migration {
+            target_version: 1,
+            sql: SCHEMA_V1_SQL,
+        }];
+        let mut store = StateStore::open_with_migrations(Some(&db_path), &v1_only, 1_000).unwrap();
         store.create_job(&sample_job("job-1", "Shared")).unwrap();
     }
 
@@ -460,19 +517,8 @@ fn concurrent_open_initializes_and_migrates_without_race_or_backup_collision() {
         let p = db_path.clone();
         let b = Arc::clone(&barrier2);
         handles2.push(thread::spawn(move || {
-            let v1_and_v2 = [
-                Migration {
-                    target_version: 1,
-                    sql: SCHEMA_V1_SQL,
-                },
-                Migration {
-                    target_version: 2,
-                    sql: "ALTER TABLE jobs ADD COLUMN note TEXT NOT NULL DEFAULT '';",
-                },
-            ];
             b.wait();
-            let store = StateStore::open_with_migrations(Some(&p), &v1_and_v2, 2_000)
-                .expect("concurrent v1->v2 migration");
+            let store = StateStore::open_at_time(&p, 2_000).expect("concurrent v1->v2 migration");
             assert_eq!(store.schema_version().unwrap(), 2);
             assert!(store.get_job("job-1").unwrap().is_some());
         }));
@@ -484,7 +530,12 @@ fn concurrent_open_initializes_and_migrates_without_race_or_backup_collision() {
     // Backup `state.db.bak.v1` must exist, be intact at v1, and leave zero stray `.tmp.*` files.
     let backup_path = append_suffix(&db_path, ".bak.v1");
     assert!(backup_path.exists());
-    let backup_store = StateStore::open(&backup_path).expect("open v1 backup");
+    let v1_only = [Migration {
+        target_version: 1,
+        sql: SCHEMA_V1_SQL,
+    }];
+    let backup_store = StateStore::open_with_migrations(Some(&backup_path), &v1_only, 2_000)
+        .expect("open v1 backup");
     assert_eq!(backup_store.schema_version().unwrap(), 1);
     assert!(backup_store.get_job("job-1").unwrap().is_some());
 
@@ -597,7 +648,12 @@ fn multi_step_migration_backs_up_existing_db_and_fresh_db_creates_no_spurious_ba
     let upgrade_dir = TempDir::new("upgrade-v1-v3");
     let upgrade_path = upgrade_dir.db_path();
     {
-        let mut v1 = StateStore::open_at_time(&upgrade_path, 1_000).unwrap();
+        let v1_only = [Migration {
+            target_version: 1,
+            sql: SCHEMA_V1_SQL,
+        }];
+        let mut v1 =
+            StateStore::open_with_migrations(Some(&upgrade_path), &v1_only, 1_000).unwrap();
         v1.create_job(&sample_job("job-1", "Vault")).unwrap();
     }
 
@@ -713,24 +769,17 @@ fn windows_migration_backup_strips_inherited_broad_aces() {
     run_icacls(&[broad_str, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
 
     let db_path = broad_dir.join("state.db");
+    let v1_only = [Migration {
+        target_version: 1,
+        sql: SCHEMA_V1_SQL,
+    }];
     {
-        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v1");
+        let mut store =
+            StateStore::open_with_migrations(Some(&db_path), &v1_only, 1_000).expect("open v1");
         store.create_job(&sample_job("job-1", "Docs")).unwrap();
     }
 
-    let v1_and_v2 = [
-        Migration {
-            target_version: 1,
-            sql: SCHEMA_V1_SQL,
-        },
-        Migration {
-            target_version: 2,
-            sql: "ALTER TABLE jobs ADD COLUMN notes TEXT NOT NULL DEFAULT '';",
-        },
-    ];
-
-    let _upgraded = StateStore::open_with_migrations(Some(&db_path), &v1_and_v2, 2_000)
-        .expect("upgrade v1 -> v2");
+    let _upgraded = StateStore::open_at_time(&db_path, 2_000).expect("upgrade v1 -> v2");
     let backup_path = append_suffix(&db_path, ".bak.v1");
     assert!(
         backup_path.exists(),
@@ -1021,4 +1070,99 @@ fn finalize_incomplete_group_reconciliation_commits_atomically_and_rolls_back_on
         .finalize_incomplete_group_reconciliation(&stale_lease, &[], &[], now_ms + 400)
         .unwrap_err();
     assert!(matches!(lease_err, StateError::LeaseLost { .. }));
+}
+
+#[test]
+fn sqlite_check_constraints_enforce_version_restores_invariants() {
+    let dir = TempDir::new("check-version-restores");
+    let db_path = dir.db_path();
+
+    {
+        let mut store = StateStore::open(&db_path).unwrap();
+        store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    }
+
+    let raw = Connection::open(&db_path).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+    // Invalid status rejected.
+    assert!(
+        raw.execute(
+            "INSERT INTO version_restores (
+                restore_id, job_id, side, version_folder,
+                source_run_id, source_op_id, source_timestamp_ms,
+                source_rel_path, dest_rel_path, status,
+                overwritten, bytes_written, started_at_ms, finished_at_ms
+             ) VALUES ('r-bad-status', 'job-1', 'left', '.sumsync-versions',
+                       'run-1', 'op-1', 1000, 'a.txt', 'a.txt', 'running',
+                       0, 0, 1000, 1001)",
+            [],
+        )
+        .is_err()
+    );
+
+    // Invalid side rejected.
+    assert!(
+        raw.execute(
+            "INSERT INTO version_restores (
+                restore_id, job_id, side, version_folder,
+                source_run_id, source_op_id, source_timestamp_ms,
+                source_rel_path, dest_rel_path, status,
+                overwritten, bytes_written, started_at_ms, finished_at_ms
+             ) VALUES ('r-bad-side', 'job-1', 'center', '.sumsync-versions',
+                       'run-1', 'op-1', 1000, 'a.txt', 'a.txt', 'completed',
+                       0, 0, 1000, 1001)",
+            [],
+        )
+        .is_err()
+    );
+
+    // Partial verified_hash (alg without value) rejected.
+    assert!(
+        raw.execute(
+            "INSERT INTO version_restores (
+                restore_id, job_id, side, version_folder,
+                source_run_id, source_op_id, source_timestamp_ms,
+                source_rel_path, dest_rel_path, status,
+                overwritten, bytes_written, verified_hash_alg, verified_hash_value,
+                started_at_ms, finished_at_ms
+             ) VALUES ('r-bad-hash', 'job-1', 'left', '.sumsync-versions',
+                       'run-1', 'op-1', 1000, 'a.txt', 'a.txt', 'completed',
+                       0, 10, 'blake3', NULL, 1000, 1001)",
+            [],
+        )
+        .is_err()
+    );
+
+    // Negative bytes_written rejected.
+    assert!(
+        raw.execute(
+            "INSERT INTO version_restores (
+                restore_id, job_id, side, version_folder,
+                source_run_id, source_op_id, source_timestamp_ms,
+                source_rel_path, dest_rel_path, status,
+                overwritten, bytes_written, started_at_ms, finished_at_ms
+             ) VALUES ('r-bad-bytes', 'job-1', 'left', '.sumsync-versions',
+                       'run-1', 'op-1', 1000, 'a.txt', 'a.txt', 'completed',
+                       0, -1, 1000, 1001)",
+            [],
+        )
+        .is_err()
+    );
+
+    // Invalid overwritten flag rejected.
+    assert!(
+        raw.execute(
+            "INSERT INTO version_restores (
+                restore_id, job_id, side, version_folder,
+                source_run_id, source_op_id, source_timestamp_ms,
+                source_rel_path, dest_rel_path, status,
+                overwritten, bytes_written, started_at_ms, finished_at_ms
+             ) VALUES ('r-bad-ow', 'job-1', 'left', '.sumsync-versions',
+                       'run-1', 'op-1', 1000, 'a.txt', 'a.txt', 'completed',
+                       2, 0, 1000, 1001)",
+            [],
+        )
+        .is_err()
+    );
 }

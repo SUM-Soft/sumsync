@@ -3277,3 +3277,318 @@ fn cli_max_delete_percent_and_empty_root_safety_gates() {
     assert!(env.right.join("f6.txt").exists());
     assert!(env.right.join("f19.txt").exists());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_versions_history_restore_id_detail_filters_offline_and_job_delete_e2e() {
+    let env = CliTestEnv::new("versions-history");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+
+    // Create two jobs (main + sibling for RestoreJobMismatch verification).
+    let create_main = env.run(&[
+        "job",
+        "create",
+        "Hist-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &left_uri,
+        "--right",
+        &right_uri,
+        "--versioning",
+        "trash:30d",
+    ]);
+    assert!(
+        create_main.status.success(),
+        "job create Hist-Job failed: {}",
+        String::from_utf8_lossy(&create_main.stderr)
+    );
+    let create_other = env.run(&[
+        "job",
+        "create",
+        "Other-Job",
+        "--mode",
+        "two-way",
+        "--left",
+        &left_uri,
+        "--right",
+        &right_uri,
+    ]);
+    assert!(create_other.status.success());
+
+    // 1. Empty state: both human-readable and `--json` work cleanly and create zero lock files.
+    let empty_human = env.run(&["versions", "history", "Hist-Job"]);
+    assert!(empty_human.status.success());
+    let empty_stdout = String::from_utf8_lossy(&empty_human.stdout);
+    assert!(empty_stdout.contains("No version restore history found"));
+    assert!(!env.root.join("state").join("locks").exists());
+
+    let empty_json_out = env.run(&["versions", "history", "Hist-Job", "--json"]);
+    assert!(empty_json_out.status.success());
+    let empty_json: Value = serde_json::from_slice(&empty_json_out.stdout).unwrap();
+    assert_eq!(empty_json["job_name"], "Hist-Job");
+    assert_eq!(empty_json["restores"].as_array().unwrap().len(), 0);
+    assert!(empty_json["side_filter"].is_null());
+    assert!(empty_json["path_filter"].is_null());
+    assert!(empty_json["status_filter"].is_null());
+    assert!(empty_json["limit"].is_null());
+    assert!(empty_json["restore_id_filter"].is_null());
+
+    // 2. Sync v1 -> overwrite v2 -> sync so snapshots exist under `.sumsync-versions`.
+    write_file(&env.left, "docs/report.txt", b"report-v1");
+    write_file(&env.left, "notes/memo.txt", b"memo-v1");
+    assert!(env.run(&["sync", "Hist-Job"]).status.success());
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write_file(&env.left, "docs/report.txt", b"report-v2-longer");
+    write_file(&env.right, "notes/memo.txt", b"memo-v2-from-right");
+    assert!(env.run(&["sync", "Hist-Job"]).status.success());
+
+    // 3. `versions restore --json` returns `restore_id`, and human-readable prints `restore_id:`.
+    let r1_out = env.run(&[
+        "versions",
+        "restore",
+        "Hist-Job",
+        "docs/report.txt",
+        "--side",
+        "right",
+        "--to",
+        "restored/report-copy.txt",
+        "--json",
+    ]);
+    assert!(
+        r1_out.status.success(),
+        "versions restore --to failed: {}",
+        String::from_utf8_lossy(&r1_out.stderr)
+    );
+    let r1_json: Value = serde_json::from_slice(&r1_out.stdout).unwrap();
+    let r1_id = r1_json["restore_id"].as_str().unwrap().to_owned();
+    assert_ne!(r1_id, "");
+
+    let r2_human = env.run(&[
+        "versions",
+        "restore",
+        "Hist-Job",
+        "docs/report.txt",
+        "--side",
+        "right",
+        "--overwrite",
+    ]);
+    assert!(
+        r2_human.status.success(),
+        "versions restore --overwrite failed: {}",
+        String::from_utf8_lossy(&r2_human.stderr)
+    );
+    let r2_human_str = String::from_utf8_lossy(&r2_human.stdout);
+    assert!(
+        r2_human_str.contains("restore_id:"),
+        "expected restore_id in human output:\n{r2_human_str}"
+    );
+
+    let r3_out = env.run(&[
+        "versions",
+        "restore",
+        "Hist-Job",
+        "notes/memo.txt",
+        "--side",
+        "left",
+        "--overwrite",
+        "--json",
+    ]);
+    assert!(
+        r3_out.status.success(),
+        "versions restore left failed: {}",
+        String::from_utf8_lossy(&r3_out.stderr)
+    );
+    let r3_json: Value = serde_json::from_slice(&r3_out.stdout).unwrap();
+    let r3_id = r3_json["restore_id"].as_str().unwrap().to_owned();
+
+    // 4. Pre-execution refusal (DestinationExists without --overwrite) adds ZERO history rows.
+    let refused = env.run(&[
+        "versions",
+        "restore",
+        "Hist-Job",
+        "docs/report.txt",
+        "--side",
+        "right",
+    ]);
+    assert!(!refused.status.success());
+
+    // 5. Offline guarantee: delete BOTH local endpoint roots completely — `versions history`
+    //    MUST still succeed strictly read-only from SQLite!
+    fs::remove_dir_all(&env.left).unwrap();
+    fs::remove_dir_all(&env.right).unwrap();
+
+    let hist_table = env.run(&["versions", "history", "Hist-Job"]);
+    assert!(
+        hist_table.status.success(),
+        "offline versions history failed: {}",
+        String::from_utf8_lossy(&hist_table.stderr)
+    );
+    let table_str = String::from_utf8_lossy(&hist_table.stdout);
+    assert!(table_str.contains("3 restore(s)"));
+    assert!(table_str.contains(&r1_id));
+    assert!(table_str.contains(&r3_id));
+    assert!(table_str.contains("docs/report.txt -> restored/report-copy.txt"));
+
+    // 6. Filters: `--side`, `--path` (source or dest), `--status`, `--limit`.
+    let filt_side = env.run(&[
+        "versions", "history", "Hist-Job", "--side", "left", "--json",
+    ]);
+    assert!(filt_side.status.success());
+    let filt_side_json: Value = serde_json::from_slice(&filt_side.stdout).unwrap();
+    assert_eq!(filt_side_json["side_filter"], "left");
+    assert_eq!(filt_side_json["restores"].as_array().unwrap().len(), 1);
+    assert_eq!(filt_side_json["restores"][0]["restore_id"], r3_id);
+
+    // Filter by `--path restored` matches `dest_rel_path = restored/report-copy.txt`!
+    let filt_path = env.run(&[
+        "versions", "history", "Hist-Job", "--path", "restored", "--json",
+    ]);
+    assert!(filt_path.status.success());
+    let filt_path_json: Value = serde_json::from_slice(&filt_path.stdout).unwrap();
+    assert_eq!(filt_path_json["path_filter"], "restored");
+    assert_eq!(filt_path_json["restores"].as_array().unwrap().len(), 1);
+    assert_eq!(filt_path_json["restores"][0]["restore_id"], r1_id);
+
+    let filt_status_limit = env.run(&[
+        "versions",
+        "history",
+        "Hist-Job",
+        "--status",
+        "completed",
+        "--limit",
+        "2",
+        "--json",
+    ]);
+    assert!(filt_status_limit.status.success());
+    let fsl_json: Value = serde_json::from_slice(&filt_status_limit.stdout).unwrap();
+    assert_eq!(fsl_json["status_filter"], "completed");
+    assert_eq!(fsl_json["limit"], 2);
+    assert_eq!(fsl_json["restores"].as_array().unwrap().len(), 2);
+
+    // 7. Single-record `--restore-id` full vertical key-value detail view + `--json`.
+    let detail_human = env.run(&["versions", "history", "Hist-Job", "--restore-id", &r3_id]);
+    assert!(
+        detail_human.status.success(),
+        "versions history --restore-id failed: {}",
+        String::from_utf8_lossy(&detail_human.stderr)
+    );
+    let detail_str = String::from_utf8_lossy(&detail_human.stdout);
+    for expected_label in [
+        "Restore ID:",
+        "Job:",
+        "Status:",
+        "Side:",
+        "Version folder:",
+        "Source path:",
+        "Source run ID:",
+        "Source op ID:",
+        "Source timestamp (ms):",
+        "Destination path:",
+        "Overwritten:",
+        "Preserved existing path:",
+        "Bytes written:",
+        "Verified hash:",
+        "Journal run ID:",
+        "Started (ms):",
+        "Finished (ms):",
+        "Error summary:",
+    ] {
+        assert!(
+            detail_str.contains(expected_label),
+            "missing '{expected_label}' in detail view:\n{detail_str}"
+        );
+    }
+    assert!(detail_str.contains(&r3_id));
+    assert!(detail_str.contains("blake3:"));
+
+    let detail_json_out = env.run(&[
+        "versions",
+        "history",
+        "Hist-Job",
+        "--restore-id",
+        &r3_id,
+        "--json",
+    ]);
+    assert!(detail_json_out.status.success());
+    let detail_json: Value = serde_json::from_slice(&detail_json_out.stdout).unwrap();
+    assert_eq!(detail_json["restore_id_filter"], r3_id);
+    assert_eq!(detail_json["restores"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_json["restores"][0]["restore_id"], r3_id);
+
+    // 8. Conflicting flags, `--limit 0`, `RestoreNotFound`, and `RestoreJobMismatch` fail closed.
+    for bad_args in [
+        vec![
+            "versions",
+            "history",
+            "Hist-Job",
+            "--restore-id",
+            &r3_id,
+            "--side",
+            "left",
+        ],
+        vec![
+            "versions",
+            "history",
+            "Hist-Job",
+            "--restore-id",
+            &r3_id,
+            "--path",
+            "docs",
+        ],
+        vec![
+            "versions",
+            "history",
+            "Hist-Job",
+            "--restore-id",
+            &r3_id,
+            "--status",
+            "completed",
+        ],
+        vec![
+            "versions",
+            "history",
+            "Hist-Job",
+            "--restore-id",
+            &r3_id,
+            "--limit",
+            "1",
+        ],
+        vec!["versions", "history", "Hist-Job", "--limit", "0"],
+    ] {
+        let out = env.run(&bad_args);
+        assert!(
+            !out.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+
+    let not_found = env.run(&[
+        "versions",
+        "history",
+        "Hist-Job",
+        "--restore-id",
+        "00000000-0000-0000-0000-000000000000",
+    ]);
+    assert!(!not_found.status.success());
+    assert!(
+        String::from_utf8_lossy(&not_found.stderr).contains("version restore record not found")
+    );
+
+    let mismatch = env.run(&["versions", "history", "Other-Job", "--restore-id", &r3_id]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not belong to job"));
+
+    // 9. `sumsync job delete --yes --json` reports `version_restores_removed == 3`.
+    let del_out = env.run(&["job", "delete", "Hist-Job", "--yes", "--json"]);
+    assert!(
+        del_out.status.success(),
+        "job delete failed: {}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+    let del_json: Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(del_json["deleted"], true);
+    assert_eq!(del_json["version_restores_removed"], 3);
+}

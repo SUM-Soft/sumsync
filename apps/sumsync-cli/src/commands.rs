@@ -30,11 +30,12 @@ use sumsync_remote::sftp::{
 use sumsync_remote::smb::{SmbEndpoint, SmbEndpointConfig};
 use sumsync_remote::webdav::{WebDavEndpoint, WebDavEndpointConfig};
 use sumsync_runner::{
-    ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
-    ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, UploadSessionCipher,
-    UploadSessionProtector, VaultError, list_endpoint_versions, list_job_conflicts,
-    list_job_versions, plan_job_with_endpoints, resolve_job, resolve_job_conflicts_with_endpoints,
-    restore_endpoint_version, restore_job_version, sync_job_with_endpoints,
+    ConflictSelection, EndpointConfig, EventEmitter, ListVersionRestoreHistoryOptions,
+    ListVersionsOptions, OsJobLock, ResolveConflictsOptions, RestoreVersionOptions, RunnerError,
+    SyncOptions, UploadSessionCipher, UploadSessionProtector, VaultError, list_endpoint_versions,
+    list_job_conflicts, list_job_versions, list_version_restore_history, plan_job_with_endpoints,
+    resolve_job, resolve_job_conflicts_with_endpoints, restore_endpoint_version,
+    restore_job_version, sync_job_with_endpoints,
 };
 use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore, is_lease_expired};
 use sumsync_storage::{SecretStore, StorageEndpoint, StorageError};
@@ -53,8 +54,8 @@ use crate::cli::{
     ConflictsResolveArgs, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
     JobUpdateArgs, PlanArgs, RemoteAddCommonArgs, RemoteAddProtocol, RemoteAddS3Args,
     RemoteAddSftpArgs, RemoteAddSmbArgs, RemoteAddWebDavArgs, RemoteCommand, RemoteListArgs,
-    RemoteRemoveArgs, RemoteShowArgs, RemoteTestArgs, SyncArgs, VersionsCommand, VersionsListArgs,
-    VersionsRestoreArgs, parse_versioning_spec,
+    RemoteRemoveArgs, RemoteShowArgs, RemoteTestArgs, SyncArgs, VersionsCommand,
+    VersionsHistoryArgs, VersionsListArgs, VersionsRestoreArgs, parse_versioning_spec,
 };
 use crate::format::{
     AuditJournalRow, AuditReport, AuthAccountStatus, AuthLoginReport, AuthLogoutReport,
@@ -64,8 +65,8 @@ use crate::format::{
     format_auth_status, format_conflict_list, format_conflict_resolve, format_execution_event,
     format_job_delete, format_job_list, format_job_show, format_plan_report, format_remote_add,
     format_remote_list, format_remote_remove, format_remote_show, format_remote_test,
-    format_sync_outcome, format_version_list, format_version_restore, remote_config_summary,
-    summarize_plan,
+    format_sync_outcome, format_version_list, format_version_restore,
+    format_version_restore_history, remote_config_summary, summarize_plan,
 };
 use crate::progress;
 use crate::remote_store::{
@@ -152,6 +153,7 @@ pub async fn dispatch(
             VersionsCommand::Restore(args) => {
                 cmd_versions_restore(state_db_path, args, cancel).await
             }
+            VersionsCommand::History(args) => cmd_versions_history(state_db_path, &args),
         },
         Command::Auth { action } => match action {
             AuthCommand::Login { provider } => match provider {
@@ -754,6 +756,7 @@ fn ensure_no_blocking_recovery(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_job_delete(
     state_db_path: &Path,
     args: &JobDeleteArgs,
@@ -805,6 +808,7 @@ async fn cmd_job_delete(
 
     let baseline_entries = store.count_baseline_entries(&job.job_id)?;
     let sync_runs = store.count_sync_runs(&job.job_id)?;
+    let version_restores = store.count_version_restores(&job.job_id)?;
 
     // Confirmation guard: require interactive TTY confirmation unless `--yes` is passed.
     if !args.yes {
@@ -823,17 +827,19 @@ async fn cmd_job_delete(
     }
 
     // Re-check recovery rows & metadata counts if we paused for interactive confirmation.
-    let (final_recovery, final_baseline_entries, final_sync_runs) = if args.yes {
-        (recovery, baseline_entries, sync_runs)
-    } else {
-        let current_recovery = inspect_recovery_journal(&store, &job.job_id)?;
-        ensure_no_blocking_recovery(&job.name, &job.job_id, current_recovery, args.force)?;
-        (
-            current_recovery,
-            store.count_baseline_entries(&job.job_id)?,
-            store.count_sync_runs(&job.job_id)?,
-        )
-    };
+    let (final_recovery, final_baseline_entries, final_sync_runs, final_version_restores) =
+        if args.yes {
+            (recovery, baseline_entries, sync_runs, version_restores)
+        } else {
+            let current_recovery = inspect_recovery_journal(&store, &job.job_id)?;
+            ensure_no_blocking_recovery(&job.name, &job.job_id, current_recovery, args.force)?;
+            (
+                current_recovery,
+                store.count_baseline_entries(&job.job_id)?,
+                store.count_sync_runs(&job.job_id)?,
+                store.count_version_restores(&job.job_id)?,
+            )
+        };
 
     if clear_stale_lease {
         let _ = store.clear_stale_lease(&job.job_id, current_unix_ms(), args.force)?;
@@ -871,6 +877,7 @@ async fn cmd_job_delete(
         endpoint_files_touched: false,
         baseline_entries_removed: final_baseline_entries,
         sync_runs_removed: final_sync_runs,
+        version_restores_removed: final_version_restores,
         discarded_recovery_entries: final_recovery.total(),
         forced: args.force,
         lock_file_removed,
@@ -1356,6 +1363,36 @@ async fn cmd_versions_restore(
         Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
     } else {
         Ok(format_version_restore(&outcome))
+    }
+}
+
+fn cmd_versions_history(
+    state_db_path: &Path,
+    args: &VersionsHistoryArgs,
+) -> Result<String, CliError> {
+    let path = args
+        .path
+        .as_deref()
+        .map(|raw| RelPath::new(raw).map_err(RunnerError::from))
+        .transpose()?;
+    let options = ListVersionRestoreHistoryOptions {
+        side: args.side.map(Into::into),
+        path,
+        status: args.status.map(Into::into),
+        limit: args.limit,
+        restore_id: args.restore_id.clone(),
+    };
+    options.validate()?;
+
+    // Strictly offline & read-only against SQLite: never acquires locks, opens endpoints,
+    // or touches OS keyrings / secret vaults.
+    let store = StateStore::open(state_db_path)?;
+    let outcome = list_version_restore_history(&store, &args.job, &options)?;
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
+    } else {
+        Ok(format_version_restore_history(&outcome))
     }
 }
 
