@@ -534,3 +534,87 @@ async fn real_samba_sharing_violation_returns_target_locked() {
         .await
         .expect("cleanup after unlock");
 }
+
+#[tokio::test]
+#[ignore = "requires live Samba SMB2/3 server via SUMSYNC_SAMBA_* env vars"]
+async fn real_samba_list_dir_and_list_root_dir() {
+    let Some(settings) = SambaSettings::from_env() else {
+        eprintln!("skipping real_samba_list_dir_and_list_root_dir: SUMSYNC_SAMBA_* env vars unset");
+        return;
+    };
+
+    let ep = build_live_endpoint(&settings, &settings.share, PROFILE).await;
+    ep.probe_root().await.expect("probe_root succeeds");
+
+    let prefix = format!("sumsync-smb-listdir-{}", std::process::id());
+    let box_dir = rel(&prefix);
+    let sub_dir = rel(&format!("{prefix}/sub"));
+    let nested_dir = rel(&format!("{prefix}/sub/nested"));
+    let sub_file = rel(&format!("{prefix}/sub/a.txt"));
+    let deep_file = rel(&format!("{prefix}/sub/nested/deep.txt"));
+    ep.create_dir_all(&nested_dir).await.unwrap();
+
+    for (p, body) in [
+        (&sub_file, b"alpha".as_slice()),
+        (&deep_file, b"deep".as_slice()),
+    ] {
+        ep.write_stream(
+            "smb-listdir",
+            p,
+            body.len() as u64,
+            1_700_000_000_000,
+            reader_of(body),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(body, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("seed SMB file");
+    }
+
+    assert!(
+        ep.list_dir(&rel(&format!("{prefix}/missing")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(ep.list_dir(&sub_file).await.unwrap().is_none());
+
+    let sub_entries = ep.list_dir(&sub_dir).await.unwrap().expect("sub exists");
+    let mut sub_summary: Vec<(String, sumsync_model::EntryKind)> = sub_entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_summary,
+        vec![
+            (
+                format!("{prefix}/sub/a.txt"),
+                sumsync_model::EntryKind::File
+            ),
+            (
+                format!("{prefix}/sub/nested"),
+                sumsync_model::EntryKind::Directory
+            ),
+        ]
+    );
+
+    let root_entries = ep.list_root_dir().await.unwrap();
+    assert!(
+        root_entries
+            .iter()
+            .any(|e| e.path == box_dir && e.kind == sumsync_model::EntryKind::Directory)
+    );
+
+    // Cleanup.
+    for p in [&deep_file, &nested_dir, &sub_file, &sub_dir, &box_dir] {
+        if let Some(entry) = ep.stat(p).await.unwrap() {
+            let _ = ep
+                .delete_entry_if_unchanged(p, &ExpectedEntryState::from_entry(&entry))
+                .await;
+        }
+    }
+}

@@ -1834,17 +1834,51 @@ impl StorageEndpoint for MemoryEndpoint {
         };
 
         let mut children = Vec::with_capacity(dir.children.len());
+        let mut seen_nfc: HashMap<RelPath, String> = HashMap::with_capacity(dir.children.len());
         for (raw_name, child) in &dir.children {
             let child_seg = RelPath::from_segments([raw_name.as_str()]).map_err(|err| {
-                StorageError::PreconditionFailed {
-                    path: path.clone(),
-                    reason: format!("invalid child name '{raw_name}' in '{path}': {err}"),
-                }
+                StorageError::Permanent(format!(
+                    "invalid child name '{raw_name}' in '{path}': {err}"
+                ))
             })?;
             let child_rel = path.join_path(&child_seg);
+            if let Some(prev) = seen_nfc.insert(child_rel.clone(), raw_name.clone()) {
+                return Err(StorageError::Permanent(format!(
+                    "NFC normalization collision at '{child_rel}' between '{prev}' and '{raw_name}'"
+                )));
+            }
             children.push(child.to_file_entry(child_rel, self.emit_file_ids));
         }
         Ok(Some(children))
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        let guard = self.lock_state()?;
+        if guard.faults.root_unavailable {
+            return Err(StorageError::RootUnavailable(format!(
+                "endpoint '{}' root is unavailable",
+                self.id
+            )));
+        }
+        if guard.faults.unmounted_root {
+            return Ok(Vec::new());
+        }
+
+        let mut children = Vec::with_capacity(guard.root.children.len());
+        let mut seen_nfc: HashMap<RelPath, String> =
+            HashMap::with_capacity(guard.root.children.len());
+        for (raw_name, child) in &guard.root.children {
+            let child_rel = RelPath::from_segments([raw_name.as_str()]).map_err(|err| {
+                StorageError::Permanent(format!("invalid root child name '{raw_name}': {err}"))
+            })?;
+            if let Some(prev) = seen_nfc.insert(child_rel.clone(), raw_name.clone()) {
+                return Err(StorageError::Permanent(format!(
+                    "NFC normalization collision at '{child_rel}' between '{prev}' and '{raw_name}'"
+                )));
+            }
+            children.push(child.to_file_entry(child_rel, self.emit_file_ids));
+        }
+        Ok(children)
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {

@@ -3762,3 +3762,207 @@ async fn interrupted_compute_hash_and_read_stream_release_handles_cleanly() {
         .await
         .expect("delete succeeds with no leaked handle");
 }
+
+// ============================================================================
+// StorageEndpoint::list_dir & list_root_dir contract tests (issue #187)
+// ============================================================================
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn local_endpoint_list_dir_and_list_root_dir_contract() {
+    let dir = TempDir::new("list_dir_contract");
+    fs::write(dir.path().join("top.txt"), b"hello").unwrap();
+    fs::create_dir_all(dir.path().join("sub/nested")).unwrap();
+    fs::write(dir.path().join("sub/a.txt"), b"alpha").unwrap();
+    fs::write(dir.path().join("sub/nested/deep.txt"), b"deep").unwrap();
+    fs::create_dir_all(dir.path().join("empty_dir")).unwrap();
+
+    let ep = LocalEndpoint::new("list-dir-test", dir.path()).unwrap();
+
+    // 1. Missing directory returns Ok(None).
+    assert!(ep.list_dir(&rel("does_not_exist")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("sub/missing")).await.unwrap().is_none());
+
+    // 2. Non-directory regular file returns Ok(None).
+    assert!(ep.list_dir(&rel("top.txt")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("sub/a.txt")).await.unwrap().is_none());
+
+    // 3. Non-recursive regular entries in `sub`: contains `sub/a.txt` and `sub/nested`, NOT `sub/nested/deep.txt`.
+    let sub_entries = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+    let mut sub_names: Vec<(String, EntryKind)> = sub_entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_names,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    // 4. Empty directory returns Ok(Some(vec![])).
+    let empty_entries = ep
+        .list_dir(&rel("empty_dir"))
+        .await
+        .unwrap()
+        .expect("empty_dir exists");
+    assert_eq!(empty_entries.len(), 0);
+
+    // 5. list_root_dir lists immediate root entries non-recursively.
+    let root_entries = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<(String, EntryKind)> = root_entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    root_names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        root_names,
+        vec![
+            ("empty_dir".to_owned(), EntryKind::Directory),
+            ("sub".to_owned(), EntryKind::Directory),
+            ("top.txt".to_owned(), EntryKind::File),
+        ]
+    );
+
+    // 6. NFC collision fail-closed (`StorageError::Permanent`) when host FS allows NFC+NFD siblings.
+    let nfc_dir = dir.path().join("nfc_box");
+    fs::create_dir_all(&nfc_dir).unwrap();
+    let composed_file = nfc_dir.join("Caf\u{00E9}.txt");
+    let decomposed_file = nfc_dir.join("Cafe\u{0301}.txt");
+    fs::write(&composed_file, b"nfc").unwrap();
+    let wrote_distinct_nfd = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&decomposed_file)
+    {
+        Ok(mut f) => {
+            use std::io::Write as _;
+            let _ = f.write_all(b"nfd");
+            true
+        }
+        Err(_) => false, // macOS APFS normalizes/collides at FS level
+    };
+    if wrote_distinct_nfd {
+        let err = ep
+            .list_dir(&rel("nfc_box"))
+            .await
+            .expect_err("NFC collision in list_dir must fail closed");
+        assert!(
+            matches!(err, StorageError::Permanent(_)),
+            "expected Permanent on NFC collision, got {err:?}"
+        );
+    }
+
+    // 7. Symlink handling: symlink child reported as EntryKind::Symlink without following;
+    //    calling list_dir on a symlink-to-directory returns Ok(None); symlink ancestor returns PermissionDenied.
+    let target_dir = dir.path().join("real_target");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.txt"), b"secret").unwrap();
+    let link_dir = dir.path().join("sub/link_dir");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&target_dir, &link_dir).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_dir(&target_dir, &link_dir).is_ok();
+    if link_created {
+        let sub_with_link = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+        let link_entry = sub_with_link
+            .iter()
+            .find(|e| e.path == rel("sub/link_dir"))
+            .expect("link_dir listed");
+        assert_eq!(link_entry.kind, EntryKind::Symlink);
+        assert!(
+            ep.list_dir(&rel("sub/link_dir")).await.unwrap().is_none(),
+            "list_dir on symlink-to-dir must return Ok(None) without following"
+        );
+        let anc_err = ep
+            .list_dir(&rel("sub/link_dir/nested"))
+            .await
+            .expect_err("symlink ancestor must fail closed with PermissionDenied");
+        assert!(matches!(anc_err, StorageError::PermissionDenied(_)));
+    }
+
+    // 8. PermissionDenied on unreadable directory (Unix non-root).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = dir.path().join("unreadable");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = ep
+                .list_dir(&rel("unreadable"))
+                .await
+                .expect_err("unreadable dir must return PermissionDenied");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(err, StorageError::PermissionDenied(_)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_endpoint_list_dir_and_list_root_dir_nfc_collision_and_semantics() {
+    use sumsync_storage::MemoryEndpoint;
+
+    let ep = MemoryEndpoint::linux_ext4("mem-list");
+    ep.seed_file(&rel("top.txt"), &b"top"[..], 1_700_000_000_000)
+        .unwrap();
+    ep.seed_file(&rel("sub/a.txt"), &b"a"[..], 1_700_000_000_000)
+        .unwrap();
+    ep.seed_file(&rel("sub/nested/b.txt"), &b"b"[..], 1_700_000_000_000)
+        .unwrap();
+    ep.seed_raw_symlink(&["sub", "lnk"], "a.txt", 1_700_000_000_000)
+        .unwrap();
+
+    assert!(ep.list_dir(&rel("missing")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("top.txt")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("sub/lnk")).await.unwrap().is_none());
+
+    let sub = ep.list_dir(&rel("sub")).await.unwrap().expect("sub");
+    let mut sub_names: Vec<(String, EntryKind)> = sub
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_names,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/lnk".to_owned(), EntryKind::Symlink),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    let root = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<String> = root.iter().map(|e| e.path.as_str().to_owned()).collect();
+    root_names.sort();
+    assert_eq!(root_names, vec!["sub".to_owned(), "top.txt".to_owned()]);
+
+    // Denied dir returns PermissionDenied.
+    ep.simulate_permission_denied_dir(rel("sub"));
+    assert!(matches!(
+        ep.list_dir(&rel("sub")).await.unwrap_err(),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // NFC collision inside a subdirectory fails closed with StorageError::Permanent.
+    let nfc_ep = MemoryEndpoint::linux_ext4("mem-nfc");
+    nfc_ep
+        .simulate_normalization_collision(Some(&rel("box")), "Caf\u{00E9}.txt", "Cafe\u{0301}.txt")
+        .unwrap();
+    assert!(matches!(
+        nfc_ep.list_dir(&rel("box")).await.unwrap_err(),
+        StorageError::Permanent(_)
+    ));
+
+    // NFC collision at root fails closed on list_root_dir with StorageError::Permanent.
+    let nfc_root = MemoryEndpoint::linux_ext4("mem-nfc-root");
+    nfc_root
+        .simulate_normalization_collision(None, "Caf\u{00E9}.txt", "Cafe\u{0301}.txt")
+        .unwrap();
+    assert!(matches!(
+        nfc_root.list_root_dir().await.unwrap_err(),
+        StorageError::Permanent(_)
+    ));
+}

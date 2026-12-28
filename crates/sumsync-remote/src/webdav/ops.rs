@@ -1769,6 +1769,122 @@ async fn ensure_parent_dirs(
     ensure_dir_cached(endpoint, &parent, rel, bypass_cache).await
 }
 
+/// Non-recursive directory listing (`StorageEndpoint::list_dir` / `list_root_dir`) via RFC 4918
+/// `PROPFIND Depth: 1`, enforcing NFC normalization and failing closed on NFC collisions and
+/// permission errors (`docs/specs/storage.md` §4).
+#[allow(clippy::too_many_lines)]
+async fn list_dir_impl(
+    endpoint: &WebDavEndpoint,
+    path: Option<&RelPath>,
+) -> Result<Option<Vec<FileEntry>>, StorageError> {
+    let root_abs = endpoint.rooted_abs_path("/");
+    let (parent_wire, is_root) = if let Some(p) = path {
+        let wire = endpoint.wire_path(p);
+        let Some(existing) = stat_wire(endpoint, p, &wire, false).await? else {
+            return Ok(None);
+        };
+        if existing.kind != EntryKind::Directory {
+            return Ok(None);
+        }
+        (dir_wire_path(&wire), false)
+    } else {
+        ("/".to_owned(), true)
+    };
+
+    let session = PropfindSession::from_endpoint(endpoint).await?;
+    let raw_entries = match session.send_propfind(&parent_wire, "1", is_root).await? {
+        RawPropfindResult::Ok(entries) => entries,
+        RawPropfindResult::Redirect => {
+            return Err(StorageError::Transient(format!(
+                "unexpected redirect on WebDAV PROPFIND '{parent_wire}'"
+            )));
+        }
+        RawPropfindResult::HttpError { status: 404, .. } if !is_root => return Ok(None),
+        RawPropfindResult::HttpError {
+            status,
+            retry_after_secs,
+            detail,
+        } => {
+            return Err(map_webdav_http_status(
+                status,
+                &detail,
+                path,
+                retry_after_secs,
+                is_root,
+            ));
+        }
+    };
+
+    let parent_abs = endpoint.rooted_abs_path(&parent_wire);
+    let mut by_raw_name: BTreeMap<String, ParsedDavEntry> = BTreeMap::new();
+    for item in raw_entries {
+        let classified =
+            classify_propfind_href(&item.href_path, &root_abs, &parent_abs).map_err(|err| {
+                StorageError::Transient(format!(
+                    "WebDAV PROPFIND for '{parent_wire}' returned invalid/out-of-root entry (fail closed): {err}"
+                ))
+            })?;
+        let HrefMatch::Child(raw_seg) = classified else {
+            continue;
+        };
+        by_raw_name.insert(raw_seg, item);
+    }
+
+    let normalized = normalize_sibling_names(by_raw_name.keys());
+    for issue in normalized.issues {
+        match issue {
+            ScanIssue::NormalizationCollision {
+                normalized_path,
+                raw_names,
+            } => {
+                let full_path = match path {
+                    Some(p) => p.join_path(&normalized_path),
+                    None => normalized_path,
+                };
+                return Err(StorageError::Permanent(format!(
+                    "NFC normalization collision at '{full_path}': {raw_names:?}"
+                )));
+            }
+            ScanIssue::InvalidLocalPath { raw_path, reason } => {
+                return Err(StorageError::Permanent(format!(
+                    "invalid WebDAV child name '{raw_path}': {reason}"
+                )));
+            }
+            ScanIssue::PermissionDenied { .. } => {}
+        }
+    }
+
+    let mut children = Vec::with_capacity(normalized.unique.len());
+    let mut new_raw_rels: Vec<(RelPath, String)> = Vec::new();
+    for (nfc_seg, raw_seg) in normalized.unique {
+        let Some(item) = by_raw_name.remove(&raw_seg) else {
+            continue;
+        };
+        let child_rel = match path {
+            Some(p) => p.join_path(&nfc_seg),
+            None => nfc_seg,
+        };
+        let raw_rel_str = if parent_wire == "/" {
+            raw_seg.clone()
+        } else {
+            format!("{}/{raw_seg}", parent_wire.trim_matches('/'))
+        };
+        if raw_rel_str != child_rel.as_str() {
+            new_raw_rels.push((child_rel.clone(), raw_rel_str));
+        }
+        children.push(parsed_entry_to_file_entry(&child_rel, item));
+    }
+
+    if !new_raw_rels.is_empty() {
+        let mut st = endpoint.write_state();
+        for (rel_p, raw_p) in new_raw_rels {
+            st.raw_rel.insert(rel_p, raw_p);
+        }
+    }
+
+    Ok(Some(children))
+}
+
 // ============================================================================
 // StorageEndpoint implementation
 // ============================================================================
@@ -2038,6 +2154,19 @@ impl StorageEndpoint for WebDavEndpoint {
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         let wire = self.wire_path(path);
         stat_wire(self, path, &wire, false).await
+    }
+
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        list_dir_impl(self, Some(path)).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        list_dir_impl(self, None).await?.ok_or_else(|| {
+            StorageError::RootUnavailable(format!(
+                "WebDAV root '{}' is unavailable",
+                self.normalized_root
+            ))
+        })
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {

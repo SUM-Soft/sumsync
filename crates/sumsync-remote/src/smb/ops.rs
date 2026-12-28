@@ -48,10 +48,10 @@ fn entry_from_meta(path: RelPath, meta: &SmbMeta) -> FileEntry {
     FileEntry {
         path,
         kind,
-        size: if kind == EntryKind::Directory {
-            0
-        } else {
+        size: if kind == EntryKind::File {
             meta.size
+        } else {
+            0
         },
         mtime_ms: meta.mtime_ms,
         file_id: None,
@@ -244,6 +244,122 @@ async fn precondition_check(
         });
     }
     Ok(())
+}
+
+/// Non-recursive directory listing (`StorageEndpoint::list_dir` / `list_root_dir`) without
+/// following symlinks/reparse points, enforcing NFC normalization and failing closed on NFC
+/// collisions and permission errors (`docs/specs/storage.md` §4).
+#[allow(clippy::too_many_lines)]
+async fn list_dir_impl(
+    endpoint: &SmbEndpoint,
+    path: Option<&RelPath>,
+) -> Result<Option<Vec<FileEntry>>, StorageError> {
+    let path_owned = path.cloned();
+    endpoint
+        .with_session_retry(|session| {
+            let path_owned = path_owned.clone();
+            async move {
+                let (remote_dir, parent_raw_rel) = if let Some(ref p) = path_owned {
+                    for anc in p.ancestors() {
+                        let anc_remote = endpoint.remote_path(&anc)?;
+                        match session.stat(&anc_remote, Some(&anc)).await? {
+                            Some(meta) if meta.is_link => {
+                                return Err(StorageError::PermissionDenied(format!(
+                                    "refusing to traverse symlink/reparse-point ancestor '{anc}' for '{p}'"
+                                )));
+                            }
+                            Some(meta) if !meta.is_directory => return Ok(None),
+                            Some(_) => {}
+                            None => return Ok(None),
+                        }
+                    }
+                    let target_remote = endpoint.remote_path(p)?;
+                    match session.stat(&target_remote, Some(p)).await? {
+                        Some(meta) if !meta.is_link && meta.is_directory => {}
+                        _ => return Ok(None),
+                    }
+                    let raw_rel = endpoint
+                        .raw_rel_override(p)
+                        .unwrap_or_else(|| p.as_str().to_owned());
+                    (target_remote, raw_rel)
+                } else {
+                    let root = endpoint.remote_root();
+                    verify_root_reachable(&session, &endpoint.config.share, &root).await?;
+                    (root, String::new())
+                };
+
+                let Some(raw_entries) = session.list_dir(&remote_dir).await? else {
+                    if path_owned.is_some() {
+                        return Ok(None);
+                    }
+                    return Err(StorageError::RootUnavailable(format!(
+                        "SMB root '//{}/{}' is unavailable",
+                        endpoint.config.share, remote_dir
+                    )));
+                };
+
+                let mut by_raw: BTreeMap<String, SmbMeta> = BTreeMap::new();
+                for entry in raw_entries {
+                    if entry.name == "." || entry.name == ".." {
+                        continue;
+                    }
+                    by_raw.insert(
+                        entry.name,
+                        SmbMeta {
+                            is_directory: entry.is_directory,
+                            is_link: entry.is_link,
+                            size: entry.size,
+                            mtime_ms: entry.mtime_ms,
+                        },
+                    );
+                }
+
+                let normalization = normalize_sibling_names(by_raw.keys());
+                for issue in normalization.issues {
+                    match issue {
+                        ScanIssue::NormalizationCollision {
+                            normalized_path,
+                            raw_names,
+                        } => {
+                            let full_path = match &path_owned {
+                                Some(p) => p.join_path(&normalized_path),
+                                None => normalized_path,
+                            };
+                            return Err(StorageError::Permanent(format!(
+                                "NFC normalization collision at '{full_path}': {raw_names:?}"
+                            )));
+                        }
+                        ScanIssue::InvalidLocalPath { raw_path, reason } => {
+                            return Err(StorageError::Permanent(format!(
+                                "invalid SMB child name '{raw_path}': {reason}"
+                            )));
+                        }
+                        ScanIssue::PermissionDenied { .. } => {}
+                    }
+                }
+
+                let mut children = Vec::with_capacity(normalization.unique.len());
+                for (seg_rel, raw_name) in normalization.unique {
+                    let Some(meta) = by_raw.get(&raw_name) else {
+                        continue;
+                    };
+                    let child_rel = match &path_owned {
+                        Some(p) => p.join_path(&seg_rel),
+                        None => seg_rel,
+                    };
+                    let child_raw_rel = if parent_raw_rel.is_empty() {
+                        raw_name.clone()
+                    } else {
+                        format!("{parent_raw_rel}/{raw_name}")
+                    };
+                    endpoint.record_raw_rel(&child_rel, &child_raw_rel);
+                    children.push(entry_from_meta(child_rel, meta));
+                }
+
+                Ok(Some(children))
+            }
+        })
+        .await
 }
 
 #[async_trait]
@@ -614,6 +730,20 @@ impl StorageEndpoint for SmbEndpoint {
             }
         })
         .await
+    }
+
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        list_dir_impl(self, Some(path)).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        list_dir_impl(self, None).await?.ok_or_else(|| {
+            StorageError::RootUnavailable(format!(
+                "SMB root '//{}/{}' is unavailable",
+                self.config.share,
+                self.remote_root()
+            ))
+        })
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {

@@ -76,15 +76,40 @@ pub trait StorageEndpoint: Send + Sync {
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError>;
 
     /// Lists immediate children of the directory at `path` (non-recursive, without following
-    /// symlinks). Returns `Ok(None)` if `path` does not exist or is not a directory.
+    /// symlinks).
     ///
-    /// Used by `sumsync-runner` to validate that no descendant was added or edited before
-    /// whole-directory `ReplaceSubtree` versioning moves without rescanning the full root.
+    /// - Returns `Ok(None)` if `path` does not exist or is not a directory (including when `path`
+    ///   is a symbolic link or reparse point).
+    /// - Returns canonical NFC-normalized child [`RelPath`]s and fails closed with
+    ///   [`StorageError::Permanent`] on NFC normalization collisions between sibling entries.
+    /// - Fails closed with [`StorageError::PermissionDenied`] on unreadable directories or
+    ///   symlink-escaping ancestors.
+    ///
+    /// Used by `sumsync-runner` for whole-directory `ReplaceSubtree` descendant validation,
+    /// scoped `<version_folder>` traversal, and case-aliasing destination containment checks
+    /// without full-root `scan(None)` calls.
+    ///
     /// Endpoints that do not override this method return [`StorageError::Unsupported`].
     async fn list_dir(&self, _path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
         Err(StorageError::Unsupported {
             endpoint: self.id().to_owned(),
             op: "list_dir".to_owned(),
+        })
+    }
+
+    /// Lists immediate children of the endpoint root directory (non-recursive, without following
+    /// symlinks).
+    ///
+    /// Enforces the same contract as [`Self::list_dir`] (NFC normalization, fail-closed on NFC
+    /// normalization collisions with [`StorageError::Permanent`] and permission errors with
+    /// [`StorageError::PermissionDenied`], no symlink traversal). Returns
+    /// [`StorageError::RootUnavailable`] when the endpoint root itself is missing or unmounted.
+    ///
+    /// Endpoints that do not override this method return [`StorageError::Unsupported`].
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        Err(StorageError::Unsupported {
+            endpoint: self.id().to_owned(),
+            op: "list_root_dir".to_owned(),
         })
     }
 

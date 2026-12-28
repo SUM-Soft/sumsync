@@ -2101,3 +2101,151 @@ async fn verify_read_back_returns_source_hash_algorithm_quickxor() {
     );
     assert!(receipt.entry.hash.is_none());
 }
+
+#[tokio::test]
+async fn s3_list_dir_and_list_root_dir_contract() {
+    let srv = TestS3Server::start(MockS3Config::default()).await;
+    srv.seed_object("top.txt", b"top").await;
+    srv.seed_object("sub/a.txt", b"alpha").await;
+    srv.seed_object("sub/nested/deep.txt", b"deep").await;
+    srv.seed_object("empty/", b"").await;
+    let ep = make_endpoint(&srv, "s3-list-dir", "AKIATEST", "secret", None).await;
+
+    // 1. Missing directory and regular file return Ok(None).
+    assert!(ep.list_dir(&rel("missing")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("top.txt")).await.unwrap().is_none());
+
+    // 2. Empty directory marker returns Ok(Some([])).
+    let empty = ep
+        .list_dir(&rel("empty"))
+        .await
+        .unwrap()
+        .expect("empty dir exists");
+    assert_eq!(empty.len(), 0);
+
+    // 3. Non-recursive listing of `sub`: `sub/a.txt` + `sub/nested` (not `sub/nested/deep.txt`).
+    let sub = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+    let mut sub_summary: Vec<(String, EntryKind)> = sub
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_summary,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    // 4. list_root_dir lists immediate root entries non-recursively.
+    let root = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<String> = root.iter().map(|e| e.path.as_str().to_owned()).collect();
+    root_names.sort();
+    assert_eq!(
+        root_names,
+        vec!["empty".to_owned(), "sub".to_owned(), "top.txt".to_owned()]
+    );
+
+    // 5. NFC collision fails closed with StorageError::Permanent.
+    srv.seed_object("nfc/Caf\u{00E9}.txt", b"nfc").await;
+    srv.seed_object("nfc/Cafe\u{0301}.txt", b"nfd").await;
+    assert!(matches!(
+        ep.list_dir(&rel("nfc")).await.unwrap_err(),
+        StorageError::Permanent(_)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires live S3-compatible server env vars"]
+async fn live_s3_list_dir_and_list_root_dir() {
+    let endpoint = std::env::var("SUMSYNC_TEST_S3_ENDPOINT").expect("SUMSYNC_TEST_S3_ENDPOINT");
+    let bucket = std::env::var("SUMSYNC_TEST_S3_BUCKET").expect("SUMSYNC_TEST_S3_BUCKET");
+    let region = std::env::var("SUMSYNC_TEST_S3_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+    let access_key =
+        std::env::var("SUMSYNC_TEST_S3_ACCESS_KEY_ID").expect("SUMSYNC_TEST_S3_ACCESS_KEY_ID");
+    let secret_key = std::env::var("SUMSYNC_TEST_S3_SECRET_ACCESS_KEY")
+        .expect("SUMSYNC_TEST_S3_SECRET_ACCESS_KEY");
+    let path_style = std::env::var("SUMSYNC_TEST_S3_PATH_STYLE")
+        .map_or(true, |v| !matches!(v.as_str(), "0" | "false" | "FALSE"));
+
+    let profile = "live-s3-list-dir";
+    let store = make_store(profile, &secret_key).await;
+    let ep = S3Endpoint::new(
+        profile,
+        S3EndpointConfig {
+            profile_name: profile.to_owned(),
+            endpoint_url: Some(endpoint),
+            region,
+            bucket,
+            base_prefix: Some(format!("sumsync-listdir-it-{}", std::process::id())),
+            root_path: None,
+            access_key_id: access_key,
+            path_style,
+            allow_insecure_http: true,
+            secret_store: store,
+        },
+    )
+    .expect("construct live S3Endpoint")
+    .with_job_id("s3-listdir-it");
+
+    ep.probe_root().await.expect("live probe_root");
+
+    let top_file = rel("top.txt");
+    let sub_file = rel("sub/a.txt");
+    let deep_file = rel("sub/nested/deep.txt");
+    for (p, body) in [
+        (&top_file, b"top".as_slice()),
+        (&sub_file, b"alpha".as_slice()),
+        (&deep_file, b"deep".as_slice()),
+    ] {
+        ep.write_stream(
+            "op-listdir",
+            p,
+            body.len() as u64,
+            1_700_000_000_000,
+            reader_of(body),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(body, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("seed live S3 object");
+    }
+
+    assert!(ep.list_dir(&rel("missing")).await.unwrap().is_none());
+    assert!(ep.list_dir(&top_file).await.unwrap().is_none());
+
+    let sub_entries = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+    let mut sub_names: Vec<(String, EntryKind)> = sub_entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_names,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    let root_entries = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<String> = root_entries
+        .iter()
+        .map(|e| e.path.as_str().to_owned())
+        .collect();
+    root_names.sort();
+    assert_eq!(root_names, vec!["sub".to_owned(), "top.txt".to_owned()]);
+
+    // Cleanup seeded objects.
+    for p in [&deep_file, &sub_file, &top_file] {
+        if let Some(entry) = ep.stat(p).await.unwrap() {
+            ep.delete_entry_if_unchanged(p, &ExpectedEntryState::from_entry(&entry))
+                .await
+                .unwrap();
+        }
+    }
+}

@@ -2407,6 +2407,7 @@ async fn windows_ntfs_extended_length_long_paths_full_runner_lifecycle() {
             &ListVersionsOptions {
                 side: Some(Side::Right),
                 path: Some(deep_rel.clone()),
+                ..ListVersionsOptions::default()
             },
         )
         .expect("list_job_versions on >260-char path succeeds")
@@ -3566,6 +3567,7 @@ async fn macos_apfs_dynamic_probe_case_rename_and_nfc_nfd_sync_job() {
                 &ListVersionsOptions {
                     side: Some(Side::Right),
                     path: Some(rp("Résumé/Café.txt")),
+                    ..ListVersionsOptions::default()
                 },
             )
             .expect("list_job_versions finds APFS NFC-normalized snapshot")

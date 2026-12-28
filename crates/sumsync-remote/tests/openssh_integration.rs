@@ -538,3 +538,240 @@ async fn real_openssh_pipelined_multi_mib_and_abort_cleanup() {
 
     delete_live_artifact(&endpoint, &pipe_path).await;
 }
+
+#[tokio::test]
+#[ignore = "requires live OpenSSH sshd configured via SUMSYNC_OPENSSH_* env vars"]
+#[allow(clippy::too_many_lines)]
+async fn real_openssh_list_dir_and_list_root_dir() {
+    let Some(settings) = OpenSshSettings::from_env() else {
+        eprintln!(
+            "skipping real_openssh_list_dir_and_list_root_dir: SUMSYNC_OPENSSH_* env vars unset"
+        );
+        return;
+    };
+
+    let tmp = TempDir::new("listdir");
+    let known_hosts = tmp.join("known_hosts");
+    let endpoint = settings
+        .endpoint(known_hosts, KnownHostsPolicy::AcceptNew, false)
+        .await;
+    endpoint.probe_root().await.expect("probe_root");
+
+    let prefix = format!("sumsync-sftp-listdir-{}", std::process::id());
+    let box_dir = rel(&prefix);
+    let sub_dir = rel(&format!("{prefix}/sub"));
+    let nested_dir = rel(&format!("{prefix}/sub/nested"));
+    let sub_file = rel(&format!("{prefix}/sub/a.txt"));
+    let deep_file = rel(&format!("{prefix}/sub/nested/deep.txt"));
+    let link_entry = rel(&format!("{prefix}/sub/dir_link"));
+
+    endpoint.create_dir_all(&nested_dir).await.unwrap();
+    write_file(
+        &endpoint,
+        &sub_file,
+        b"alpha",
+        &ExpectedEntryState::absent(),
+    )
+    .await;
+    write_file(
+        &endpoint,
+        &deep_file,
+        b"deep",
+        &ExpectedEntryState::absent(),
+    )
+    .await;
+    endpoint
+        .create_symlink(&link_entry, "nested", &ExpectedEntryState::absent())
+        .await
+        .expect("create symlink");
+
+    // 1. Missing dir, regular file, path under a regular-file ancestor, and symlink return Ok(None).
+    assert!(
+        endpoint
+            .list_dir(&rel(&format!("{prefix}/missing")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(endpoint.list_dir(&sub_file).await.unwrap().is_none());
+    assert!(
+        endpoint
+            .list_dir(&rel(&format!("{prefix}/sub/a.txt/child")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(endpoint.list_dir(&link_entry).await.unwrap().is_none());
+    assert!(matches!(
+        endpoint
+            .list_dir(&rel(&format!("{prefix}/sub/dir_link/deep.txt")))
+            .await
+            .unwrap_err(),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // 2. Non-recursive regular + symlink entries in `sub`.
+    let sub_entries = endpoint
+        .list_dir(&sub_dir)
+        .await
+        .unwrap()
+        .expect("sub exists");
+    let mut sub_summary: Vec<(String, sumsync_model::EntryKind)> = sub_entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_summary,
+        vec![
+            (
+                format!("{prefix}/sub/a.txt"),
+                sumsync_model::EntryKind::File
+            ),
+            (
+                format!("{prefix}/sub/dir_link"),
+                sumsync_model::EntryKind::Symlink
+            ),
+            (
+                format!("{prefix}/sub/nested"),
+                sumsync_model::EntryKind::Directory
+            ),
+        ]
+    );
+
+    // 3. list_root_dir sees `box_dir`.
+    let root_entries = endpoint.list_root_dir().await.unwrap();
+    assert!(
+        root_entries
+            .iter()
+            .any(|e| e.path == box_dir && e.kind == sumsync_model::EntryKind::Directory)
+    );
+
+    // 4. NFC collision fail-closed on POSIX OpenSSH server: seed both NFC (`Caf\u{00E9}.txt`)
+    //    and raw NFD (`Cafe\u{0301}.txt`) siblings via raw SFTP (bypassing `RelPath` NFC
+    //    normalization) and assert `list_dir` fails closed with `StorageError::Permanent`.
+    let nfc_dir = rel(&format!("{prefix}/nfc"));
+    let nfc_a = rel(&format!("{prefix}/nfc/Caf\u{00E9}.txt"));
+    endpoint.create_dir_all(&nfc_dir).await.unwrap();
+    write_file(&endpoint, &nfc_a, b"nfc", &ExpectedEntryState::absent()).await;
+
+    let raw_nfd_remote = match settings.root.as_deref() {
+        Some(root) if !root.is_empty() => {
+            format!(
+                "{}/{prefix}/nfc/Cafe\u{0301}.txt",
+                root.trim_end_matches('/')
+            )
+        }
+        _ => format!("{prefix}/nfc/Cafe\u{0301}.txt"),
+    };
+    let (_raw_handle, raw_sftp) = connect_raw_sftp(&settings).await;
+    {
+        let open = raw_sftp
+            .open(
+                raw_nfd_remote.clone(),
+                russh_sftp::protocol::OpenFlags::CREATE
+                    | russh_sftp::protocol::OpenFlags::TRUNCATE
+                    | russh_sftp::protocol::OpenFlags::WRITE,
+                russh_sftp::protocol::FileAttributes::empty(),
+            )
+            .await
+            .expect("create raw NFD sibling on OpenSSH");
+        raw_sftp
+            .write(open.handle.clone(), 0, b"nfd".to_vec())
+            .await
+            .expect("write raw NFD sibling");
+        let _ = raw_sftp.close(open.handle).await;
+    }
+
+    let nfc_err = endpoint
+        .list_dir(&nfc_dir)
+        .await
+        .expect_err("NFC+NFD siblings in list_dir must fail closed");
+    assert!(
+        matches!(nfc_err, StorageError::Permanent(_)),
+        "expected StorageError::Permanent on OpenSSH NFC collision, got {nfc_err:?}"
+    );
+
+    // Remove the raw NFD sibling first via raw SFTP so `delete_live_artifact` on `nfc_a` succeeds cleanly.
+    raw_sftp
+        .remove(raw_nfd_remote)
+        .await
+        .expect("cleanup raw NFD sibling");
+
+    // Cleanup.
+    for p in [
+        &nfc_a,
+        &nfc_dir,
+        &link_entry,
+        &deep_file,
+        &nested_dir,
+        &sub_file,
+        &sub_dir,
+        &box_dir,
+    ] {
+        delete_live_artifact(&endpoint, p).await;
+    }
+}
+
+struct AcceptTestHostKey;
+
+impl russh::client::Handler for AcceptTestHostKey {
+    type Error = russh::Error;
+
+    fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+        std::future::ready(Ok(true))
+    }
+}
+
+async fn connect_raw_sftp(
+    settings: &OpenSshSettings,
+) -> (
+    russh::client::Handle<AcceptTestHostKey>,
+    russh_sftp::client::RawSftpSession,
+) {
+    use secrecy::ExposeSecret as _;
+    use std::sync::Arc;
+
+    let config = Arc::new(russh::client::Config::default());
+    let mut handle = russh::client::connect(
+        config,
+        (settings.host.as_str(), settings.port),
+        AcceptTestHostKey,
+    )
+    .await
+    .expect("raw SSH connect");
+    match &settings.auth {
+        Auth::Password(pw) => {
+            let res = handle
+                .authenticate_password(settings.user.clone(), pw.expose_secret().to_owned())
+                .await
+                .expect("raw SSH password auth");
+            assert!(res.success(), "raw SSH password auth rejected");
+        }
+        Auth::KeyFile(path) => {
+            let key = russh::keys::load_secret_key(path, None).expect("load raw SSH key");
+            let res = handle
+                .authenticate_publickey(
+                    settings.user.clone(),
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+                )
+                .await
+                .expect("raw SSH key auth");
+            assert!(res.success(), "raw SSH key auth rejected");
+        }
+    }
+    let channel = handle
+        .channel_open_session()
+        .await
+        .expect("open raw SSH channel");
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .expect("request raw SFTP subsystem");
+    let sftp = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    let _ = sftp.init().await.expect("raw SFTP init");
+    (handle, sftp)
+}

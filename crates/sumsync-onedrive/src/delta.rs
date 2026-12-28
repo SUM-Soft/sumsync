@@ -304,6 +304,209 @@ pub(crate) async fn stat_path(
     }
 }
 
+/// Lists immediate children of `path` (non-recursive) via Microsoft Graph `/items/{id}/children`.
+///
+/// Returns `Ok(None)` when `path` is absent, is a case-only alias, or is not a folder.
+/// Enforces NFC normalization and fails closed with [`StorageError::Permanent`] on NFC
+/// normalization collisions and [`StorageError::PermissionDenied`] on `401`/`403`.
+pub(crate) async fn list_dir_entries(
+    client: &GraphClient,
+    drive_prefix: &str,
+    root_path: Option<&RelPath>,
+    path: &RelPath,
+) -> Result<Option<Vec<FileEntry>>, StorageError> {
+    let resolved = match lookup_path(client, drive_prefix, root_path, path).await? {
+        PathLookup::Exact(resolved) => resolved,
+        PathLookup::Absent
+        | PathLookup::CaseCollision { .. }
+        | PathLookup::UnsupportedItem { .. } => return Ok(None),
+    };
+    if resolved.entry.kind != EntryKind::Directory {
+        return Ok(None);
+    }
+
+    let initial_target = format!(
+        "{drive_prefix}/items/{}/children?{DRIVE_ITEM_SELECT_QUERY}",
+        percent_encode_segment(&resolved.item_id)
+    );
+    list_children_by_target(
+        client,
+        initial_target,
+        Some(resolved.item_id.as_str()),
+        Some(path),
+        false,
+    )
+    .await
+}
+
+/// Lists immediate children of the configured sync root (drive root or `root_path` subfolder,
+/// non-recursive) via Microsoft Graph `/root/children` or `/items/{root_id}/children`.
+pub(crate) async fn list_root_dir_entries(
+    client: &GraphClient,
+    drive_prefix: &str,
+    root_path: Option<&RelPath>,
+) -> Result<Vec<FileEntry>, StorageError> {
+    let (initial_target, fallback_parent_id) = if let Some(root_rel) = root_path {
+        let lookup_target = format!(
+            "{drive_prefix}/root:/{}:?{DRIVE_ITEM_SELECT_QUERY}",
+            encode_rel_path(root_rel)
+        );
+        let resp = client
+            .send_raw(GraphRequest::get(lookup_target).with_context_path(root_rel.clone()))
+            .await?;
+        if resp.status == StatusCode::NOT_FOUND {
+            return Err(StorageError::RootUnavailable(format!(
+                "OneDrive root '{root_rel}' not found (HTTP 404)"
+            )));
+        }
+        let item: GraphDriveItem = resp.into_result(Some(root_rel))?.json()?;
+        if item.deleted.is_some() || item.folder.is_none() || item.id.trim().is_empty() {
+            return Err(StorageError::RootUnavailable(format!(
+                "OneDrive root '{root_rel}' is unavailable or not a folder"
+            )));
+        }
+        // Verify exact casing of the configured subfolder root.
+        match classify_path_item(
+            GraphDriveItem {
+                id: item.id.clone(),
+                name: item.name,
+                parent_reference: item.parent_reference,
+                file: item.file,
+                folder: item.folder,
+                package: item.package,
+                root: item.root,
+                deleted: item.deleted,
+                etag: item.etag,
+                ctag: item.ctag,
+                size: item.size,
+                file_system_info: item.file_system_info,
+                last_modified_date_time: item.last_modified_date_time,
+            },
+            root_rel,
+            root_rel,
+        )? {
+            PathLookup::Exact(resolved) => (
+                format!(
+                    "{drive_prefix}/items/{}/children?{DRIVE_ITEM_SELECT_QUERY}",
+                    percent_encode_segment(&resolved.item_id)
+                ),
+                Some(resolved.item_id),
+            ),
+            PathLookup::Absent
+            | PathLookup::CaseCollision { .. }
+            | PathLookup::UnsupportedItem { .. } => {
+                return Err(StorageError::RootUnavailable(format!(
+                    "OneDrive root '{root_rel}' not found or case-mismatched"
+                )));
+            }
+        }
+    } else {
+        (
+            format!("{drive_prefix}/root/children?{DRIVE_ITEM_SELECT_QUERY}"),
+            None,
+        )
+    };
+
+    list_children_by_target(
+        client,
+        initial_target,
+        fallback_parent_id.as_deref(),
+        None,
+        true,
+    )
+    .await?
+    .ok_or_else(|| StorageError::RootUnavailable("OneDrive root not found (HTTP 404)".to_owned()))
+}
+
+async fn list_children_by_target(
+    client: &GraphClient,
+    initial_target: String,
+    fallback_parent_id: Option<&str>,
+    parent_path: Option<&RelPath>,
+    not_found_is_root_unavailable: bool,
+) -> Result<Option<Vec<FileEntry>>, StorageError> {
+    let mut next_target = initial_target;
+    let mut seen_links: HashSet<String> = HashSet::new();
+    let mut dedup = DeltaDeduplicator::default();
+
+    loop {
+        let mut req = GraphRequest::get(next_target);
+        if let Some(p) = parent_path {
+            req = req.with_context_path(p.clone());
+        }
+        let resp = client.send_raw(req).await?;
+        if resp.status == StatusCode::NOT_FOUND {
+            if not_found_is_root_unavailable {
+                return Err(StorageError::RootUnavailable(
+                    "OneDrive root directory not found (HTTP 404)".to_owned(),
+                ));
+            }
+            return Ok(None);
+        }
+        let page: GraphChildrenPage = resp.into_result(parent_path)?.json()?;
+
+        for raw_item in page.value {
+            if let Some(delta_item) = map_drive_item_to_delta(raw_item, fallback_parent_id)? {
+                dedup.push(delta_item);
+            }
+        }
+
+        if let Some(link) = page.next_link.filter(|s| !s.trim().is_empty()) {
+            if !seen_links.insert(link.clone()) {
+                return Err(StorageError::Permanent(
+                    "Graph children pagination loop detected (@odata.nextLink repeated)".to_owned(),
+                ));
+            }
+            next_target = link;
+        } else {
+            break;
+        }
+    }
+
+    let items = dedup.finish();
+    let mut children = Vec::with_capacity(items.len());
+    let mut seen_nfc: HashMap<RelPath, String> = HashMap::with_capacity(items.len());
+
+    for item in items {
+        if item.deleted {
+            continue;
+        }
+        let Some(meta) = item.metadata else {
+            continue;
+        };
+        let seg = RelPath::from_segments([item.name.as_str()]).map_err(|err| {
+            StorageError::Permanent(format!(
+                "invalid OneDrive child name '{}': {err}",
+                item.name
+            ))
+        })?;
+        let child_rel = match parent_path {
+            Some(parent) => parent.join_path(&seg),
+            None => seg,
+        };
+        if let Some(prev) = seen_nfc.insert(child_rel.clone(), item.name.clone()) {
+            return Err(StorageError::Permanent(format!(
+                "NFC normalization collision at '{child_rel}' between '{prev}' and '{}'",
+                item.name
+            )));
+        }
+        children.push(FileEntry {
+            path: child_rel,
+            kind: meta.kind,
+            size: meta.size,
+            mtime_ms: meta.mtime_ms,
+            file_id: meta.file_id,
+            etag: meta.etag,
+            ctag: meta.ctag,
+            hash: meta.hash,
+            symlink_target: meta.symlink_target,
+            unix_mode: meta.unix_mode,
+        });
+    }
+
+    Ok(Some(children))
+}
+
 /// Performs a case-aware metadata lookup for `path` (relative to `root_path` if configured),
 /// distinguishing vacant slots from exact matches, case-colliding siblings, and unsupported items.
 pub(crate) async fn lookup_path(

@@ -1708,3 +1708,67 @@ async fn scan_concurrent_respects_uncancellable_cleanup_scope() {
     };
     assert_eq!(snapshot.entries.len(), 8, "4 dirs + 4 files");
 }
+
+#[tokio::test]
+async fn smb_list_dir_and_list_root_dir_contract() {
+    let backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    backend.seed_file("top.txt", b"top".to_vec(), 1_700_000_000);
+    backend.seed_file("sub/a.txt", b"alpha".to_vec(), 1_700_000_000);
+    backend.seed_file("sub/nested/deep.txt", b"deep".to_vec(), 1_700_000_000);
+    backend.seed_dir_link("sub/lnk");
+    let ep = make_endpoint(&backend, PROFILE, PASSWORD, None).await;
+
+    // 1. Missing dir, regular file, and symlink return Ok(None).
+    assert!(ep.list_dir(&rel("missing")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("top.txt")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("sub/lnk")).await.unwrap().is_none());
+    assert!(matches!(
+        ep.list_dir(&rel("sub/lnk/child")).await.unwrap_err(),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // 2. Non-recursive regular entries in `sub` (includes symlink child without following).
+    let sub = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+    let mut sub_summary: Vec<(String, EntryKind)> = sub
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_summary,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/lnk".to_owned(), EntryKind::Symlink),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    // 3. list_root_dir lists immediate root entries non-recursively.
+    let root = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<String> = root.iter().map(|e| e.path.as_str().to_owned()).collect();
+    root_names.sort();
+    assert_eq!(root_names, vec!["sub".to_owned(), "top.txt".to_owned()]);
+
+    // 4. Denied directory fails closed with PermissionDenied.
+    backend.deny_dir("sub");
+    assert!(matches!(
+        ep.list_dir(&rel("sub")).await.unwrap_err(),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // 5. NFC collision fails closed with StorageError::Permanent.
+    let nfc_backend = MockSmbBackend::new(MockSmbConfig {
+        case_sensitive: true,
+        ..Default::default()
+    });
+    nfc_backend.seed_file("box/Caf\u{00E9}.txt", b"nfc".to_vec(), 1_700_000_000);
+    nfc_backend.seed_file("box/Cafe\u{0301}.txt", b"nfd".to_vec(), 1_700_000_000);
+    let nfc_ep = make_endpoint(&nfc_backend, PROFILE, PASSWORD, None).await;
+    assert!(matches!(
+        nfc_ep.list_dir(&rel("box")).await.unwrap_err(),
+        StorageError::Permanent(_)
+    ));
+}

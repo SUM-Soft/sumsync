@@ -669,6 +669,11 @@ impl DriveState {
             return MockResponse::ok_json(&self.item_to_json(root, false, false));
         }
 
+        // `GET /me/drive/root/children`
+        if subpath == "/root/children" && req.method == "GET" {
+            return self.handle_list_children(drive_prefix, ROOT_ITEM_ID, &query_map);
+        }
+
         // `POST /me/drive/root/children`
         if subpath == "/root/children" && req.method == "POST" {
             return self.handle_create_folder(req, ROOT_ITEM_ID);

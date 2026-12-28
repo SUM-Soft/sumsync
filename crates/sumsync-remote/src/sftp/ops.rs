@@ -1281,6 +1281,167 @@ async fn scan_one_sftp_dir_on_guard(
     })
 }
 
+/// Non-recursive directory listing (`StorageEndpoint::list_dir` / `list_root_dir`) without
+/// following symlinks, enforcing NFC normalization and failing closed on NFC collisions and
+/// permission errors (`docs/specs/storage.md` §4).
+#[allow(clippy::too_many_lines)]
+async fn list_dir_impl(
+    endpoint: &SftpEndpoint,
+    path: Option<&RelPath>,
+) -> Result<Option<Vec<FileEntry>>, StorageError> {
+    let remote_root = endpoint.remote_root();
+    let parent_raw_rel = path.map(|p| {
+        endpoint
+            .raw_rel_override(p)
+            .unwrap_or_else(|| p.as_str().to_owned())
+    });
+    let remote_dir = match path {
+        Some(p) => endpoint.remote_path(p),
+        None => remote_root,
+    };
+    let path_owned = path.cloned();
+
+    endpoint
+        .with_idempotent_session_retry("SFTP list_dir", |mut guard| {
+            let remote_dir = remote_dir.clone();
+            let parent_raw_rel = parent_raw_rel.clone();
+            let path_owned = path_owned.clone();
+            async move {
+                let res: Result<Option<Vec<FileEntry>>, StorageError> = async {
+                    if let Some(ref p) = path_owned {
+                        match verify_ancestors_no_symlink_and_contained(&mut guard, endpoint, p)
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(StorageError::PreconditionFailed { .. }) => return Ok(None),
+                            Err(err) => return Err(err),
+                        }
+                        let Some(entry) = lstat_entry(&mut guard, p, &remote_dir).await? else {
+                            return Ok(None);
+                        };
+                        if entry.kind != EntryKind::Directory {
+                            return Ok(None);
+                        }
+                    } else {
+                        verify_root_reachable(&mut guard, &remote_dir).await?;
+                    }
+
+                    let dir = match guard
+                        .call_raw(|s| Box::pin(s.opendir(remote_dir.clone())))
+                        .await
+                    {
+                        Ok(dir) => dir,
+                        Err(SftpError::Status(status))
+                            if status.status_code == StatusCode::NoSuchFile =>
+                        {
+                            if path_owned.is_some() {
+                                return Ok(None);
+                            }
+                            return Err(StorageError::RootUnavailable(format!(
+                                "SFTP root '{remote_dir}' does not exist"
+                            )));
+                        }
+                        Err(SftpError::Status(status))
+                            if status.status_code == StatusCode::PermissionDenied =>
+                        {
+                            let desc = path_owned
+                                .as_ref()
+                                .map_or_else(|| remote_dir.clone(), ToString::to_string);
+                            return Err(StorageError::PermissionDenied(format!(
+                                "permission denied listing SFTP directory '{desc}'"
+                            )));
+                        }
+                        Err(err) => return Err(map_sftp_error(&err)),
+                    };
+
+                    let handle = dir.handle;
+                    let mut raw_names = Vec::new();
+                    let mut read_res = Ok(());
+                    loop {
+                        match guard
+                            .call_raw(|s| Box::pin(s.readdir(handle.clone())))
+                            .await
+                        {
+                            Ok(packet) => {
+                                if packet.files.is_empty() {
+                                    break;
+                                }
+                                for file in packet.files {
+                                    if file.filename != "." && file.filename != ".." {
+                                        raw_names.push(file.filename);
+                                    }
+                                }
+                            }
+                            Err(SftpError::Status(status))
+                                if status.status_code == StatusCode::Eof =>
+                            {
+                                break;
+                            }
+                            Err(err) => {
+                                read_res = Err(map_sftp_error(&err));
+                                break;
+                            }
+                        }
+                    }
+                    close_if_healthy(&mut guard, handle).await;
+                    read_res?;
+
+                    let normalization = normalize_sibling_names(raw_names.iter());
+                    for issue in normalization.issues {
+                        match issue {
+                            ScanIssue::NormalizationCollision {
+                                normalized_path,
+                                raw_names,
+                            } => {
+                                let full_path = match &path_owned {
+                                    Some(p) => p.join_path(&normalized_path),
+                                    None => normalized_path,
+                                };
+                                return Err(StorageError::Permanent(format!(
+                                    "NFC normalization collision at '{full_path}': {raw_names:?}"
+                                )));
+                            }
+                            ScanIssue::InvalidLocalPath { raw_path, reason } => {
+                                return Err(StorageError::Permanent(format!(
+                                    "invalid SFTP child name '{raw_path}': {reason}"
+                                )));
+                            }
+                            ScanIssue::PermissionDenied { .. } => {}
+                        }
+                    }
+
+                    let mut children = Vec::with_capacity(normalization.unique.len());
+                    for (seg_rel, raw_name) in normalization.unique {
+                        let child_rel = match &path_owned {
+                            Some(p) => p.join_path(&seg_rel),
+                            None => seg_rel,
+                        };
+                        let child_raw_rel = match parent_raw_rel.as_deref() {
+                            Some(pr) if !pr.is_empty() => format!("{pr}/{raw_name}"),
+                            _ => raw_name.clone(),
+                        };
+                        if child_raw_rel != child_rel.as_str() {
+                            endpoint.record_raw_rel(&child_rel, &child_raw_rel);
+                        }
+                        let child_remote = join_server_paths(&[&remote_dir, raw_name.as_str()]);
+                        let Some(entry) =
+                            lstat_entry(&mut guard, &child_rel, &child_remote).await?
+                        else {
+                            continue;
+                        };
+                        children.push(entry);
+                    }
+
+                    Ok(Some(children))
+                }
+                .await;
+                let broken = guard.is_broken();
+                res.map_err(|err| (broken, err))
+            }
+        })
+        .await
+}
+
 #[async_trait]
 impl StorageEndpoint for SftpEndpoint {
     fn id(&self) -> &str {
@@ -1642,6 +1803,19 @@ impl StorageEndpoint for SftpEndpoint {
             }
         })
         .await
+    }
+
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        list_dir_impl(self, Some(path)).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        list_dir_impl(self, None).await?.ok_or_else(|| {
+            StorageError::RootUnavailable(format!(
+                "SFTP root '{}' is unavailable",
+                self.remote_root()
+            ))
+        })
     }
 
     #[allow(clippy::too_many_lines)]
