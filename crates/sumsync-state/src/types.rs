@@ -399,12 +399,12 @@ pub struct AuditInsertStats {
 }
 
 /// Retention policy governing maintenance pruning of historical `sync_runs`, `transfer_journal`,
-/// and `run_audit_events` (`docs/SPEC.md` §13: default 90 days / 200 runs).
+/// `run_audit_events`, and `version_restores` (`docs/SPEC.md` §13: default 90 days / 200 records).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
-    /// Maximum age in days for terminal runs before becoming eligible for pruning.
+    /// Maximum age in days for terminal runs and restore history rows before becoming eligible for pruning.
     pub retention_days: u32,
-    /// Maximum number of recent terminal runs retained per job.
+    /// Maximum number of recent terminal runs (and recent restore history rows) retained per job.
     pub max_runs: usize,
 }
 
@@ -422,6 +422,100 @@ impl Default for RetentionPolicy {
 pub struct PruneStats {
     /// Number of eligible terminal `sync_runs` pruned (cascading their journal and audit rows).
     pub runs_deleted: usize,
+    /// Number of eligible `version_restores` rows pruned.
+    pub restores_deleted: usize,
+}
+
+/// Terminal outcome of a persisted version snapshot restore (`version_restores`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreStatus {
+    Completed,
+    Aborted,
+    Failed,
+}
+
+impl RestoreStatus {
+    /// Returns the canonical `snake_case` SQL string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Aborted => "aborted",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses the canonical `snake_case` SQL string representation.
+    pub fn from_db_str(value: &str) -> Result<Self, StateError> {
+        match value {
+            "completed" => Ok(Self::Completed),
+            "aborted" => Ok(Self::Aborted),
+            "failed" => Ok(Self::Failed),
+            other => Err(StateError::CorruptData(format!(
+                "unknown version_restores.status value: `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Persisted audit record of a version snapshot restore (`version_restores`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRestoreRecord {
+    pub restore_id: String,
+    pub job_id: String,
+    pub side: Side,
+    pub version_folder: String,
+    pub source_run_id: String,
+    pub source_op_id: String,
+    pub source_timestamp_ms: i64,
+    pub source_rel_path: RelPath,
+    pub dest_rel_path: RelPath,
+    pub status: RestoreStatus,
+    pub overwritten: bool,
+    pub preserved_existing_path: Option<RelPath>,
+    pub bytes_written: u64,
+    pub verified_hash: Option<ContentHash>,
+    pub journal_run_id: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub error_summary: Option<String>,
+}
+
+/// Input payload for inserting a new `version_restores` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewVersionRestore {
+    pub restore_id: String,
+    pub job_id: String,
+    pub side: Side,
+    pub version_folder: String,
+    pub source_run_id: String,
+    pub source_op_id: String,
+    pub source_timestamp_ms: i64,
+    pub source_rel_path: RelPath,
+    pub dest_rel_path: RelPath,
+    pub status: RestoreStatus,
+    pub overwritten: bool,
+    pub preserved_existing_path: Option<RelPath>,
+    pub bytes_written: u64,
+    pub verified_hash: Option<ContentHash>,
+    pub journal_run_id: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub error_summary: Option<String>,
+}
+
+/// Query filter for [`crate::StateStore::list_version_restores`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionRestoreFilter {
+    /// Restrict results to a single endpoint side (`left` or `right`).
+    pub side: Option<Side>,
+    /// Match records where either `source_rel_path` or `dest_rel_path` equals this path or is a
+    /// strict segment-boundary descendant of it.
+    pub path: Option<RelPath>,
+    /// Restrict results to a single terminal [`RestoreStatus`].
+    pub status: Option<RestoreStatus>,
+    /// Optional cap on the number of newest-first records returned (must be `>= 1` when `Some`).
+    pub limit: Option<usize>,
 }
 
 // --- Canonical snake_case SQL conversion helpers for `sumsync-model` enums ---

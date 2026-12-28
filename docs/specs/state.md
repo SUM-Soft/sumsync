@@ -16,11 +16,11 @@ PRAGMA busy_timeout = 5000;
 ```
 
 ### 7.1 Schema Versioning & Safe Migrations
-- Track schema version via `PRAGMA user_version` + `schema_migrations`.
+- Track schema version via `PRAGMA user_version` + `schema_migrations` (`CURRENT_SCHEMA_VERSION = 2`).
 - **Downgrade Guard:** Refuse to open DB when `user_version > CURRENT_SCHEMA_VERSION` (`StateError::NewerSchemaVersion`).
-- **Pre-Migration Online Backup:** Before migrating `v -> v+1`, copy DB via SQLite online backup API to `state.db.bak.v<v>`, then apply forward migration inside a single transaction.
+- **Pre-Migration Online Backup:** Before migrating `v -> v+1` on a pre-existing database (`v >= 1`, e.g. `v1 -> v2`), copy DB via SQLite online backup API to `state.db.bak.v<v>`, then apply forward migration inside a single `BEGIN IMMEDIATE` transaction.
 
-### 7.2 Complete SQLite Schema (`v1`)
+### 7.2 Complete SQLite Schema (`v2`)
 
 ```sql
 CREATE TABLE schema_migrations (
@@ -159,7 +159,41 @@ CREATE TABLE run_audit_events (
     timestamp_ms        INTEGER NOT NULL,
     PRIMARY KEY (run_id, seq)
 );
+
+-- Added in schema v2 (Issue #189): auditable history of version snapshot restores.
+-- Kept strictly isolated from `baseline_entries`, `sync_runs` (latest_run), and `conflicts list`.
+CREATE TABLE version_restores (
+    restore_id              TEXT PRIMARY KEY,     -- UUID
+    job_id                  TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    side                    TEXT NOT NULL CHECK (side IN ('left', 'right')),
+    version_folder          TEXT NOT NULL,
+    source_run_id           TEXT NOT NULL,
+    source_op_id            TEXT NOT NULL,
+    source_timestamp_ms     INTEGER NOT NULL,
+    source_rel_path         TEXT NOT NULL,        -- Canonical NFC RelPath
+    dest_rel_path           TEXT NOT NULL,        -- Canonical NFC RelPath (equals source_rel_path unless --to)
+    status                  TEXT NOT NULL CHECK (status IN ('completed', 'aborted', 'failed')),
+    overwritten             INTEGER NOT NULL CHECK (overwritten IN (0, 1)),
+    preserved_existing_path TEXT,                 -- Nullable path inside version_folder when preserved and kept
+    bytes_written           INTEGER NOT NULL DEFAULT 0 CHECK (bytes_written >= 0),
+    verified_hash_alg       TEXT CHECK (verified_hash_alg IS NULL OR verified_hash_alg IN ('blake3', 'quick_xor', 'sha256')),
+    verified_hash_value     TEXT,
+    journal_run_id          TEXT REFERENCES sync_runs(run_id) ON DELETE SET NULL,
+    started_at_ms           INTEGER NOT NULL,
+    finished_at_ms          INTEGER NOT NULL,
+    error_summary           TEXT,                 -- Sanitized, secret-free summary when status != 'completed'
+    CHECK ((verified_hash_alg IS NULL) = (verified_hash_value IS NULL))
+);
+CREATE INDEX idx_version_restores_job_recent
+    ON version_restores(job_id, started_at_ms DESC, finished_at_ms DESC, restore_id DESC);
+CREATE INDEX idx_version_restores_journal_run
+    ON version_restores(journal_run_id)
+    WHERE journal_run_id IS NOT NULL;
 ```
+
+#### `version_restores` Fencing & Retention Rules
+- **I12 Lease Fencing (`StateStore::record_version_restore`):** Executes inside `BEGIN IMMEDIATE`. When called with an active `JobLease` (vacating `--overwrite` restore), verifies `(job_id, owner_id, fencing_token)` via `job_locks` and refuses with `StateError::LeaseLost` without mutating SQLite if superseded; when called without a lease (non-vacating restore under Layer-1 `OsJobLock`), verifies `job_locks.owner_id IS NULL` and refuses with `StateError::JobLocked` without mutating SQLite if a foreign lease is active.
+- **Maintenance Pruning (`StateStore::prune_history`):** Uses the same `RetentionPolicy` (default 90 days / 200 records per job) to prune old `version_restores` rows (returning `PruneStats { runs_deleted, restores_deleted }`), while **never** pruning a row whose `journal_run_id` still references a `sync_runs` row with any non-terminal `transfer_journal` row (`pending`, `in_progress`, `reconcile_required`, `resumable`). Pruning an eligible terminal `sync_runs` row clears `version_restores.journal_run_id` to `NULL` via `ON DELETE SET NULL`.
 
 ### 7.3 Two-Layer Mutual Exclusion: OS Exclusive Process Lock + Monotonic `fencing_token`
 To eliminate the single-host split-brain race where a paused Process A resumes after its SQLite lease expires while Process B is running:

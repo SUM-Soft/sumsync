@@ -35,7 +35,8 @@ pub use store::{StateStore, is_lease_expired};
 pub use types::{
     AuditInsertStats, BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor,
     IncompleteGroupJournalTransition, JobLease, JobLockRecord, JobRecord, NewAuditEvent, NewJob,
-    NewJournalEntry, PruneStats, RemoteItemRecord, RetentionPolicy, RunAuditEvent, RunStatus,
-    SchemaMigrationRecord, SyncRun, SyncRunCounters, TransferJournalEntry, UpsertRemoteItem,
+    NewJournalEntry, NewVersionRestore, PruneStats, RemoteItemRecord, RestoreStatus,
+    RetentionPolicy, RunAuditEvent, RunStatus, SchemaMigrationRecord, SyncRun, SyncRunCounters,
+    TransferJournalEntry, UpsertRemoteItem, VersionRestoreFilter, VersionRestoreRecord,
     is_terminal_journal_status, is_valid_journal_transition,
 };

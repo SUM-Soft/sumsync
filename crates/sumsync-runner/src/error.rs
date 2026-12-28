@@ -31,6 +31,20 @@ pub enum RunnerError {
         actual_job_id: String,
     },
 
+    /// Referenced version restore record does not exist in the state database.
+    #[error("version restore record not found: {0}")]
+    RestoreNotFound(String),
+
+    /// Referenced version restore record belongs to a different job than requested.
+    #[error(
+        "version restore '{restore_id}' does not belong to job '{expected_job_id}' (belongs to '{actual_job_id}')"
+    )]
+    RestoreJobMismatch {
+        restore_id: String,
+        expected_job_id: String,
+        actual_job_id: String,
+    },
+
     /// Requested path is not currently in conflict on live endpoints.
     #[error("conflict not found at path '{0}' (already resolved or absent)")]
     ConflictNotFound(RelPath),

@@ -16,8 +16,8 @@ use sumsync_model::{
     HashAlgorithm, JournalStatus, RelPath, Side, SymlinkPolicy, VerifyPolicy, VersioningPolicy,
 };
 use sumsync_state::{
-    DEFAULT_LEASE_TTL_MS, JobLease, JobRecord, NewJournalEntry, RunStatus, StateError, StateStore,
-    SyncRunCounters,
+    DEFAULT_LEASE_TTL_MS, JobLease, JobRecord, NewJournalEntry, NewVersionRestore, RestoreStatus,
+    RunStatus, StateError, StateStore, SyncRunCounters, VersionRestoreFilter, VersionRestoreRecord,
 };
 use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, StorageEndpoint, StorageError,
@@ -147,6 +147,8 @@ impl RestoreVersionOptions {
 /// Summary returned by [`restore_job_version`] and [`restore_endpoint_version`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionRestoreOutcome {
+    /// Persisted UUID primary key in SQLite `version_restores` for this restore.
+    pub restore_id: String,
     pub job_id: String,
     pub job_name: String,
     /// Version root directory name used (e.g. `.sumsync-versions`).
@@ -167,6 +169,114 @@ pub struct VersionRestoreOutcome {
     pub preserved_existing_path: Option<RelPath>,
     /// Always `true` on success; restoring copies from the snapshot without removing or mutating it.
     pub original_snapshot_intact: bool,
+}
+
+/// Options controlling [`list_version_restore_history`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListVersionRestoreHistoryOptions {
+    /// Optional endpoint side filter (`left` or `right`).
+    pub side: Option<Side>,
+    /// Optional canonical relative path filter (matches records where `source_rel_path` or
+    /// `dest_rel_path` equals this path or is a strict segment-boundary descendant).
+    pub path: Option<RelPath>,
+    /// Optional terminal status filter (`completed`, `aborted`, or `failed`).
+    pub status: Option<RestoreStatus>,
+    /// Optional cap on returned records newest-first (`>= 1` when `Some`).
+    pub limit: Option<usize>,
+    /// Optional single restore record UUID (mutually exclusive with list-only filters
+    /// `side`, `path`, `status`, and `limit`).
+    pub restore_id: Option<String>,
+}
+
+impl ListVersionRestoreHistoryOptions {
+    /// Validates option combinations upfront before querying SQLite.
+    pub fn validate(&self) -> Result<(), RunnerError> {
+        if let Some(limit) = self.limit
+            && limit == 0
+        {
+            return Err(RunnerError::InvalidFlags("--limit must be >= 1".to_owned()));
+        }
+        if let Some(ref restore_id) = self.restore_id {
+            if restore_id.trim().is_empty() {
+                return Err(RunnerError::InvalidFlags(
+                    "--restore-id must not be empty".to_owned(),
+                ));
+            }
+            if self.side.is_some()
+                || self.path.is_some()
+                || self.status.is_some()
+                || self.limit.is_some()
+            {
+                return Err(RunnerError::InvalidFlags(
+                    "--restore-id cannot be combined with --side, --path, --status, or --limit"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Result returned by [`list_version_restore_history`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRestoreHistoryOutcome {
+    pub job_id: String,
+    pub job_name: String,
+    pub side_filter: Option<Side>,
+    pub path_filter: Option<RelPath>,
+    pub status_filter: Option<RestoreStatus>,
+    pub limit: Option<usize>,
+    pub restore_id_filter: Option<String>,
+    /// Persisted restore records ordered newest-first (or the single matched record when
+    /// `restore_id_filter` is `Some`).
+    pub restores: Vec<VersionRestoreRecord>,
+}
+
+/// Read-only query of persisted version snapshot restore history (`version_restores`) for a job
+/// (`docs/specs/cli.md` §11.4, `docs/specs/runner.md` §8.4).
+///
+/// Resolves `name_or_id` by unique job name first, then `job_id`, without acquiring locks,
+/// creating lock files, or opening storage endpoints, OS keyrings, or secret vaults.
+pub fn list_version_restore_history(
+    store: &StateStore,
+    name_or_id: &str,
+    options: &ListVersionRestoreHistoryOptions,
+) -> Result<VersionRestoreHistoryOutcome, RunnerError> {
+    options.validate()?;
+    let job = resolve_job(store, name_or_id)?;
+
+    let restores = if let Some(ref restore_id) = options.restore_id {
+        let Some(record) = store.get_version_restore(restore_id)? else {
+            return Err(RunnerError::RestoreNotFound(restore_id.clone()));
+        };
+        if record.job_id != job.job_id {
+            return Err(RunnerError::RestoreJobMismatch {
+                restore_id: restore_id.clone(),
+                expected_job_id: job.job_id,
+                actual_job_id: record.job_id,
+            });
+        }
+        vec![record]
+    } else {
+        let filter = VersionRestoreFilter {
+            side: options.side,
+            path: options.path.clone(),
+            status: options.status,
+            limit: options.limit,
+        };
+        store.list_version_restores(&job.job_id, &filter)?
+    };
+
+    Ok(VersionRestoreHistoryOutcome {
+        job_id: job.job_id,
+        job_name: job.name,
+        side_filter: options.side,
+        path_filter: options.path.clone(),
+        status_filter: options.status,
+        limit: options.limit,
+        restore_id_filter: options.restore_id.clone(),
+        restores,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -632,15 +742,9 @@ async fn execute_atomic_restore(
     }
 
     // Inspect live destination (no-follow via `SymlinkPolicy::Skip`) and enforce no-clobber /
-    // safe `--overwrite` preservation.
+    // safe `--overwrite` preservation before execution begins.
     let existing_dest = endpoint.stat(&dest_path).await?;
-    let mut preserved_victim: Option<(RelPath, String)> = None;
-    let mut write_expected_target = ExpectedEntryState::absent();
-    let mut in_place_overwrite = false;
-    let mut restore_journal: Option<ActiveRestoreJournal> = None;
-    let mut victim_moved = false;
-
-    if let Some(existing) = existing_dest {
+    if let Some(ref existing) = existing_dest {
         if existing.kind == EntryKind::Symlink {
             return Err(RunnerError::Storage(StorageError::PermissionDenied(
                 format!("refusing to restore onto symlink destination '{dest_path}'"),
@@ -660,9 +764,65 @@ async fn execute_atomic_restore(
                         .to_owned(),
             }));
         }
+    }
 
-        verify_no_active_lease(store, &job.job_id)?;
+    verify_no_active_lease(store, &job.job_id)?;
+
+    // All upfront validation, lock acquisition, snapshot selection, containment, and no-clobber
+    // checks have passed. Allocate `restore_id` and capture `started_at_ms` so every terminal
+    // execution outcome (`completed`, `aborted`, `failed`) is recorded in `version_restores`
+    // (unless a foreign SQLite lease or `LeaseLost` prevents mutating SQLite — Invariant I12).
+    let restore_id = Uuid::new_v4().to_string();
+    let started_at_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+    let make_history_record =
+        |status: RestoreStatus,
+         overwritten: bool,
+         preserved_existing_path: Option<RelPath>,
+         bytes_written: u64,
+         verified_hash: Option<ContentHash>,
+         journal_run_id: Option<String>,
+         finished_at_ms: i64,
+         error_summary: Option<String>| NewVersionRestore {
+            restore_id: restore_id.clone(),
+            job_id: job.job_id.clone(),
+            side: target_side,
+            version_folder: version_folder.to_owned(),
+            source_run_id: snapshot.run_id.clone(),
+            source_op_id: snapshot.op_id.clone(),
+            source_timestamp_ms: snapshot.timestamp_ms,
+            source_rel_path: snapshot.rel_path.clone(),
+            dest_rel_path: dest_path.clone(),
+            status,
+            overwritten,
+            preserved_existing_path,
+            bytes_written,
+            verified_hash,
+            journal_run_id,
+            started_at_ms,
+            finished_at_ms,
+            error_summary,
+        };
+
+    let mut preserved_victim: Option<(RelPath, String)> = None;
+    let mut write_expected_target = ExpectedEntryState::absent();
+    let mut in_place_overwrite = false;
+    let mut restore_journal: Option<ActiveRestoreJournal> = None;
+    let mut victim_moved = false;
+
+    if let Some(existing) = existing_dest {
         if options.cancel.is_cancelled() {
+            let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+            let rec = make_history_record(
+                RestoreStatus::Aborted,
+                false,
+                None,
+                0,
+                None,
+                None,
+                finish_ms,
+                Some(sanitize_restore_error_summary(&RunnerError::Cancelled)),
+            );
+            record_version_restore_best_effort(store, None, &rec);
             return Err(RunnerError::Cancelled);
         }
 
@@ -678,7 +838,7 @@ async fn execute_atomic_restore(
             // into the collision-free backup slot and overwrite `dest_path` conditionally in
             // place — NEVER vacating `dest_path` so a hard crash mid-restore cannot trigger
             // deletion propagation on the next `sync`.
-            let vpath = copy_existing_to_version_folder(
+            let vpath = match copy_existing_to_version_folder(
                 store,
                 &job.job_id,
                 endpoint.as_ref(),
@@ -689,7 +849,33 @@ async fn execute_atomic_restore(
                 &existing,
                 &options.cancel,
             )
-            .await?;
+            .await
+            {
+                Ok(vpath) => vpath,
+                Err(err) => {
+                    if !is_lease_or_lock_error(&err) {
+                        let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+                        let status = if is_abort_restore_error(&err, options.cancel.is_cancelled())
+                        {
+                            RestoreStatus::Aborted
+                        } else {
+                            RestoreStatus::Failed
+                        };
+                        let rec = make_history_record(
+                            status,
+                            false,
+                            None,
+                            0,
+                            None,
+                            None,
+                            finish_ms,
+                            Some(sanitize_restore_error_summary(&err)),
+                        );
+                        record_version_restore_best_effort(store, None, &rec);
+                    }
+                    return Err(err);
+                }
+            };
             preserved_victim = Some((vpath, backup_versioning.run_bucket));
             write_expected_target = expected_victim;
             in_place_overwrite = true;
@@ -746,7 +932,7 @@ async fn execute_atomic_restore(
                 }
                 Err(err) => {
                     if let Some(jr) = restore_journal.take() {
-                        if matches!(&err, RunnerError::LeaseLost { .. }) {
+                        if is_lease_or_lock_error(&err) {
                             // Never mutate SQLite after losing our fencing lease (Invariant I12).
                         } else {
                             // Mark `Aborted` ONLY on a definite pre-move refusal or when the live
@@ -780,13 +966,32 @@ async fn execute_atomic_restore(
                                     "vacating restore move failed with uncertain destination state; awaiting startup reconciliation",
                                 )
                             };
+                            let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+                            let restore_status = if dest_still_present
+                                && is_abort_restore_error(&err, options.cancel.is_cancelled())
+                            {
+                                RestoreStatus::Aborted
+                            } else {
+                                RestoreStatus::Failed
+                            };
+                            let rec = make_history_record(
+                                restore_status,
+                                false,
+                                None,
+                                0,
+                                None,
+                                Some(jr.run_id.clone()),
+                                finish_ms,
+                                Some(sanitize_restore_error_summary(&err)),
+                            );
                             finish_restore_journal(
                                 store,
                                 &jr,
                                 j_status,
                                 r_status,
                                 Some(msg),
-                                options.now_ms_override.unwrap_or_else(current_unix_ms),
+                                Some(&rec),
+                                finish_ms,
                             );
                         }
                     }
@@ -797,9 +1002,41 @@ async fn execute_atomic_restore(
     } else if let Some(parent) = dest_path.parent() {
         verify_no_active_lease(store, &job.job_id)?;
         if options.cancel.is_cancelled() {
+            let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+            let rec = make_history_record(
+                RestoreStatus::Aborted,
+                false,
+                None,
+                0,
+                None,
+                None,
+                finish_ms,
+                Some(sanitize_restore_error_summary(&RunnerError::Cancelled)),
+            );
+            record_version_restore_best_effort(store, None, &rec);
             return Err(RunnerError::Cancelled);
         }
-        endpoint.create_dir_all(&parent).await?;
+        if let Err(storage_err) = endpoint.create_dir_all(&parent).await {
+            let err = RunnerError::Storage(storage_err);
+            let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+            let status = if is_abort_restore_error(&err, options.cancel.is_cancelled()) {
+                RestoreStatus::Aborted
+            } else {
+                RestoreStatus::Failed
+            };
+            let rec = make_history_record(
+                status,
+                false,
+                None,
+                0,
+                None,
+                None,
+                finish_ms,
+                Some(sanitize_restore_error_summary(&err)),
+            );
+            record_version_restore_best_effort(store, None, &rec);
+            return Err(err);
+        }
     }
 
     // Perform the atomic, read-back-verified streaming restore write.
@@ -811,6 +1048,8 @@ async fn execute_atomic_restore(
     let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
     let mut write_stream_started = false;
     let mut write_committed = false;
+    let mut in_place_backup_moved_back = false;
+    let mut unverified_target_cleaned = false;
 
     let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
         verify_restore_lease(store, &job.job_id, active_lease.as_ref())?;
@@ -929,7 +1168,7 @@ async fn execute_atomic_restore(
         if receipt.bytes_written != snap_entry.size {
             if in_place_overwrite {
                 if let Some((ref vpath, _)) = preserved_victim {
-                    restore_in_place_from_backup(
+                    in_place_backup_moved_back = restore_in_place_from_backup(
                         store,
                         &job.job_id,
                         endpoint.as_ref(),
@@ -941,7 +1180,7 @@ async fn execute_atomic_restore(
                     .await;
                 }
             } else {
-                cleanup_unverified_restored_target(
+                unverified_target_cleaned = cleanup_unverified_restored_target(
                     store,
                     &job.job_id,
                     active_lease.as_ref(),
@@ -965,7 +1204,7 @@ async fn execute_atomic_restore(
         let Some(src_h) = source_hash else {
             if in_place_overwrite {
                 if let Some((ref vpath, _)) = preserved_victim {
-                    restore_in_place_from_backup(
+                    in_place_backup_moved_back = restore_in_place_from_backup(
                         store,
                         &job.job_id,
                         endpoint.as_ref(),
@@ -977,7 +1216,7 @@ async fn execute_atomic_restore(
                     .await;
                 }
             } else {
-                cleanup_unverified_restored_target(
+                unverified_target_cleaned = cleanup_unverified_restored_target(
                     store,
                     &job.job_id,
                     active_lease.as_ref(),
@@ -1018,7 +1257,7 @@ async fn execute_atomic_restore(
                 Err(err) => {
                     if in_place_overwrite {
                         if let Some((ref vpath, _)) = preserved_victim {
-                            restore_in_place_from_backup(
+                            in_place_backup_moved_back = restore_in_place_from_backup(
                                 store,
                                 &job.job_id,
                                 endpoint.as_ref(),
@@ -1030,7 +1269,7 @@ async fn execute_atomic_restore(
                             .await;
                         }
                     } else {
-                        cleanup_unverified_restored_target(
+                        unverified_target_cleaned = cleanup_unverified_restored_target(
                             store,
                             &job.job_id,
                             active_lease.as_ref(),
@@ -1051,7 +1290,7 @@ async fn execute_atomic_restore(
         if target_verified_hash.as_ref() != Some(&src_h) {
             if in_place_overwrite {
                 if let Some((ref vpath, _)) = preserved_victim {
-                    restore_in_place_from_backup(
+                    in_place_backup_moved_back = restore_in_place_from_backup(
                         store,
                         &job.job_id,
                         endpoint.as_ref(),
@@ -1063,7 +1302,7 @@ async fn execute_atomic_restore(
                     .await;
                 }
             } else {
-                cleanup_unverified_restored_target(
+                unverified_target_cleaned = cleanup_unverified_restored_target(
                     store,
                     &job.job_id,
                     active_lease.as_ref(),
@@ -1104,21 +1343,32 @@ async fn execute_atomic_restore(
 
     match write_res {
         Ok((bytes_written, verified_hash)) => {
-            if let Some(jr) = restore_journal.take() {
-                finish_restore_journal(
-                    store,
-                    &jr,
-                    JournalStatus::Done,
-                    RunStatus::Completed,
-                    None,
-                    options.now_ms_override.unwrap_or_else(current_unix_ms),
-                );
-            }
+            let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
             let (overwritten, preserved_existing_path) = match preserved_victim {
                 Some((vpath, _)) => (true, Some(vpath)),
                 None => (false, None),
             };
+            let journal_run_id = restore_journal.as_ref().map(|jr| jr.run_id.clone());
+            let history_rec = make_history_record(
+                RestoreStatus::Completed,
+                overwritten,
+                preserved_existing_path.clone(),
+                bytes_written,
+                verified_hash.clone(),
+                journal_run_id,
+                finish_ms,
+                None,
+            );
+            if let Some(jr) = restore_journal.take() {
+                finish_restore_journal_completed(store, &jr, &history_rec, finish_ms)?;
+            } else {
+                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .record_version_restore(None, &history_rec)
+                    .map_err(RunnerError::from_state)?;
+            }
             Ok(VersionRestoreOutcome {
+                restore_id,
                 job_id: job.job_id.clone(),
                 job_name: job.name.clone(),
                 version_folder: version_folder.to_owned(),
@@ -1133,30 +1383,49 @@ async fn execute_atomic_restore(
             })
         }
         Err(err) => {
-            let detected_lease_err = lease_err_cell
+            let mut detected_lease_err = lease_err_cell
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
+            let mut lease_conflict = detected_lease_err.is_some() || is_lease_or_lock_error(&err);
+            // Re-verify the SQLite lease BEFORE running cleanup/rollback or recording history.
+            // If a foreign lease or `LeaseLost` is detected here, record it in
+            // `detected_lease_err` and set `lease_conflict = true` so neither endpoint mutations
+            // nor SQLite `version_restores` writes happen, and the lease error is returned (I12).
+            if !lease_conflict
+                && let Err(state_err) =
+                    check_restore_lease_state(store, &job.job_id, active_lease.as_ref())
+            {
+                detected_lease_err = Some(state_err);
+                lease_conflict = true;
+            }
 
-            let mut rollback_safe = !victim_moved;
+            let committed_rollback_incomplete = write_committed
+                && if in_place_overwrite {
+                    !in_place_backup_moved_back
+                } else {
+                    !unverified_target_cleaned
+                };
+            let mut rollback_safe = !victim_moved && !committed_rollback_incomplete;
+            let mut kept_preserved_path: Option<RelPath> = None;
             // Never mutate the endpoint (temp cleanup or victim rollback) when a foreign SQLite
             // job lease is held or our own restore lease was lost (Invariant I12).
-            if detected_lease_err.is_none()
-                && verify_restore_lease(store, &job.job_id, active_lease.as_ref()).is_ok()
-            {
+            if !lease_conflict {
                 if write_stream_started {
                     let _ = endpoint.cleanup_temp_file(&dest_path, &restore_op_id).await;
                 }
 
                 if let Some((vpath, _)) = preserved_victim {
                     if in_place_overwrite {
-                        if !write_committed
+                        if in_place_backup_moved_back {
+                            kept_preserved_path = None;
+                        } else if !write_committed
                             && !is_uncertain_or_verification_restore_error(&err)
                             && !(write_stream_started
                                 && (matches!(err, RunnerError::Cancelled)
                                     || options.cancel.is_cancelled()))
                         {
-                            cleanup_unused_restore_backup_copy(
+                            let removed = cleanup_unused_restore_backup_copy(
                                 store,
                                 &job.job_id,
                                 endpoint.as_ref(),
@@ -1166,9 +1435,14 @@ async fn execute_atomic_restore(
                                 &write_expected_target,
                             )
                             .await;
+                            if !removed {
+                                kept_preserved_path = Some(vpath);
+                            }
+                        } else {
+                            kept_preserved_path = Some(vpath);
                         }
                     } else {
-                        rollback_safe = rollback_preserved_victim(
+                        let (safe, backup_kept) = rollback_preserved_victim(
                             store,
                             &job.job_id,
                             active_lease.as_ref(),
@@ -1178,12 +1452,45 @@ async fn execute_atomic_restore(
                             &dest_path,
                         )
                         .await;
+                        rollback_safe = safe && !committed_rollback_incomplete;
+                        if backup_kept {
+                            kept_preserved_path = Some(vpath);
+                        }
                     }
                 }
             }
 
-            if let Some(jr) = restore_journal.take() {
-                if detected_lease_err.is_none() {
+            let effective_err_for_history = if !lease_conflict && options.cancel.is_cancelled() {
+                &RunnerError::Cancelled
+            } else {
+                &err
+            };
+
+            if !lease_conflict {
+                let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+                let restore_status = if !rollback_safe {
+                    RestoreStatus::Failed
+                } else if is_abort_restore_error(
+                    effective_err_for_history,
+                    options.cancel.is_cancelled(),
+                ) {
+                    RestoreStatus::Aborted
+                } else {
+                    RestoreStatus::Failed
+                };
+                let summary = sanitize_restore_error_summary(effective_err_for_history);
+                let journal_run_id = restore_journal.as_ref().map(|jr| jr.run_id.clone());
+                let history_rec = make_history_record(
+                    restore_status,
+                    false,
+                    kept_preserved_path,
+                    0,
+                    None,
+                    journal_run_id,
+                    finish_ms,
+                    Some(summary),
+                );
+                if let Some(jr) = restore_journal.take() {
                     let (j_status, r_status, msg) = if rollback_safe {
                         (
                             JournalStatus::Aborted,
@@ -1203,12 +1510,17 @@ async fn execute_atomic_restore(
                         j_status,
                         r_status,
                         Some(msg),
-                        options.now_ms_override.unwrap_or_else(current_unix_ms),
+                        Some(&history_rec),
+                        finish_ms,
                     );
                 } else {
-                    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = guard.release_lease(&jr.lease);
+                    record_version_restore_best_effort(store, None, &history_rec);
                 }
+            } else if let Some(jr) = restore_journal.take() {
+                // Never mutate SQLite after losing our fencing lease (Invariant I12).
+                // `release_lease` is a fenced no-op if superseded.
+                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = guard.release_lease(&jr.lease);
             }
 
             if let Some(state_err) = detected_lease_err {
@@ -1222,6 +1534,8 @@ async fn execute_atomic_restore(
     }
 }
 
+/// Deletes an unverified committed restore target if it still matches `written_entry`.
+/// Returns `true` iff the unverified target was confirmed deleted.
 async fn cleanup_unverified_restored_target(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
@@ -1229,13 +1543,13 @@ async fn cleanup_unverified_restored_target(
     endpoint: &dyn StorageEndpoint,
     dest_path: &RelPath,
     written_entry: &FileEntry,
-) {
+) -> bool {
     if verify_restore_lease(store, job_id, active_lease).is_err() {
         debug!(
             path = %dest_path,
             "skipping unverified restored target cleanup because SQLite lease check failed"
         );
-        return;
+        return false;
     }
     let expected_written = ExpectedEntryState::from_entry(written_entry);
     if let Err(err) = endpoint
@@ -1247,6 +1561,9 @@ async fn cleanup_unverified_restored_target(
             error = %err,
             "best-effort cleanup of unverified restored target skipped"
         );
+        false
+    } else {
+        true
     }
 }
 
@@ -1511,6 +1828,9 @@ async fn read_back_hash(
     Ok(hasher.finalize())
 }
 
+/// Returns `(rollback_safe, backup_still_kept)`:
+/// - `rollback_safe` is `true` iff `dest_path` was restored or is confirmed occupied safely.
+/// - `backup_still_kept` is `true` iff `vpath` remains preserved in `version_folder`.
 async fn rollback_preserved_victim(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
@@ -1519,14 +1839,14 @@ async fn rollback_preserved_victim(
     version_folder: &str,
     vpath: &RelPath,
     dest_path: &RelPath,
-) -> bool {
+) -> (bool, bool) {
     if verify_restore_lease(store, job_id, active_lease).is_err() {
         debug!(
             from = %vpath,
             to = %dest_path,
             "skipping restore victim rollback because SQLite lease check failed"
         );
-        return false;
+        return (false, true);
     }
 
     // Strict no-clobber rollback (`ExpectedEntryState::absent()`): never delete an occupied
@@ -1541,7 +1861,7 @@ async fn rollback_preserved_victim(
                     to = %dest_path,
                     "aborting restore victim rollback before move because SQLite lease check failed"
                 );
-                return false;
+                return (false, true);
             }
             let expected_src = ExpectedEntryState::from_entry(&victim_entry);
             match endpoint
@@ -1563,7 +1883,7 @@ async fn rollback_preserved_victim(
                         vpath,
                     )
                     .await;
-                    true
+                    (true, false)
                 }
                 Err(err) => {
                     warn!(
@@ -1573,7 +1893,7 @@ async fn rollback_preserved_victim(
                         "rollback of overwritten destination skipped; prior destination remains preserved in version slot"
                     );
                     // Safe (no vacant-target window) iff `dest_path` is confirmed occupied.
-                    matches!(endpoint.stat(dest_path).await, Ok(Some(_)))
+                    (matches!(endpoint.stat(dest_path).await, Ok(Some(_))), true)
                 }
             }
         }
@@ -1583,7 +1903,7 @@ async fn rollback_preserved_victim(
                 to = %dest_path,
                 "preserved destination missing during rollback"
             );
-            matches!(endpoint.stat(dest_path).await, Ok(Some(_)))
+            (matches!(endpoint.stat(dest_path).await, Ok(Some(_))), false)
         }
         Err(err) => {
             warn!(
@@ -1592,13 +1912,14 @@ async fn rollback_preserved_victim(
                 error = %err,
                 "failed to stat preserved destination during rollback"
             );
-            false
+            (false, true)
         }
     }
 }
 
 /// Atomically replaces an unverified committed in-place restore target with its preserved backup
 /// copy `vpath` (never vacating `dest_path`) and removes empty backup parent directories.
+/// Returns `true` if the backup was moved back to `dest_path` (no longer in `version_folder`).
 async fn restore_in_place_from_backup(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
@@ -1607,15 +1928,15 @@ async fn restore_in_place_from_backup(
     vpath: &RelPath,
     dest_path: &RelPath,
     unverified_entry: &FileEntry,
-) {
+) -> bool {
     if verify_no_active_lease(store, job_id).is_err() {
-        return;
+        return false;
     }
     let Ok(Some(victim_entry)) = endpoint.stat(vpath).await else {
-        return;
+        return false;
     };
     if verify_no_active_lease(store, job_id).is_err() {
-        return;
+        return false;
     }
     let expected_src = ExpectedEntryState::from_entry(&victim_entry);
     let expected_tgt = ExpectedEntryState::from_entry(unverified_entry);
@@ -1625,6 +1946,9 @@ async fn restore_in_place_from_backup(
         .is_ok()
     {
         cleanup_empty_restore_parents(store, job_id, None, endpoint, version_folder, vpath).await;
+        true
+    } else {
+        false
     }
 }
 
@@ -1641,6 +1965,7 @@ fn is_uncertain_or_verification_restore_error(err: &RunnerError) -> bool {
 
 /// Removes an unused restore backup copy created for an atomic in-place overwrite when the
 /// overwrite aborted before committing and `dest_path` is confirmed unchanged.
+/// Returns `true` if the unused backup copy was deleted.
 async fn cleanup_unused_restore_backup_copy(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
@@ -1649,12 +1974,12 @@ async fn cleanup_unused_restore_backup_copy(
     vpath: &RelPath,
     dest_path: &RelPath,
     expected_original: &ExpectedEntryState,
-) {
+) -> bool {
     if verify_no_active_lease(store, job_id).is_err() {
-        return;
+        return false;
     }
     let Ok(Some(live)) = endpoint.stat(dest_path).await else {
-        return;
+        return false;
     };
     // Only discard the backup copy when the live destination still matches EVERY recorded
     // field of the original state (including `mtime_ms` and `ctag`, protecting SFTP/SMB/FAT32
@@ -1672,13 +1997,13 @@ async fn cleanup_unused_restore_backup_copy(
         || (expected_original.ctag.is_some() && expected_original.ctag != live.ctag)
         || (expected_original.file_id.is_some() && expected_original.file_id != live.file_id)
     {
-        return;
+        return false;
     }
     let Ok(Some(backup_entry)) = endpoint.stat(vpath).await else {
-        return;
+        return false;
     };
     if verify_no_active_lease(store, job_id).is_err() {
-        return;
+        return false;
     }
     let expected_backup = ExpectedEntryState::from_entry(&backup_entry);
     if endpoint
@@ -1687,6 +2012,9 @@ async fn cleanup_unused_restore_backup_copy(
         .is_ok()
     {
         cleanup_empty_restore_parents(store, job_id, None, endpoint, version_folder, vpath).await;
+        true
+    } else {
+        false
     }
 }
 
@@ -2962,23 +3290,53 @@ fn start_restore_journal(
     })
 }
 
+fn finish_restore_journal_completed(
+    store: &Arc<Mutex<StateStore>>,
+    jr: &ActiveRestoreJournal,
+    history_rec: &NewVersionRestore,
+    now_ms: i64,
+) -> Result<(), RunnerError> {
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    let res: Result<(), StateError> = (|| {
+        guard.transition_journal_status(&jr.lease, &jr.op_id, JournalStatus::Done, None, now_ms)?;
+        guard.update_sync_run(
+            &jr.lease,
+            &jr.run_id,
+            RunStatus::Completed,
+            SyncRunCounters::default(),
+            Some(now_ms),
+            None,
+        )?;
+        guard.record_version_restore(Some(&jr.lease), history_rec)?;
+        Ok(())
+    })();
+    if !matches!(res, Err(StateError::LeaseLost { .. })) {
+        let _ = guard.release_lease(&jr.lease);
+    }
+    res.map_err(RunnerError::from_state)
+}
+
 fn finish_restore_journal(
     store: &Arc<Mutex<StateStore>>,
     jr: &ActiveRestoreJournal,
     journal_status: JournalStatus,
     run_status: RunStatus,
     error_summary: Option<&str>,
+    history_rec: Option<&NewVersionRestore>,
     now_ms: i64,
 ) {
     let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = guard.transition_journal_status(
+    let j_res = guard.transition_journal_status(
         &jr.lease,
         &jr.op_id,
         journal_status,
         error_summary,
         now_ms,
     );
-    let _ = guard.update_sync_run(
+    if matches!(j_res, Err(StateError::LeaseLost { .. })) {
+        return;
+    }
+    let r_res = guard.update_sync_run(
         &jr.lease,
         &jr.run_id,
         run_status,
@@ -2986,7 +3344,305 @@ fn finish_restore_journal(
         Some(now_ms),
         error_summary,
     );
+    if matches!(r_res, Err(StateError::LeaseLost { .. })) {
+        return;
+    }
+    if let Some(rec) = history_rec
+        && let Err(err) = guard.record_version_restore(Some(&jr.lease), rec)
+    {
+        if matches!(err, StateError::LeaseLost { .. }) {
+            return;
+        }
+        warn!(
+            restore_id = %rec.restore_id,
+            error = %err,
+            "failed to record terminal version restore history"
+        );
+    }
     let _ = guard.release_lease(&jr.lease);
+}
+
+fn record_version_restore_best_effort(
+    store: &Arc<Mutex<StateStore>>,
+    lease: Option<&JobLease>,
+    record: &NewVersionRestore,
+) {
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(err) = guard.record_version_restore(lease, record)
+        && !matches!(
+            err,
+            StateError::LeaseLost { .. } | StateError::JobLocked { .. }
+        )
+    {
+        warn!(
+            restore_id = %record.restore_id,
+            error = %err,
+            "failed to record terminal version restore history"
+        );
+    }
+}
+
+fn is_lease_or_lock_error(err: &RunnerError) -> bool {
+    matches!(
+        err,
+        RunnerError::LeaseLost { .. }
+            | RunnerError::JobAlreadyRunning { .. }
+            | RunnerError::State(StateError::LeaseLost { .. } | StateError::JobLocked { .. })
+    )
+}
+
+fn is_abort_restore_error(err: &RunnerError, cancelled: bool) -> bool {
+    cancelled
+        || matches!(
+            err,
+            RunnerError::Cancelled | RunnerError::Storage(StorageError::PreconditionFailed { .. })
+        )
+}
+
+const MAX_RESTORE_ERROR_SUMMARY_CHARS: usize = 512;
+
+/// Produces a sanitized, secret-free single-line summary of a restore failure for persistence
+/// in `version_restores.error_summary`.
+fn sanitize_restore_error_summary(err: &RunnerError) -> String {
+    match err {
+        RunnerError::Cancelled => "restore cancelled".to_owned(),
+        RunnerError::Crypto(_) => "upload session crypto error (details redacted)".to_owned(),
+        RunnerError::Vault(_) => "secret vault error (details redacted)".to_owned(),
+        other => sanitize_secret_free_text(&other.to_string()),
+    }
+}
+
+const SENSITIVE_KV_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "sig",
+    "signature",
+    "authorization",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "tempauth",
+    "upload_url",
+    "uploadurl",
+];
+
+fn is_sensitive_kv_key(raw: &str) -> bool {
+    let normalized = raw
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    SENSITIVE_KV_KEYS.iter().any(|k| *k == normalized)
+}
+
+/// Redacts URL credentials/query tokens (bare, prefixed, angle-bracketed, or JSON-embedded),
+/// `Bearer`/`Basic`/`Authorization` tokens, and inline/whitespace-separated/JSON/`&`-delimited
+/// key-value secrets, normalizes control whitespace, and bounds length.
+fn sanitize_secret_free_text(raw: &str) -> String {
+    // 1. Replace control characters/newlines with spaces.
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+
+    // 2. Redact every `scheme://...` URL anywhere in the text (even after `url=`, `<`, `"`, `{`).
+    let urls_redacted = redact_all_urls_in_text(&collapsed);
+
+    // 3. Redact `Bearer`/`Basic`, `Authorization:`, whitespace-separated KV pairs, JSON KV pairs,
+    //    and `&`/`,`/`;`-delimited query/form KV segments.
+    let tokens: Vec<&str> = urls_redacted.split_whitespace().collect();
+    let mut out_tokens: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut redact_next = false;
+    let mut expect_sep_then_redact = false;
+
+    for tok in tokens {
+        let bare_lower = tok
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .to_ascii_lowercase();
+        if bare_lower == "bearer" || bare_lower == "basic" {
+            out_tokens.push(tok.to_owned());
+            redact_next = true;
+            expect_sep_then_redact = false;
+            continue;
+        }
+        if expect_sep_then_redact {
+            expect_sep_then_redact = false;
+            if tok == "=" || tok == ":" {
+                out_tokens.push(tok.to_owned());
+                redact_next = true;
+                continue;
+            }
+        }
+        if redact_next {
+            out_tokens.push("[redacted]".to_owned());
+            redact_next = false;
+            continue;
+        }
+        if !tok.contains(['=', ':']) && is_sensitive_kv_key(tok) {
+            out_tokens.push(tok.to_owned());
+            expect_sep_then_redact = true;
+            continue;
+        }
+
+        let (sanitized, next_is_secret) = redact_kv_segments_in_token(tok);
+        out_tokens.push(sanitized);
+        redact_next = next_is_secret;
+    }
+
+    let joined = out_tokens.join(" ");
+    if joined.chars().count() > MAX_RESTORE_ERROR_SUMMARY_CHARS {
+        let mut truncated: String = joined
+            .chars()
+            .take(MAX_RESTORE_ERROR_SUMMARY_CHARS.saturating_sub(3))
+            .collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        joined
+    }
+}
+
+/// Scans `text` for every `scheme://...` URL substring and redacts embedded userinfo and
+/// query/fragment components in place, even when preceded by prefixes (`url=`, `<`, `"`, `{`).
+fn redact_all_urls_in_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let sep_idx = cursor + rel_sep;
+
+        // Walk backward over RFC 3986 scheme bytes (`[A-Za-z0-9+.-]`).
+        let mut scheme_start = sep_idx;
+        while scheme_start > cursor {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let valid_scheme = scheme_start < sep_idx && bytes[scheme_start].is_ascii_alphabetic();
+        if !valid_scheme {
+            out.push_str(&text[cursor..sep_idx + 3]);
+            cursor = sep_idx + 3;
+            continue;
+        }
+
+        // Walk forward until whitespace or URL delimiter (`"`, `'`, `>`, `)`, `]`, `}`, `,`, `;`).
+        let after_sep = sep_idx + 3;
+        let mut url_end = after_sep;
+        while url_end < bytes.len() {
+            let b = bytes[url_end];
+            if b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'>' | b')' | b']' | b'}' | b',' | b';')
+            {
+                break;
+            }
+            url_end += 1;
+        }
+        // Keep trailing sentence period outside the URL.
+        while url_end > after_sep && bytes[url_end - 1] == b'.' {
+            url_end -= 1;
+        }
+
+        out.push_str(&text[cursor..scheme_start]);
+        let scheme = &text[scheme_start..sep_idx];
+        let body = &text[after_sep..url_end];
+        let (without_qf, had_qf) = match body.find(['?', '#']) {
+            Some(idx) => (&body[..idx], true),
+            None => (body, false),
+        };
+        let (authority, path) = match without_qf.find('/') {
+            Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
+            None => (without_qf, ""),
+        };
+        let clean_authority = match authority.rfind('@') {
+            Some(at_idx) => format!("[credentials-redacted]@{}", &authority[at_idx + 1..]),
+            None => authority.to_owned(),
+        };
+        out.push_str(scheme);
+        out.push_str("://");
+        out.push_str(&clean_authority);
+        out.push_str(path);
+        if had_qf {
+            out.push_str("?[redacted]");
+        }
+        cursor = url_end;
+    }
+
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Redacts sensitive key-value segments inside a single whitespace-delimited token, handling
+/// `&`/`,`/`;`-delimited query/form/JSON lists and returning `true` when the trailing sensitive
+/// key had no inline value (or ended in `Bearer`/`Basic`) so the next whitespace token is redacted.
+fn redact_kv_segments_in_token(tok: &str) -> (String, bool) {
+    let mut out = String::with_capacity(tok.len());
+    let mut next_is_secret = false;
+    let mut seg_start = 0usize;
+
+    let bytes = tok.as_bytes();
+    let mut idx = 0usize;
+    while idx <= bytes.len() {
+        let is_delim = idx == bytes.len() || matches!(bytes[idx], b'&' | b',' | b';');
+        if is_delim {
+            let seg = &tok[seg_start..idx];
+            let (redacted_seg, seg_needs_next) = redact_single_kv_segment(seg);
+            out.push_str(&redacted_seg);
+            if idx < bytes.len() {
+                out.push(bytes[idx] as char);
+            }
+            // Only a trailing empty/bearer value at the end of the token carries over to the
+            // next whitespace token.
+            next_is_secret = idx == bytes.len() && seg_needs_next;
+            seg_start = idx + 1;
+        }
+        idx += 1;
+    }
+
+    (out, next_is_secret)
+}
+
+fn redact_single_kv_segment(seg: &str) -> (String, bool) {
+    let Some(sep_idx) = seg.find(['=', ':']) else {
+        return (seg.to_owned(), false);
+    };
+    let sep = seg.as_bytes()[sep_idx] as char;
+    let raw_key = &seg[..sep_idx];
+    if !is_sensitive_kv_key(raw_key) {
+        return (seg.to_owned(), false);
+    }
+
+    let raw_val = &seg[sep_idx + 1..];
+    let val_core = raw_val.trim_matches(|c: char| matches!(c, '"' | '\'' | '}' | ']' | ')'));
+    if val_core.is_empty() {
+        // Key ends with `:` or `=` and value is in the next whitespace token (e.g.
+        // `"access_token": "ya29..."` or `password: secret`).
+        return (format!("{raw_key}{sep}"), true);
+    }
+
+    let trailing_closers: String = raw_val
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, '}' | ']' | ')'))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let bearer_prefix =
+        val_core.eq_ignore_ascii_case("bearer") || val_core.eq_ignore_ascii_case("basic");
+    (
+        format!("{raw_key}{sep}[redacted]{trailing_closers}"),
+        bearer_prefix,
+    )
 }
 
 fn check_restore_lease_state(
@@ -3092,5 +3748,76 @@ mod tests {
         assert!(msg.contains("side 'left' is 'onedrive://acct-a', which is remote"));
         assert!(msg.contains("the opposite side is remote too"));
         assert!(!msg.contains("--side"));
+    }
+
+    #[test]
+    fn sanitize_restore_error_summary_redacts_secrets_and_urls() {
+        let leaked = RunnerError::Storage(StorageError::Transient(
+            "upload failed at https://alice:super-secret@dav.example.com/files/a.txt?sig=tok123&access_token=abc Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 password=hunter2\nnext-line"
+                .to_owned(),
+        ));
+        let summary = sanitize_restore_error_summary(&leaked);
+        assert!(
+            !summary.contains("super-secret"),
+            "summary leaked userinfo: {summary}"
+        );
+        assert!(
+            !summary.contains("tok123"),
+            "summary leaked query sig: {summary}"
+        );
+        assert!(
+            !summary.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "summary leaked bearer: {summary}"
+        );
+        assert!(
+            !summary.contains("hunter2"),
+            "summary leaked password: {summary}"
+        );
+        assert!(
+            !summary.contains('\n'),
+            "summary must be single-line: {summary}"
+        );
+        assert!(
+            summary
+                .contains("https://[credentials-redacted]@dav.example.com/files/a.txt?[redacted]")
+        );
+
+        let perm_err = RunnerError::Storage(StorageError::PermissionDenied(
+            "Bearer raw-oauth-token".to_owned(),
+        ));
+        let perm_summary = sanitize_restore_error_summary(&perm_err);
+        assert!(!perm_summary.contains("raw-oauth-token"));
+        assert!(perm_summary.contains("[redacted]"));
+
+        // JSON / whitespace-separated key-value pairs, prefixed & angle-bracketed URLs, and `&` query segments.
+        let structured = sanitize_secret_free_text(
+            r#"{"access_token": "ya29.secret-json-tok", "refresh_token":"1//inline-refresh"} password: space-password token = spaced-eq-tok url=https://bob:url-pass@nas.local/dav/f.txt?sig=url-sig <https://carol:angle-pass@cloud.example/up?tempauth=angletok> foo=1&access_token=qtok&sig=qsig {"Authorization":"Bearer json-bearer-tok"}"#,
+        );
+        for leaked in [
+            "ya29.secret-json-tok",
+            "1//inline-refresh",
+            "space-password",
+            "spaced-eq-tok",
+            "url-pass",
+            "url-sig",
+            "angle-pass",
+            "angletok",
+            "qtok",
+            "qsig",
+            "json-bearer-tok",
+        ] {
+            assert!(
+                !structured.contains(leaked),
+                "sanitizer leaked `{leaked}` in: {structured}"
+            );
+        }
+        assert!(
+            structured
+                .contains("url=https://[credentials-redacted]@nas.local/dav/f.txt?[redacted]")
+        );
+        assert!(
+            structured.contains("<https://[credentials-redacted]@cloud.example/up?[redacted]>")
+        );
+        assert!(structured.contains("foo=1&access_token=[redacted]&sig=[redacted]"));
     }
 }

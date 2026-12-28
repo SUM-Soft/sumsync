@@ -11,9 +11,12 @@ use sumsync_model::{
 use sumsync_remote::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_RETRIES};
 use sumsync_runner::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, EndpointConfig,
-    ScanCounts, SyncOutcome, VersionListOutcome, VersionRestoreOutcome,
+    ScanCounts, SyncOutcome, VersionListOutcome, VersionRestoreHistoryOutcome,
+    VersionRestoreOutcome,
 };
-use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
+use sumsync_state::{
+    JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry, VersionRestoreRecord,
+};
 
 use crate::remote_store::{KnownHostsPolicy, RemoteConfig, RemoteProfileRecord, SftpAuthMethod};
 
@@ -37,6 +40,7 @@ pub struct JobDeleteReport {
     pub endpoint_files_touched: bool,
     pub baseline_entries_removed: usize,
     pub sync_runs_removed: usize,
+    pub version_restores_removed: usize,
     pub discarded_recovery_entries: usize,
     pub forced: bool,
     pub lock_file_removed: bool,
@@ -385,9 +389,10 @@ pub fn format_job_delete(report: &JobDeleteReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  SQLite metadata removed: baseline_entries={}, sync_runs={}, discarded_recovery_entries={}",
+        "  SQLite metadata removed: baseline_entries={}, sync_runs={}, version_restores={}, discarded_recovery_entries={}",
         report.baseline_entries_removed,
         report.sync_runs_removed,
+        report.version_restores_removed,
         report.discarded_recovery_entries
     );
     let _ = writeln!(
@@ -760,6 +765,7 @@ pub fn format_version_restore(outcome: &VersionRestoreOutcome) -> String {
         outcome.job_name,
         outcome.job_id
     );
+    let _ = writeln!(out, "  restore_id:  {}", outcome.restore_id);
     let _ = writeln!(
         out,
         "  snapshot:    {} run_id={} op_id={}",
@@ -787,6 +793,166 @@ pub fn format_version_restore(outcome: &VersionRestoreOutcome) -> String {
         outcome.version_folder
     );
     out
+}
+
+pub fn format_version_restore_history(outcome: &VersionRestoreHistoryOutcome) -> String {
+    if outcome.restore_id_filter.is_some()
+        && let Some(rec) = outcome.restores.first()
+    {
+        return format_version_restore_detail(&outcome.job_name, rec);
+    }
+
+    let mut out = String::new();
+    let mut filters = Vec::new();
+    if let Some(side) = outcome.side_filter {
+        filters.push(format!("side={}", side_label(side)));
+    }
+    if let Some(ref path) = outcome.path_filter {
+        filters.push(format!("path={path}"));
+    }
+    if let Some(status) = outcome.status_filter {
+        filters.push(format!("status={}", status.as_str()));
+    }
+    if let Some(limit) = outcome.limit {
+        filters.push(format!("limit={limit}"));
+    }
+    let filter_note = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", filters.join(", "))
+    };
+
+    if outcome.restores.is_empty() {
+        let _ = writeln!(
+            out,
+            "No version restore history found for job '{}' (id={}){filter_note}.",
+            outcome.job_name, outcome.job_id
+        );
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "Version restore history for '{}' (id={}){filter_note}: {} restore(s)",
+        outcome.job_name,
+        outcome.job_id,
+        outcome.restores.len()
+    );
+    let _ = writeln!(
+        out,
+        "{:<19} {:<9} {:<6} {:<11} {:>10}  {:<36}  {:<36}  PATH",
+        "TIMESTAMP (UTC)", "STATUS", "SIDE", "OVERWRITTEN", "BYTES", "SOURCE RUN ID", "RESTORE ID"
+    );
+    for rec in &outcome.restores {
+        let path_display = if rec.source_rel_path == rec.dest_rel_path {
+            rec.dest_rel_path.to_string()
+        } else {
+            format!("{} -> {}", rec.source_rel_path, rec.dest_rel_path)
+        };
+        let _ = writeln!(
+            out,
+            "{:<19} {:<9} {:<6} {:<11} {:>10}  {:<36}  {:<36}  {}",
+            format_utc_timestamp_ms(rec.started_at_ms),
+            rec.status.as_str(),
+            side_label(rec.side),
+            if rec.overwritten { "yes" } else { "no" },
+            rec.bytes_written,
+            rec.source_run_id,
+            rec.restore_id,
+            path_display,
+        );
+    }
+    out
+}
+
+fn format_version_restore_detail(job_name: &str, rec: &VersionRestoreRecord) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Restore ID:              {}", rec.restore_id);
+    let _ = writeln!(
+        out,
+        "Job:                     {} ({})",
+        job_name, rec.job_id
+    );
+    let _ = writeln!(out, "Status:                  {}", rec.status.as_str());
+    let _ = writeln!(out, "Side:                    {}", side_label(rec.side));
+    let _ = writeln!(out, "Version folder:          {}", rec.version_folder);
+    let _ = writeln!(out, "Source path:             {}", rec.source_rel_path);
+    let _ = writeln!(out, "Source run ID:           {}", rec.source_run_id);
+    let _ = writeln!(out, "Source op ID:            {}", rec.source_op_id);
+    let _ = writeln!(
+        out,
+        "Source timestamp (ms):   {} ({} UTC)",
+        rec.source_timestamp_ms,
+        format_utc_timestamp_ms(rec.source_timestamp_ms)
+    );
+    let _ = writeln!(out, "Destination path:        {}", rec.dest_rel_path);
+    let _ = writeln!(out, "Overwritten:             {}", rec.overwritten);
+    let _ = writeln!(
+        out,
+        "Preserved existing path: {}",
+        rec.preserved_existing_path
+            .as_ref()
+            .map_or("none", RelPath::as_str)
+    );
+    let _ = writeln!(out, "Bytes written:           {}", rec.bytes_written);
+    let verified_hash_str = rec.verified_hash.as_ref().map_or_else(
+        || "none".to_owned(),
+        |h| {
+            let alg = match h.alg {
+                HashAlgorithm::Blake3 => "blake3",
+                HashAlgorithm::QuickXor => "quick_xor",
+                HashAlgorithm::Sha256 => "sha256",
+            };
+            format!("{alg}:{}", h.value)
+        },
+    );
+    let _ = writeln!(out, "Verified hash:           {verified_hash_str}");
+    let _ = writeln!(
+        out,
+        "Journal run ID:          {}",
+        rec.journal_run_id.as_deref().unwrap_or("none")
+    );
+    let _ = writeln!(
+        out,
+        "Started (ms):            {} ({} UTC)",
+        rec.started_at_ms,
+        format_utc_timestamp_ms(rec.started_at_ms)
+    );
+    let _ = writeln!(
+        out,
+        "Finished (ms):           {} ({} UTC)",
+        rec.finished_at_ms,
+        format_utc_timestamp_ms(rec.finished_at_ms)
+    );
+    let _ = writeln!(
+        out,
+        "Error summary:           {}",
+        rec.error_summary.as_deref().unwrap_or("none")
+    );
+    out
+}
+
+fn format_utc_timestamp_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's exact Gregorian civil_from_days conversion.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
 const fn side_label(side: Side) -> &'static str {

@@ -12,7 +12,7 @@ use sumsync_remote::{
     RemoteProtocol, validate_connect_timeout_secs, validate_max_retries,
     validate_request_timeout_secs,
 };
-use sumsync_runner::{ConflictChoice, DEFAULT_MAX_CONCURRENCY};
+use sumsync_runner::{ConflictChoice, DEFAULT_MAX_CONCURRENCY, RestoreStatus};
 
 use crate::remote_store::{DEFAULT_SFTP_PORT, DEFAULT_SMB_PORT};
 
@@ -196,6 +196,8 @@ pub enum VersionsCommand {
     List(VersionsListArgs),
     /// Atomically restore a preserved file snapshot with read-back verification.
     Restore(VersionsRestoreArgs),
+    /// Inspect persisted snapshot restore history from SQLite (offline, read-only).
+    History(VersionsHistoryArgs),
 }
 
 /// `sumsync remote <subcommand>` actions (`docs/specs/remote.md` §8.2.3).
@@ -1177,6 +1179,63 @@ pub struct VersionsRestoreArgs {
     pub json: bool,
 }
 
+/// Arguments for `sumsync versions history`.
+#[derive(Debug, Args)]
+pub struct VersionsHistoryArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Restrict restore history to a single endpoint side (`left` or `right`).
+    #[arg(long, value_enum, conflicts_with = "restore_id")]
+    pub side: Option<SideArg>,
+
+    /// Filter restore history to records whose source or destination path equals or descends from `<REL_PATH>`.
+    #[arg(long, value_name = "REL_PATH", conflicts_with = "restore_id")]
+    pub path: Option<String>,
+
+    /// Restrict restore history to a single terminal status (`completed`, `aborted`, or `failed`).
+    #[arg(long, value_enum, conflicts_with = "restore_id")]
+    pub status: Option<RestoreStatusArg>,
+
+    /// Cap the number of newest-first restore records returned (`>= 1`).
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_positive_limit,
+        conflicts_with = "restore_id"
+    )]
+    pub limit: Option<usize>,
+
+    /// Inspect a single restore record by UUID in full detail (conflicts with `--side`, `--path`, `--status`, and `--limit`).
+    #[arg(
+        long,
+        value_name = "RESTORE_ID",
+        conflicts_with_all = ["side", "path", "status", "limit"]
+    )]
+    pub restore_id: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RestoreStatusArg {
+    Completed,
+    Aborted,
+    Failed,
+}
+
+impl From<RestoreStatusArg> for RestoreStatus {
+    fn from(value: RestoreStatusArg) -> Self {
+        match value {
+            RestoreStatusArg::Completed => Self::Completed,
+            RestoreStatusArg::Aborted => Self::Aborted,
+            RestoreStatusArg::Failed => Self::Failed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SideArg {
     Left,
@@ -1333,6 +1392,17 @@ pub fn parse_max_retries(raw: &str) -> Result<u32, String> {
     })?;
     validate_max_retries(count).map_err(|err| err.to_string())?;
     Ok(count)
+}
+
+pub fn parse_positive_limit(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --limit value '{raw}': expected an integer >= 1"))?;
+    if value == 0 {
+        return Err("--limit must be >= 1".to_owned());
+    }
+    Ok(value)
 }
 
 /// Parses `--versioning` CLI specifications:
@@ -2727,6 +2797,112 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["sumsync", "sync", "Home", "--max-retries", bad]).is_err(),
                 "sync must reject --max-retries {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_versions_history_flags_and_rejects_conflicts() {
+        let Command::Versions {
+            action: VersionsCommand::History(args),
+        } = Cli::try_parse_from([
+            "sumsync",
+            "versions",
+            "history",
+            "Home-Backup",
+            "--side",
+            "right",
+            "--path",
+            "docs",
+            "--status",
+            "completed",
+            "--limit",
+            "25",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected versions history");
+        };
+        assert_eq!(args.job, "Home-Backup");
+        assert_eq!(args.side, Some(SideArg::Right));
+        assert_eq!(args.path.as_deref(), Some("docs"));
+        assert_eq!(args.status, Some(RestoreStatusArg::Completed));
+        assert_eq!(args.limit, Some(25));
+        assert_eq!(args.restore_id, None);
+        assert!(args.json);
+
+        let Command::Versions {
+            action: VersionsCommand::History(detail),
+        } = Cli::try_parse_from([
+            "sumsync",
+            "versions",
+            "history",
+            "Home-Backup",
+            "--restore-id",
+            "11111111-2222-3333-4444-555555555555",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected versions history detail");
+        };
+        assert_eq!(
+            detail.restore_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert!(detail.json);
+
+        // Conflicting list filters with `--restore-id` and `--limit 0` must fail closed.
+        for bad in [
+            vec![
+                "sumsync",
+                "versions",
+                "history",
+                "Home",
+                "--restore-id",
+                "r1",
+                "--side",
+                "left",
+            ],
+            vec![
+                "sumsync",
+                "versions",
+                "history",
+                "Home",
+                "--restore-id",
+                "r1",
+                "--path",
+                "docs",
+            ],
+            vec![
+                "sumsync",
+                "versions",
+                "history",
+                "Home",
+                "--restore-id",
+                "r1",
+                "--status",
+                "aborted",
+            ],
+            vec![
+                "sumsync",
+                "versions",
+                "history",
+                "Home",
+                "--restore-id",
+                "r1",
+                "--limit",
+                "5",
+            ],
+            vec!["sumsync", "versions", "history", "Home", "--limit", "0"],
+            vec!["sumsync", "versions", "history", "Home", "--limit", "-1"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad.clone()).is_err(),
+                "expected clap parse error for {bad:?}"
             );
         }
     }

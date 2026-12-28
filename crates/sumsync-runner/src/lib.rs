@@ -37,10 +37,12 @@ pub use conflicts::{
     ResolveConflictsOptions, list_job_conflicts, resolve_endpoint_conflicts, resolve_job_conflicts,
     resolve_job_conflicts_with_endpoints,
 };
+pub use sumsync_state::{RestoreStatus, VersionRestoreRecord};
 pub use versions::{
-    ListVersionsOptions, RestoreVersionOptions, VersionListOutcome, VersionRestoreOutcome,
-    VersionSnapshot, list_endpoint_versions, list_job_versions, restore_endpoint_version,
-    restore_job_version,
+    ListVersionRestoreHistoryOptions, ListVersionsOptions, RestoreVersionOptions,
+    VersionListOutcome, VersionRestoreHistoryOutcome, VersionRestoreOutcome, VersionSnapshot,
+    list_endpoint_versions, list_job_versions, list_version_restore_history,
+    restore_endpoint_version, restore_job_version,
 };
 
 pub use crypto::{
