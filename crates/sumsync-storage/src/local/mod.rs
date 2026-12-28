@@ -2715,22 +2715,24 @@ impl StorageEndpoint for LocalEndpoint {
                     Err(err) => return Err(os::map_io_error(&err, &path)),
                 };
                 let mut children = Vec::with_capacity(entries.len());
+                let mut seen_nfc: HashSet<RelPath> = HashSet::with_capacity(entries.len());
                 for (child_os_name, _) in entries {
                     let Some(name_str) = child_os_name.to_str() else {
-                        return Err(StorageError::PreconditionFailed {
-                            path: path.clone(),
-                            reason: format!("non-UTF-8 child entry found inside '{path}'"),
-                        });
+                        return Err(StorageError::Permanent(format!(
+                            "non-UTF-8 child entry found inside '{path}'"
+                        )));
                     };
                     let child_seg = RelPath::from_segments([name_str]).map_err(|err| {
-                        StorageError::PreconditionFailed {
-                            path: path.clone(),
-                            reason: format!(
-                                "invalid child name '{name_str}' inside '{path}': {err}"
-                            ),
-                        }
+                        StorageError::Permanent(format!(
+                            "invalid child name '{name_str}' inside '{path}': {err}"
+                        ))
                     })?;
                     let child_rel = path.join_path(&child_seg);
+                    if !seen_nfc.insert(child_rel.clone()) {
+                        return Err(StorageError::Permanent(format!(
+                            "NFC normalization collision at '{child_rel}' inside '{path}'"
+                        )));
+                    }
                     let meta = match os::fstatat_nofollow(dir_fd.as_raw_fd(), &child_os_name) {
                         Ok(m) => m,
                         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -2774,24 +2776,26 @@ impl StorageEndpoint for LocalEndpoint {
                     Err(err) => return Err(os::map_io_error(&err, &path)),
                 };
                 let mut children = Vec::new();
+                let mut seen_nfc: HashSet<RelPath> = HashSet::new();
                 for item in read_dir {
                     let entry = item.map_err(|err| os::map_io_error(&err, &path))?;
                     let child_os_name = entry.file_name();
                     let Some(name_str) = child_os_name.to_str() else {
-                        return Err(StorageError::PreconditionFailed {
-                            path: path.clone(),
-                            reason: format!("non-UTF-8 child entry found inside '{path}'"),
-                        });
+                        return Err(StorageError::Permanent(format!(
+                            "non-UTF-8 child entry found inside '{path}'"
+                        )));
                     };
                     let child_seg = RelPath::from_segments([name_str]).map_err(|err| {
-                        StorageError::PreconditionFailed {
-                            path: path.clone(),
-                            reason: format!(
-                                "invalid child name '{name_str}' inside '{path}': {err}"
-                            ),
-                        }
+                        StorageError::Permanent(format!(
+                            "invalid child name '{name_str}' inside '{path}': {err}"
+                        ))
                     })?;
                     let child_rel = path.join_path(&child_seg);
+                    if !seen_nfc.insert(child_rel.clone()) {
+                        return Err(StorageError::Permanent(format!(
+                            "NFC normalization collision at '{child_rel}' inside '{path}'"
+                        )));
+                    }
                     let child_path = os::to_extended_path(&entry.path());
                     let meta = match fs::symlink_metadata(&child_path) {
                         Ok(m) => m,
@@ -2812,6 +2816,138 @@ impl StorageEndpoint for LocalEndpoint {
                     )?);
                 }
                 Ok(Some(children))
+            }
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        let guard = self.root_guard();
+        let state = self.runtime_state_snapshot();
+        let platform = state.platform;
+
+        run_blocking(move || {
+            ensure_root_available(&guard)?;
+            let canonical_root = &guard.canonical_root;
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let dir_fd =
+                    os::open_dir_nofollow_segments(guard.raw_fd(), &[]).map_err(|err| {
+                        if err.kind() == ErrorKind::NotFound {
+                            StorageError::RootUnavailable(format!(
+                                "root '{}' unavailable: {err}",
+                                canonical_root.display()
+                            ))
+                        } else {
+                            os::map_io_error(&err, canonical_root.display())
+                        }
+                    })?;
+                let entries = os::read_dir_fd(dir_fd.as_raw_fd()).map_err(|err| {
+                    if err.kind() == ErrorKind::NotFound {
+                        StorageError::RootUnavailable(format!(
+                            "root '{}' unavailable: {err}",
+                            canonical_root.display()
+                        ))
+                    } else {
+                        os::map_io_error(&err, canonical_root.display())
+                    }
+                })?;
+                let mut children = Vec::with_capacity(entries.len());
+                let mut seen_nfc: HashSet<RelPath> = HashSet::with_capacity(entries.len());
+                for (child_os_name, _) in entries {
+                    let Some(name_str) = child_os_name.to_str() else {
+                        return Err(StorageError::Permanent(
+                            "non-UTF-8 child entry found inside endpoint root".to_owned(),
+                        ));
+                    };
+                    let child_rel = RelPath::from_segments([name_str]).map_err(|err| {
+                        StorageError::Permanent(format!(
+                            "invalid child name '{name_str}' inside endpoint root: {err}"
+                        ))
+                    })?;
+                    if !seen_nfc.insert(child_rel.clone()) {
+                        return Err(StorageError::Permanent(format!(
+                            "NFC normalization collision at '{child_rel}' inside endpoint root"
+                        )));
+                    }
+                    let meta = match os::fstatat_nofollow(dir_fd.as_raw_fd(), &child_os_name) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            return Err(StorageError::PreconditionFailed {
+                                path: child_rel,
+                                reason: "child vanished concurrently during list_root_dir"
+                                    .to_owned(),
+                            });
+                        }
+                        Err(err) => return Err(os::map_io_error(&err, &child_rel)),
+                    };
+                    children.push(build_file_entry_at(
+                        dir_fd.as_raw_fd(),
+                        &child_os_name,
+                        child_rel,
+                        &meta,
+                        &platform,
+                    )?);
+                }
+                Ok(children)
+            }
+            #[cfg(windows)]
+            {
+                let dir_path = os::to_extended_path(canonical_root);
+                let read_dir = fs::read_dir(&dir_path).map_err(|err| {
+                    if err.kind() == ErrorKind::NotFound {
+                        StorageError::RootUnavailable(format!(
+                            "root '{}' unavailable: {err}",
+                            canonical_root.display()
+                        ))
+                    } else {
+                        os::map_io_error(&err, canonical_root.display())
+                    }
+                })?;
+                let mut children = Vec::new();
+                let mut seen_nfc: HashSet<RelPath> = HashSet::new();
+                for item in read_dir {
+                    let entry =
+                        item.map_err(|err| os::map_io_error(&err, canonical_root.display()))?;
+                    let child_os_name = entry.file_name();
+                    let Some(name_str) = child_os_name.to_str() else {
+                        return Err(StorageError::Permanent(
+                            "non-UTF-8 child entry found inside endpoint root".to_owned(),
+                        ));
+                    };
+                    let child_rel = RelPath::from_segments([name_str]).map_err(|err| {
+                        StorageError::Permanent(format!(
+                            "invalid child name '{name_str}' inside endpoint root: {err}"
+                        ))
+                    })?;
+                    if !seen_nfc.insert(child_rel.clone()) {
+                        return Err(StorageError::Permanent(format!(
+                            "NFC normalization collision at '{child_rel}' inside endpoint root"
+                        )));
+                    }
+                    let child_path = os::to_extended_path(&entry.path());
+                    let meta = match fs::symlink_metadata(&child_path) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            return Err(StorageError::PreconditionFailed {
+                                path: child_rel,
+                                reason: "child vanished concurrently during list_root_dir"
+                                    .to_owned(),
+                            });
+                        }
+                        Err(err) => return Err(os::map_io_error(&err, &child_rel)),
+                    };
+                    children.push(build_file_entry(
+                        &child_path,
+                        child_rel,
+                        &meta,
+                        false,
+                        &platform,
+                    )?);
+                }
+                Ok(children)
             }
         })
         .await

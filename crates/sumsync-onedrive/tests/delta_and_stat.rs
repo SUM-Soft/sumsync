@@ -621,3 +621,172 @@ async fn stat_returns_fresh_metadata_with_ctag_and_handles_404_deleted_subfolder
     })));
     assert_eq!(endpoint.stat(&rel("report.txt")).await.unwrap(), None);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn onedrive_list_dir_and_list_root_dir_contract() {
+    let server = MockGraphServer::start().await;
+    let endpoint = OneDriveEndpoint::new(
+        OneDriveEndpointConfig::personal_root("od-list-dir")
+            .with_root_path(rel("SyncRoot"))
+            .with_graph_config(GraphClientConfig::with_base_url(server.base_url())),
+        Arc::new(StaticTokenProvider::new("tok")),
+    )
+    .expect("endpoint");
+
+    // 1. Missing directory -> Ok(None).
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::NOT_FOUND,
+        "itemNotFound",
+        "Not found",
+    ));
+    assert!(endpoint.list_dir(&rel("missing")).await.unwrap().is_none());
+
+    // 2. Non-directory file -> Ok(None).
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "file-1",
+        "name": "notes.txt",
+        "parentReference": { "path": "/drive/root:/SyncRoot" },
+        "file": {},
+        "size": 12,
+        "eTag": "\"e1\""
+    })));
+    assert!(
+        endpoint
+            .list_dir(&rel("notes.txt"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Case-aliasing directory (`DOCS` when querying `docs`) -> Ok(None).
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "dir-upper",
+        "name": "DOCS",
+        "parentReference": { "path": "/drive/root:/SyncRoot" },
+        "folder": { "childCount": 1 },
+        "eTag": "\"e-upper\""
+    })));
+    assert!(endpoint.list_dir(&rel("docs")).await.unwrap().is_none());
+
+    // 4. Paginated regular directory listing (2 pages, non-recursive, deduping repeated item_id).
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "dir-10",
+        "name": "sub",
+        "parentReference": { "path": "/drive/root:/SyncRoot" },
+        "folder": { "childCount": 2 },
+        "eTag": "\"e-sub\""
+    })));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "value": [
+            {
+                "id": "child-1",
+                "name": "a.txt",
+                "file": {},
+                "size": 5,
+                "eTag": "\"ea-old\""
+            },
+            {
+                "id": "child-dir",
+                "name": "nested",
+                "folder": { "childCount": 3 },
+                "eTag": "\"enested\""
+            }
+        ],
+        "@odata.nextLink": format!("{}/me/drive/items/dir-10/children?skiptoken=p2", server.base_url())
+    })));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "value": [
+            {
+                "id": "child-1",
+                "name": "a.txt",
+                "file": {},
+                "size": 9,
+                "eTag": "\"ea-new\""
+            }
+        ]
+    })));
+
+    let entries = endpoint
+        .list_dir(&rel("sub"))
+        .await
+        .expect("list_dir ok")
+        .expect("sub exists");
+    let mut summary: Vec<(String, EntryKind, u64)> = entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind, e.size))
+        .collect();
+    summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        summary,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File, 9),
+            ("sub/nested".to_owned(), EntryKind::Directory, 0),
+        ]
+    );
+
+    // 5. Permission denied (HTTP 403) fails closed with StorageError::PermissionDenied.
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "dir-denied",
+        "name": "private",
+        "parentReference": { "path": "/drive/root:/SyncRoot" },
+        "folder": { "childCount": 1 },
+        "eTag": "\"e-priv\""
+    })));
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::FORBIDDEN,
+        "accessDenied",
+        "Access denied",
+    ));
+    assert!(matches!(
+        endpoint.list_dir(&rel("private")).await.unwrap_err(),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // 6. NFC collision between two distinct items fails closed with StorageError::Permanent.
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "dir-nfc",
+        "name": "nfc",
+        "parentReference": { "path": "/drive/root:/SyncRoot" },
+        "folder": { "childCount": 2 },
+        "eTag": "\"e-nfc\""
+    })));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "value": [
+            { "id": "nfc-1", "name": "Caf\u{00E9}.txt", "file": {}, "size": 3, "eTag": "\"e1\"" },
+            { "id": "nfc-2", "name": "Cafe\u{0301}.txt", "file": {}, "size": 4, "eTag": "\"e2\"" }
+        ]
+    })));
+    assert!(matches!(
+        endpoint.list_dir(&rel("nfc")).await.unwrap_err(),
+        StorageError::Permanent(_)
+    ));
+
+    // 7. list_root_dir on subfolder root resolves root_path and lists immediate children.
+    server.enqueue(MockResponse::ok_json(&json!({
+        "id": "root-sub-id",
+        "name": "SyncRoot",
+        "parentReference": { "path": "/drive/root:" },
+        "folder": { "childCount": 1 },
+        "eTag": "\"e-root\""
+    })));
+    server.enqueue(MockResponse::ok_json(&json!({
+        "value": [
+            { "id": "top-1", "name": "readme.md", "file": {}, "size": 7, "eTag": "\"er\"" }
+        ]
+    })));
+    let root_entries = endpoint.list_root_dir().await.expect("list_root_dir ok");
+    assert_eq!(root_entries.len(), 1);
+    assert_eq!(root_entries[0].path, rel("readme.md"));
+
+    // 8. Missing subfolder root on list_root_dir returns RootUnavailable.
+    server.enqueue(MockResponse::graph_error(
+        StatusCode::NOT_FOUND,
+        "itemNotFound",
+        "Not found",
+    ));
+    assert!(matches!(
+        endpoint.list_root_dir().await.unwrap_err(),
+        StorageError::RootUnavailable(_)
+    ));
+}

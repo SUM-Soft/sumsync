@@ -3746,3 +3746,89 @@ async fn read_stream_handles_omitted_attr_size_and_fails_on_truncation_or_growth
 
     env.server.shutdown();
 }
+
+#[tokio::test]
+async fn sftp_list_dir_and_list_root_dir_contract() {
+    let env = TestEnv::new(true).await;
+    env.seed_local("top.txt", b"top");
+    env.seed_local("sub/a.txt", b"alpha");
+    env.seed_local("sub/nested/deep.txt", b"deep");
+    std::fs::create_dir_all(env.root.join("empty")).unwrap();
+
+    let ep = env.endpoint();
+    ep.probe_root().await.expect("probe succeeds");
+
+    // 1. Missing directory, regular file, and path under a regular-file ancestor return Ok(None).
+    assert!(ep.list_dir(&rel("missing")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("top.txt")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("top.txt/child")).await.unwrap().is_none());
+
+    // 2. Empty directory returns Ok(Some([])).
+    let empty = ep
+        .list_dir(&rel("empty"))
+        .await
+        .unwrap()
+        .expect("empty exists");
+    assert_eq!(empty.len(), 0);
+
+    // 3. Non-recursive listing of `sub`.
+    let sub = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+    let mut sub_summary: Vec<(String, EntryKind)> = sub
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_summary,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    // 4. list_root_dir lists immediate root entries non-recursively.
+    let root = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<String> = root.iter().map(|e| e.path.as_str().to_owned()).collect();
+    root_names.sort();
+    assert_eq!(
+        root_names,
+        vec!["empty".to_owned(), "sub".to_owned(), "top.txt".to_owned()]
+    );
+
+    // 5. Symlink handling: symlink child is reported without following, list_dir on symlink returns
+    //    Ok(None), and symlink ancestor fails closed with PermissionDenied.
+    let link_path = env.root.join("sub/dir_link");
+    if try_create_symlink(&env.root.join("sub/nested"), &link_path) {
+        let with_link = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+        assert!(
+            with_link
+                .iter()
+                .any(|e| e.path == rel("sub/dir_link") && e.kind == EntryKind::Symlink)
+        );
+        assert!(ep.list_dir(&rel("sub/dir_link")).await.unwrap().is_none());
+        assert!(matches!(
+            ep.list_dir(&rel("sub/dir_link/deep.txt"))
+                .await
+                .unwrap_err(),
+            StorageError::PermissionDenied(_)
+        ));
+    }
+
+    // 6. NFC collision fails closed with StorageError::Permanent when host FS allows distinct NFC/NFD.
+    let nfc_dir = env.root.join("nfc_box");
+    std::fs::create_dir_all(&nfc_dir).unwrap();
+    std::fs::write(nfc_dir.join("Caf\u{00E9}.txt"), b"nfc").unwrap();
+    let wrote_distinct = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(nfc_dir.join("Cafe\u{0301}.txt"))
+        .is_ok();
+    if wrote_distinct {
+        assert!(matches!(
+            ep.list_dir(&rel("nfc_box")).await.unwrap_err(),
+            StorageError::Permanent(_)
+        ));
+    }
+
+    env.server.shutdown();
+}

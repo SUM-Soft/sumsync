@@ -33,8 +33,8 @@ sumsync audit <run-id> --json
 sumsync conflicts list "Home-Backup" [--run-id <run-id>] [--json]
 sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|newer> [--concurrency <N>] [--non-interactive] [--force-delete-override] [--json]
 sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--concurrency <N>] [--non-interactive] [--force-delete-override] [--json]
-sumsync versions list "Home-Backup" [--side <left|right>] [--path <rel-path>] [--json]
-sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
+sumsync versions list "Home-Backup" [--side <left|right>] [--path <rel-path>] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
+sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
 
 # Authenticate Microsoft account (v0.3+: PKCE or --device-code)
 sumsync auth login onedrive --name home
@@ -166,30 +166,34 @@ sumsync conflicts resolve <job> --all --choose <left|right|keep-both|newer> [--n
 ### 11.4 Version Snapshot Inspection & Atomic Restore (`sumsync versions list` / `restore`)
 
 ```bash
-sumsync versions list <job> [--side <left|right>] [--path <rel-path>] [--json]
-sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
+sumsync versions list <job> [--side <left|right>] [--path <rel-path>] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
+sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--connect-timeout <SECS>] [--request-timeout <SECS>] [--max-retries <COUNT>] [--vault <PATH>] [--keyfile <PATH>] [--json]
 ```
 
 - **Version Root Resolution:**
   - Uses `folder_name` when the job's `versioning` policy is `MoveToTrashFolder { folder_name, .. }`.
   - Falls back to `DEFAULT_VERSIONS_FOLDER` (`.sumsync-versions`) when the job's current policy is `OsRecycleBin` or `PermanentDelete`, allowing inspection and safe restore/overwrite of historical `.sumsync-versions` snapshots without risking silent data loss.
+- **Full Local, Remote & OneDrive Endpoint Support:**
+  - Works uniformly across Local (`local://`), OneDrive (`onedrive://`), and NAS/Cloud (`sftp://`, `smb://`, `s3://`, `webdav://`) endpoints, including mixed Local ↔ Remote / OneDrive and Remote ↔ Remote jobs.
+  - Pure Local ↔ Local jobs (and mixed jobs restricted via `--side <local-side>`) stay on the fast local path and NEVER open the OS keyring, encrypted vault, or account/remote registries.
+  - When any scanned side is remote or OneDrive, endpoints are constructed with `SymlinkPolicy::Skip` (strict no-follow regardless of the job's sync symlink policy) and routed through `list_endpoint_versions` / `restore_endpoint_version`, honoring `--connect-timeout`, `--request-timeout`, `--max-retries`, `--vault`, and `--keyfile` plus cooperative `SIGINT`/`SIGTERM` cancellation.
 
 #### Listing Version Snapshots (`sumsync versions list`)
 
 - **Target Resolution (Read-Only):** Resolves `<job>` by unique job name first, then by `job_id` (consistent with `job show`, `conflicts list`, `plan`, and `sync`). Fails with `RunnerError::JobNotFound` without acquiring write locks or creating lock files if no matching job exists.
 - **Argument & Filter Semantics:**
-  - `--side <left|right>` limits scanning to a single local endpoint (the opposite endpoint does not need to be mounted). When omitted, scans both local endpoints.
-  - **Mixed local/remote endpoint jobs:** Version snapshots live under `<version_root>` on each endpoint side, and snapshot inspection is implemented only against local filesystem endpoints. When the scanned side is remote (e.g., `onedrive://`), `sumsync versions list` fails closed with `RunnerError::UnsupportedEndpoint` naming the offending endpoint — and, when the opposite side is local, suggesting `--side <left|right>` — rather than silently listing only the local side (which would mislead users into thinking remote-side snapshots do not exist). `--side <local side>` scans only that endpoint and succeeds; when both sides are remote, it fails closed without a side hint.
+  - `--side <left|right>` limits scanning to a single endpoint side (the opposite endpoint does not need to be mounted or reachable). When omitted, scans both endpoints.
   - `--path <rel-path>` is validated and NFC-normalized upfront via `RelPath::new` (rejecting empty paths, leading/trailing `/`, empty segments, `.`/`..` traversal segments, and NUL bytes). Matches snapshots whose canonical `rel_path` equals `<rel-path>` OR is a strict segment-boundary descendant of `<rel-path>` (`rel_path.is_descendant_of(&filter)`).
-- **Canonical-Root & Symlink Containment:**
-  - Canonicalizes each scanned endpoint root (`StorageError::RootUnavailable` if the endpoint root itself is missing/unmounted).
-  - If `<canonical_root>/<version_folder>` does not exist, returns zero snapshots for that side cleanly.
-  - If `<canonical_root>/<version_folder>` is a symlink/Windows reparse point or resolves outside `<canonical_root>`, fails closed with `StorageError::PermissionDenied`.
-  - Walks `<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>` strictly using `symlink_metadata` without following symlinks or reparse points:
-    - Skips non-matching bucket names, symlink/reparse-point `<run_bucket>` or `<op_id>` entries, and any directory whose canonical path escapes `canonical_version_root`.
+- **Scoped Traversal, Canonical-Root & Symlink Containment:**
+  - On remote and OneDrive endpoints, walks **only** `<version_folder>` via `StorageEndpoint::stat` + `StorageEndpoint::list_dir` with cooperative cancellation (zero full-root `scan(None)` calls, supporting delta-capable OneDrive endpoints and large remote trees cleanly).
+  - On local endpoints, canonicalizes each scanned endpoint root (`StorageError::RootUnavailable` if the endpoint root itself is missing/unmounted).
+  - If `<version_folder>` does not exist, returns zero snapshots for that side cleanly.
+  - If `<version_folder>` is a symlink/Windows reparse point or resolves outside the canonical root, fails closed with `StorageError::PermissionDenied`.
+  - Walks `<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>` strictly without following symlinks or reparse points:
+    - Skips non-matching bucket names, symlink/reparse-point `<run_bucket>` or `<op_id>` entries, and any directory escaping the version root.
     - Never descends into symlinked entries inside `<op_id>/`; reports them as `kind = "symlink"` (`size = 0`) without dereferencing their target.
     - Reports regular files (`kind = "file"`, byte `size`) and empty leaf directories (`kind = "directory"`, `size = 0`); omits non-empty intermediate container directories created to hold nested files.
-    - Fails closed with `StorageError::Permanent` if multiple raw siblings normalize to the same NFC `RelPath` within a directory.
+    - Fails closed with `StorageError::Permanent` if multiple raw siblings normalize to the same NFC `RelPath` within a directory, and `StorageError::PermissionDenied` on unreadable directories.
 - **Deterministic Newest-First Ordering:**
   - Orders snapshots newest-first by:
     1. Bucket UTC timestamp `timestamp_ms` DESC (`YYYY-MM-DD_HH-MM-SS`, exact calendar date validation)
@@ -220,8 +224,7 @@ sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-i
   4. Releases the OS lock handle cleanly on completion or error without unlinking the lock file (unless the job row was confirmed absent under the lock).
   - **Baseline Isolation:** Restoring a version snapshot modifies ONLY the target endpoint (and preserves any overwritten file in `<version_folder>`); it MUST NOT mutate SQLite `baseline_entries` or `sync_runs` so the next `sumsync plan` / `sumsync sync` propagates or flags conflicts cleanly via 3-way diff.
 - **Deterministic Selection & Ambiguity Guards:**
-  - **Mixed local/remote endpoint jobs:** Same fail-closed contract as listing — when the scanned side is remote (e.g., `onedrive://`), `sumsync versions restore` fails closed with `RunnerError::UnsupportedEndpoint` (suggesting `--side <left|right>` when the opposite side is local); restoring from remote-side snapshots is unsupported until remote snapshot transfer is implemented.
-  - Matches snapshots whose exact canonical `rel_path` equals `<rel-path>`, filtered by optional `--side`, `--run-id`, and `--op-id`.
+  - Matches snapshots whose exact canonical `rel_path` equals `<rel-path>`, filtered by optional `--side`, `--run-id`, and `--op-id` across Local, OneDrive, and remote endpoints (via scoped `<version_folder>` traversal).
   - Fails closed with `RunnerError::VersionNotFound` when zero snapshots match.
   - **Cross-Side Ambiguity:** When `--side` is omitted and matching snapshots exist on BOTH `left` and `right`, fails closed with `RunnerError::AmbiguousVersionSide` requesting explicit `--side left` or `--side right`.
   - **Within-Side Selection:**
@@ -231,9 +234,9 @@ sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-i
     - When neither `--run-id` nor `--op-id` is specified, selects the newest snapshot if it sits in a strictly newer timestamp second than the runner-up, OR if all candidates tied at the newest second are tracked in `sync_runs` (and `transfer_journal` when sharing a `run_id`) with a strictly greater `(clamped_started_at_ms, fencing_token, op_index)`; otherwise fails closed with `RunnerError::AmbiguousVersionSelection` requesting `--run-id` / `--op-id`.
   - Fails closed with `RunnerError::UnsupportedSnapshotKind` if the selected snapshot is not a regular file (`EntryKind::Symlink` or `EntryKind::Directory`).
 - **Containment & Case-Aliasing Guards:**
-  - Opens the target `LocalEndpoint` with `SymlinkPolicy::Skip` (strict no-follow) and calls `probe_root()` (validating root availability and dynamic macOS APFS case-sensitivity probing).
+  - Opens the target endpoint with `SymlinkPolicy::Skip` (strict no-follow) and calls `probe_root()` (validating root availability and dynamic case-sensitivity / atomicity probing).
   - Rejects symlink/junction ancestors along both source snapshot and destination paths (`StorageError::PermissionDenied`), non-directory destination ancestors, and overwriting a symlink sitting directly at the destination path.
-  - On case-insensitive endpoints (`!capabilities.is_case_sensitive()`), rejects case-aliasing collisions at any ancestor segment or the destination leaf (different exact NFC name folding identically under `capabilities.case_folding`) both with and without `--overwrite`.
+  - On case-insensitive endpoints (`!capabilities.is_case_sensitive()`), rejects case-aliasing collisions at any ancestor segment or the destination leaf (different exact NFC name folding identically under `capabilities.case_folding`) both with and without `--overwrite`, inspecting only the relevant ancestor/target parent directories via `list_root_dir` / `list_dir` (zero full-root `scan(None)` calls).
 - **No-Clobber, Safe `--overwrite`, & Rollback:**
   - Without `--overwrite`: fails closed with `RunnerError::DestinationExists` if an entry already exists at destination (`<rel-path>` or `--to <dest-rel-path>`).
   - With `--overwrite`: if an entry (regular file, or directory when `supports_dir_move`) exists at destination, FIRST moves it via `move_entry_if_unchanged` into a fresh collision-free version slot `<version_folder>/<YYYY-MM-DD_HH-MM-SS>_restore-<uuid>/<restore_op_id>/<dest-rel-path>`.

@@ -485,6 +485,161 @@ impl RawListingTree {
     }
 }
 
+/// Non-recursive directory listing (`StorageEndpoint::list_dir` / `list_root_dir`) using
+/// delimiter-based `ListObjectsV2` (`recursive(false)`), enforcing NFC normalization and failing
+/// closed on NFC or file/directory collisions (`docs/specs/storage.md` §4).
+#[allow(clippy::too_many_lines)]
+async fn list_dir_impl(
+    endpoint: &S3Endpoint,
+    path: Option<&RelPath>,
+) -> Result<Option<Vec<FileEntry>>, StorageError> {
+    let op = endpoint.operator().await?;
+    let (list_wire, prefix_no_slash, is_root) = match path {
+        Some(p) => {
+            let wire = endpoint.wire_path(p);
+            let dir_wire = dir_wire_path(&wire);
+            let pfx = dir_wire.trim_matches('/').to_owned();
+            (dir_wire, pfx, false)
+        }
+        None => ("/".to_owned(), String::new(), true),
+    };
+
+    let (list_res, list_cap) = with_s3_http_context(S3HttpRequestOverrides::default(), async {
+        let mut lister = pin!(op.lister_with(&list_wire).recursive(false).await?);
+        let mut entries = Vec::new();
+        while let Some(entry) = poll_fn(|cx| lister.as_mut().poll_next(cx)).await {
+            entries.push(entry?);
+        }
+        Ok::<_, opendal::Error>(entries)
+    })
+    .await;
+    let raw_entries = list_res.map_err(|err| map_s3_error(&err, &list_cap, path, is_root))?;
+    if let Some(status) = list_cap.last_status
+        && status >= 400
+    {
+        return Err(crate::common::classify_remote_failure(
+            crate::common::RemoteFailureKind::from_http_status(status),
+            format!(
+                "HTTP {status} listing S3 bucket '{}' prefix '{}'",
+                endpoint.config.bucket, endpoint.normalized_root
+            ),
+            path.cloned(),
+            list_cap.last_retry_after_secs,
+        ));
+    }
+
+    let mut saw_self_marker = false;
+    let mut files: HashMap<String, Metadata> = HashMap::new();
+    let mut dirs: HashMap<String, Option<Metadata>> = HashMap::new();
+    let mut all_raw: BTreeSet<String> = BTreeSet::new();
+
+    for item in raw_entries {
+        let item_path = item.path().trim_start_matches('/');
+        if item_path.is_empty() {
+            continue;
+        }
+        let trimmed_no_slash = item_path.trim_end_matches('/');
+        if !is_root && trimmed_no_slash == prefix_no_slash {
+            saw_self_marker = true;
+            continue;
+        }
+        let child_part = if is_root {
+            item_path
+        } else if let Some(rest) = item_path.strip_prefix(&format!("{prefix_no_slash}/")) {
+            rest
+        } else {
+            continue;
+        };
+        let is_dir_entry = child_part.ends_with('/') || item.metadata().is_dir();
+        let raw_seg = child_part.trim_end_matches('/');
+        if raw_seg.is_empty() || raw_seg.contains('/') {
+            continue;
+        }
+        all_raw.insert(raw_seg.to_owned());
+        if is_dir_entry {
+            dirs.insert(raw_seg.to_owned(), Some(item.metadata().clone()));
+        } else {
+            files.insert(raw_seg.to_owned(), item.metadata().clone());
+        }
+    }
+
+    if !is_root && !saw_self_marker && files.is_empty() && dirs.is_empty() {
+        return Ok(None);
+    }
+
+    let normalization = normalize_sibling_names(all_raw.iter());
+    for issue in normalization.issues {
+        match issue {
+            ScanIssue::NormalizationCollision {
+                normalized_path,
+                raw_names,
+            } => {
+                let full_path = match path {
+                    Some(p) => p.join_path(&normalized_path),
+                    None => normalized_path,
+                };
+                return Err(StorageError::Permanent(format!(
+                    "NFC normalization collision at '{full_path}': {raw_names:?}"
+                )));
+            }
+            ScanIssue::InvalidLocalPath { raw_path, reason } => {
+                return Err(StorageError::Permanent(format!(
+                    "invalid S3 child name '{raw_path}': {reason}"
+                )));
+            }
+            ScanIssue::PermissionDenied { .. } => {}
+        }
+    }
+
+    let mut children = Vec::with_capacity(normalization.unique.len());
+    let mut new_raw_rels: Vec<(RelPath, String)> = Vec::new();
+    for (seg_rel, raw_seg) in normalization.unique {
+        let child_rel = match path {
+            Some(p) => p.join_path(&seg_rel),
+            None => seg_rel,
+        };
+        let raw_rel_str = if prefix_no_slash.is_empty() {
+            raw_seg.clone()
+        } else {
+            format!("{prefix_no_slash}/{raw_seg}")
+        };
+        if raw_rel_str != child_rel.as_str() {
+            new_raw_rels.push((child_rel.clone(), raw_rel_str));
+        }
+
+        let is_file = files.contains_key(&raw_seg);
+        let is_dir = dirs.contains_key(&raw_seg);
+        if is_file && is_dir {
+            return Err(StorageError::Permanent(format!(
+                "S3 key/prefix collision at '{child_rel}' (both file object and directory prefix exist)"
+            )));
+        }
+        if is_dir {
+            let entry = match dirs.get(&raw_seg).and_then(Option::as_ref) {
+                Some(meta) => {
+                    let mut e = entry_from_metadata(&child_rel, meta, None);
+                    e.kind = EntryKind::Directory;
+                    e.size = 0;
+                    e
+                }
+                None => synthetic_dir_entry(&child_rel),
+            };
+            children.push(entry);
+        } else if let Some(meta) = files.get(&raw_seg) {
+            children.push(entry_from_metadata(&child_rel, meta, None));
+        }
+    }
+
+    if !new_raw_rels.is_empty() {
+        let mut st = endpoint.write_state();
+        for (rel_p, raw_p) in new_raw_rels {
+            st.raw_rel.insert(rel_p, raw_p);
+        }
+    }
+
+    Ok(Some(children))
+}
+
 // ============================================================================
 // StorageEndpoint implementation
 // ============================================================================
@@ -735,6 +890,19 @@ impl StorageEndpoint for S3Endpoint {
         let op = self.operator().await?;
         let wire = self.wire_path(path);
         stat_wire(op, path, &wire, false).await
+    }
+
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        list_dir_impl(self, Some(path)).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        list_dir_impl(self, None).await?.ok_or_else(|| {
+            StorageError::RootUnavailable(format!(
+                "S3 bucket '{}' prefix '{}' is unavailable",
+                self.config.bucket, self.normalized_root
+            ))
+        })
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {

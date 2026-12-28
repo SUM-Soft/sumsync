@@ -826,3 +826,252 @@ async fn cli_onedrive_plan_and_sync_honor_max_retries_override() {
 
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn cli_onedrive_versions_list_and_restore_e2e() {
+    let env = OneDriveCliTestEnv::new("versions_e2e");
+
+    let identity = MockGraphServer::start_with_handler(move |_req| {
+        MockResponse::ok_json(&json!({
+            "token_type": "Bearer",
+            "scope": "offline_access Files.ReadWrite",
+            "expires_in": 3600,
+            "access_token": "CLI_OD_VERSIONS_ACCESS_TOKEN",
+            "refresh_token": "CLI_OD_VERSIONS_REFRESH_TOKEN"
+        }))
+    })
+    .await;
+    let authority_origin = identity
+        .base_url()
+        .strip_suffix("/v1.0")
+        .expect("identity base_url ends with /v1.0")
+        .to_owned();
+    let graph = StatefulMockGraphServer::start().await;
+    graph.seed_dir(&rel("SyncRoot"), 1_765_000_000_000);
+
+    env.seed_authenticated_account("home", &authority_origin, "CLI_OD_VERSIONS_REFRESH_TOKEN")
+        .await;
+
+    let left_uri = format!(
+        "local:///{}",
+        env.local_dir.to_string_lossy().replace('\\', "/")
+    );
+    let create = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "job",
+            "create",
+            "Cloud-Versions",
+            "--mode",
+            "two-way",
+            "--left",
+            &left_uri,
+            "--right",
+            "onedrive://home/SyncRoot",
+            "--versioning",
+            "trash:30d",
+            "--json",
+        ])
+        .output()
+        .expect("job create");
+    assert!(
+        create.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    // Run 1: sync initial file `docs/note.txt` (v1) to OneDrive.
+    fs::create_dir_all(env.local_dir.join("docs")).unwrap();
+    fs::write(env.local_dir.join("docs/note.txt"), b"v1-initial-body").unwrap();
+    let sync1 = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "sync",
+            "Cloud-Versions",
+            "--non-interactive",
+            "--vault",
+            env.vault.to_str().unwrap(),
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("sync 1");
+    assert!(
+        sync1.status.success(),
+        "sync 1 failed: {}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+
+    // Run 2: overwrite locally (v2) and sync -> OneDrive preserves v1 in `.sumsync-versions`.
+    fs::write(env.local_dir.join("docs/note.txt"), b"v2-newer-body").unwrap();
+    let sync2 = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "sync",
+            "Cloud-Versions",
+            "--non-interactive",
+            "--vault",
+            env.vault.to_str().unwrap(),
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("sync 2");
+    assert!(
+        sync2.status.success(),
+        "sync 2 failed: {}",
+        String::from_utf8_lossy(&sync2.stderr)
+    );
+
+    // 1. `sumsync versions list` across both sides (and `--side right`) lists the OneDrive snapshot.
+    let list_both = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "versions",
+            "list",
+            "Cloud-Versions",
+            "--vault",
+            env.vault.to_str().unwrap(),
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+            "--request-timeout",
+            "30",
+            "--max-retries",
+            "2",
+            "--json",
+        ])
+        .output()
+        .expect("versions list both");
+    assert!(
+        list_both.status.success(),
+        "versions list both failed: {}",
+        String::from_utf8_lossy(&list_both.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_both.stdout).expect("list json");
+    let snaps = list_json["snapshots"].as_array().expect("snapshots array");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0]["side"], "right");
+    assert_eq!(snaps[0]["rel_path"], "docs/note.txt");
+    assert_eq!(snaps[0]["size"], b"v1-initial-body".len() as u64);
+
+    // 2. Pure local `--side left` succeeds cleanly without `--vault`/`--keyfile` (keyring-free!).
+    let list_left = env
+        .base_cmd(None)
+        .args([
+            "versions",
+            "list",
+            "Cloud-Versions",
+            "--side",
+            "left",
+            "--json",
+        ])
+        .output()
+        .expect("versions list left");
+    assert!(
+        list_left.status.success(),
+        "versions list --side left failed: {}",
+        String::from_utf8_lossy(&list_left.stderr)
+    );
+    let left_json: Value = serde_json::from_slice(&list_left.stdout).expect("left json");
+    assert_eq!(left_json["snapshots"].as_array().unwrap().len(), 0);
+
+    // 3. `versions restore` without `--overwrite` fails closed (DestinationExists).
+    let restore_no_ow = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "versions",
+            "restore",
+            "Cloud-Versions",
+            "docs/note.txt",
+            "--side",
+            "right",
+            "--vault",
+            env.vault.to_str().unwrap(),
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("restore without overwrite");
+    assert!(!restore_no_ow.status.success());
+
+    // 4. `versions restore --to` restores onto OneDrive at alternate path.
+    let restore_to = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "versions",
+            "restore",
+            "Cloud-Versions",
+            "docs/note.txt",
+            "--side",
+            "right",
+            "--to",
+            "recovered/note-v1.txt",
+            "--vault",
+            env.vault.to_str().unwrap(),
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("restore --to");
+    assert!(
+        restore_to.status.success(),
+        "restore --to failed: {}",
+        String::from_utf8_lossy(&restore_to.stderr)
+    );
+    let to_json: Value = serde_json::from_slice(&restore_to.stdout).expect("to json");
+    assert_eq!(to_json["side"], "right");
+    assert_eq!(to_json["restored_to"], "recovered/note-v1.txt");
+    assert_eq!(to_json["original_snapshot_intact"], true);
+    assert_eq!(
+        graph
+            .read_file(&rel("SyncRoot/recovered/note-v1.txt"))
+            .as_deref(),
+        Some(b"v1-initial-body".as_slice())
+    );
+
+    // 5. `versions restore --overwrite` atomically restores v1 over v2 on OneDrive while preserving v2.
+    let restore_ow = env
+        .base_cmd(Some(graph.base_url()))
+        .args([
+            "versions",
+            "restore",
+            "Cloud-Versions",
+            "docs/note.txt",
+            "--side",
+            "right",
+            "--overwrite",
+            "--vault",
+            env.vault.to_str().unwrap(),
+            "--keyfile",
+            env.keyfile.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("restore --overwrite");
+    assert!(
+        restore_ow.status.success(),
+        "restore --overwrite failed: {}",
+        String::from_utf8_lossy(&restore_ow.stderr)
+    );
+    let ow_json: Value = serde_json::from_slice(&restore_ow.stdout).expect("ow json");
+    assert_eq!(ow_json["overwritten"], true);
+    assert_eq!(ow_json["original_snapshot_intact"], true);
+    let preserved = ow_json["preserved_existing_path"]
+        .as_str()
+        .expect("preserved path");
+    assert!(preserved.starts_with(".sumsync-versions/"));
+    assert_eq!(
+        graph.read_file(&rel("SyncRoot/docs/note.txt")).as_deref(),
+        Some(b"v1-initial-body".as_slice())
+    );
+    assert_eq!(
+        graph
+            .read_file(&rel(&format!("SyncRoot/{preserved}")))
+            .as_deref(),
+        Some(b"v2-newer-body".as_slice())
+    );
+}

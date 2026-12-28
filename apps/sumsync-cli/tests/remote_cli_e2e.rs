@@ -251,3 +251,217 @@ fn cli_headless_vault_remote_add_test_plan_sync_remove() {
     );
     assert_ok_json(&rm_out, "remote remove ci-s3");
 }
+
+#[test]
+#[ignore = "requires live Docker remote containers via scripts/run-remote-docker-e2e.sh"]
+#[allow(clippy::too_many_lines)]
+fn cli_headless_vault_remote_versions_list_and_restore_e2e() {
+    let (Ok(s3_ep), Ok(bucket), Ok(ak), Ok(sk)) = (
+        std::env::var("SUMSYNC_TEST_S3_ENDPOINT"),
+        std::env::var("SUMSYNC_TEST_S3_BUCKET"),
+        std::env::var("SUMSYNC_TEST_S3_ACCESS_KEY_ID"),
+        std::env::var("SUMSYNC_TEST_S3_SECRET_ACCESS_KEY"),
+    ) else {
+        eprintln!("skipping cli_headless_vault_remote_versions_list_and_restore_e2e: S3 env unset");
+        return;
+    };
+    let region = std::env::var("SUMSYNC_TEST_S3_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+
+    let state = TempDir::new("versions-state");
+    let local = TempDir::new("versions-local");
+    let state_db = state.join("state.db");
+    let vault = state.join("vault.ssv");
+    let keyfile = state.join("vault.key");
+    write_keyfile(&keyfile);
+
+    let s3_prefix = format!("cli-versions-e2e-{}", std::process::id());
+    let add_out = run_cli(
+        &state_db,
+        &[
+            "remote",
+            "add",
+            "s3",
+            "--name",
+            "ci-s3-ver",
+            "--bucket",
+            &bucket,
+            "--region",
+            &region,
+            "--endpoint",
+            &s3_ep,
+            "--base-prefix",
+            &s3_prefix,
+            "--access-key-id",
+            &ak,
+            "--path-style",
+            "--allow-insecure-http",
+            "--secret-stdin",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&format!("{sk}\n")),
+    );
+    assert_ok_json(&add_out, "remote add ci-s3-ver");
+
+    let left_uri = format!(
+        "local://{}",
+        local.path().to_string_lossy().replace('\\', "/")
+    );
+    let create_out = run_cli(
+        &state_db,
+        &[
+            "job",
+            "create",
+            "CLI-S3-Versions",
+            "--mode",
+            "two-way",
+            "--left",
+            &left_uri,
+            "--right",
+            "s3://ci-s3-ver",
+            "--versioning",
+            "trash:30d",
+            "--json",
+        ],
+        None,
+    );
+    assert_ok_json(&create_out, "job create CLI-S3-Versions");
+
+    // Run 1: seed v1 locally and sync to S3.
+    fs::write(local.join("doc.txt"), b"s3-version-v1").unwrap();
+    let sync1 = run_cli(
+        &state_db,
+        &[
+            "sync",
+            "CLI-S3-Versions",
+            "--non-interactive",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        assert_ok_json(&sync1, "sync 1")["run"]["status"],
+        "completed"
+    );
+
+    // Run 2: overwrite locally with v2 and sync -> S3 preserves v1 in `.sumsync-versions`.
+    fs::write(local.join("doc.txt"), b"s3-version-v2-updated").unwrap();
+    let sync2 = run_cli(
+        &state_db,
+        &[
+            "sync",
+            "CLI-S3-Versions",
+            "--non-interactive",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        assert_ok_json(&sync2, "sync 2")["run"]["status"],
+        "completed"
+    );
+
+    // 1. `versions list` across both sides surfaces the S3 snapshot.
+    let list_both = run_cli(
+        &state_db,
+        &[
+            "versions",
+            "list",
+            "CLI-S3-Versions",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    let list_both_json = assert_ok_json(&list_both, "versions list both");
+    let snaps = list_both_json["snapshots"].as_array().expect("snapshots");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0]["side"], "right");
+    assert_eq!(snaps[0]["rel_path"], "doc.txt");
+
+    // 2. `versions list --side right` surfaces the S3 snapshot.
+    let list_right = run_cli(
+        &state_db,
+        &[
+            "versions",
+            "list",
+            "CLI-S3-Versions",
+            "--side",
+            "right",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    let list_right_json = assert_ok_json(&list_right, "versions list right");
+    assert_eq!(list_right_json["snapshots"].as_array().unwrap().len(), 1);
+
+    // 3. `versions restore --side right --overwrite` atomically restores v1 onto S3 and preserves v2.
+    let restore_ow = run_cli(
+        &state_db,
+        &[
+            "versions",
+            "restore",
+            "CLI-S3-Versions",
+            "doc.txt",
+            "--side",
+            "right",
+            "--overwrite",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    let restore_json = assert_ok_json(&restore_ow, "versions restore --side right --overwrite");
+    assert_eq!(restore_json["side"], "right");
+    assert_eq!(restore_json["overwritten"], true);
+    assert_eq!(restore_json["original_snapshot_intact"], true);
+    assert!(
+        restore_json["preserved_existing_path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with(".sumsync-versions/"))
+    );
+
+    // Cleanup job + profile.
+    let del_out = run_cli(
+        &state_db,
+        &["job", "delete", "CLI-S3-Versions", "--yes", "--json"],
+        None,
+    );
+    assert_ok_json(&del_out, "job delete CLI-S3-Versions");
+    let rm_out = run_cli(
+        &state_db,
+        &[
+            "remote",
+            "remove",
+            "ci-s3-ver",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_ok_json(&rm_out, "remote remove ci-s3-ver");
+}

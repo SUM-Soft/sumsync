@@ -180,6 +180,21 @@ pub trait StorageEndpoint: Send + Sync {
 
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError>;
 
+    /// Lists immediate children of the directory at `path` (non-recursive, without following
+    /// symlinks). Returns `Ok(None)` if `path` does not exist or is not a directory (including
+    /// symlinks/reparse points). Enforces NFC normalization and fails closed with
+    /// `StorageError::Permanent` on NFC normalization collisions and
+    /// `StorageError::PermissionDenied` on permission errors or symlink-escaping ancestors.
+    /// Implemented across `MemoryEndpoint`, `LocalEndpoint`, `OneDriveEndpoint`, `SftpEndpoint`,
+    /// `SmbEndpoint`, `S3Endpoint`, and `WebDavEndpoint`.
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError>;
+
+    /// Lists immediate children of the endpoint root directory (non-recursive, without following
+    /// symlinks), enforcing the same NFC normalization, collision fail-closed, and permission
+    /// semantics as `list_dir`. Returns `StorageError::RootUnavailable` when the root itself is
+    /// missing or unmounted. Implemented across all storage backends.
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError>;
+
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError>;
 
     /// Atomic/resumable conditional write.

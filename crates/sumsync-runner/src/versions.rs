@@ -13,16 +13,14 @@ use serde::{Deserialize, Serialize};
 use sumsync_model::policy::{DEFAULT_VERSIONS_FOLDER, SYSTEM_TEMP_PREFIXES};
 use sumsync_model::{
     Action, ContentHash, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry,
-    HashAlgorithm, JournalStatus, RelPath, ScanIssue, Side, SymlinkPolicy, VerifyPolicy,
-    VersioningPolicy,
+    HashAlgorithm, JournalStatus, RelPath, Side, SymlinkPolicy, VerifyPolicy, VersioningPolicy,
 };
 use sumsync_state::{
     DEFAULT_LEASE_TTL_MS, JobLease, JobRecord, NewJournalEntry, RunStatus, StateError, StateStore,
     SyncRunCounters,
 };
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ScanResult, StorageEndpoint,
-    StorageError,
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, StorageEndpoint, StorageError,
 };
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -65,12 +63,14 @@ pub struct VersionSnapshot {
 }
 
 /// Options controlling [`list_job_versions`] and [`list_endpoint_versions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ListVersionsOptions {
     /// Optional endpoint side filter (`left` or `right`); scans both sides when `None`.
     pub side: Option<Side>,
     /// Optional canonical relative path filter (matches exact path or strict descendants).
     pub path: Option<RelPath>,
+    /// Cooperative cancellation token (e.g. wired to `SIGINT`/`SIGTERM`).
+    pub cancel: CancellationToken,
 }
 
 /// Result returned by [`list_job_versions`] and [`list_endpoint_versions`].
@@ -195,6 +195,18 @@ impl PathMatchMode<'_> {
             Self::Exact(target) => candidate == target,
         }
     }
+
+    fn should_descend(self, dir_rel: &RelPath) -> bool {
+        match self {
+            Self::Any => true,
+            Self::ExactOrDescendant(filter) => {
+                dir_rel == filter
+                    || dir_rel.is_descendant_of(filter)
+                    || filter.is_descendant_of(dir_rel)
+            }
+            Self::Exact(target) => dir_rel == target || target.is_descendant_of(dir_rel),
+        }
+    }
 }
 
 /// Read-only listing of collision-free version snapshots for a persisted local sync job
@@ -207,6 +219,9 @@ pub fn list_job_versions(
     name_or_id: &str,
     options: &ListVersionsOptions,
 ) -> Result<VersionListOutcome, RunnerError> {
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
     let job = resolve_job(store, name_or_id)?;
     let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
 
@@ -252,7 +267,8 @@ pub fn list_job_versions(
 }
 
 /// Lists collision-free version snapshots directly from arbitrary [`StorageEndpoint`] instances
-/// (used by `MemoryEndpoint` chaos and property-based test suites).
+/// (local, OneDrive, SFTP, SMB, S3, WebDAV, or `MemoryEndpoint`) by walking **only**
+/// `<version_folder>` via [`StorageEndpoint::stat`] and [`StorageEndpoint::list_dir`].
 pub async fn list_endpoint_versions(
     store: &Mutex<StateStore>,
     job: &JobRecord,
@@ -260,6 +276,9 @@ pub async fn list_endpoint_versions(
     right: Option<&dyn StorageEndpoint>,
     options: &ListVersionsOptions,
 ) -> Result<VersionListOutcome, RunnerError> {
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
     let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
 
     let path_mode = options
@@ -269,14 +288,24 @@ pub async fn list_endpoint_versions(
 
     let mut raw_snapshots = Vec::new();
     for side in sides_to_scan(options.side) {
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
         let ep = match side {
             Side::Left => left,
             Side::Right => right,
         };
         if let Some(endpoint) = ep {
-            let side_snaps =
-                scan_endpoint_version_root(endpoint, &version_folder, side, None, None, path_mode)
-                    .await?;
+            let side_snaps = scan_endpoint_version_root(
+                endpoint,
+                &version_folder,
+                side,
+                None,
+                None,
+                path_mode,
+                &options.cancel,
+            )
+            .await?;
             raw_snapshots.extend(side_snaps);
         }
     }
@@ -481,6 +510,7 @@ pub async fn restore_endpoint_version(
                 options.run_id.as_deref(),
                 options.op_id.as_deref(),
                 PathMatchMode::Exact(&options.rel_path),
+                &options.cancel,
             )
             .await?;
             raw_matches.extend(side_snaps);
@@ -570,7 +600,13 @@ async fn execute_atomic_restore(
             )))
         })??;
     } else {
-        check_endpoint_destination_containment(endpoint.as_ref(), &dest_path, &caps).await?;
+        check_endpoint_destination_containment(
+            endpoint.as_ref(),
+            &dest_path,
+            &caps,
+            &options.cancel,
+        )
+        .await?;
     }
 
     let snapshot_storage_path = RelPath::from_segments([
@@ -2307,6 +2343,39 @@ fn walk_local_op_dir(
     Ok(child_count)
 }
 
+async fn await_cancellable<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = Result<T, StorageError>>,
+) -> Result<T, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RunnerError::Cancelled),
+        res = fut => res.map_err(RunnerError::Storage),
+    }
+}
+
+fn ensure_unique_nfc_children(
+    parent_label: &str,
+    entries: &[FileEntry],
+) -> Result<(), RunnerError> {
+    let mut seen: HashSet<&RelPath> = HashSet::with_capacity(entries.len());
+    for entry in entries {
+        if !seen.insert(&entry.path) {
+            return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                "NFC normalization collision at '{}' inside '{parent_label}'",
+                entry.path
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// Walks **only** `<version_folder>` (`<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>`) via
+/// [`StorageEndpoint::stat`] and [`StorageEndpoint::list_dir`], without ever calling full-root
+/// `endpoint.scan(None)` (`docs/specs/runner.md` §8.4).
 #[allow(clippy::too_many_lines)]
 async fn scan_endpoint_version_root(
     endpoint: &dyn StorageEndpoint,
@@ -2315,102 +2384,50 @@ async fn scan_endpoint_version_root(
     run_id_filter: Option<&str>,
     op_id_filter: Option<&str>,
     path_mode: PathMatchMode<'_>,
+    cancel: &CancellationToken,
 ) -> Result<Vec<(VersionSnapshot, String)>, RunnerError> {
-    let ScanResult::Full { snapshot, .. } = endpoint.scan(None).await? else {
-        return Err(RunnerError::UnsupportedEndpoint(format!(
-            "endpoint '{}' does not support full version root scan",
-            endpoint.id()
-        )));
-    };
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
 
     let version_prefix = RelPath::from_segments([version_folder])?;
 
-    // Fail closed on scan issues (NFC normalization collisions or permission barriers) at or
-    // beneath `version_prefix` so hidden or colliding snapshots can never be silently omitted.
-    for issue in &snapshot.issues {
-        match issue {
-            ScanIssue::NormalizationCollision {
-                normalized_path,
-                raw_names,
-            } if normalized_path == &version_prefix
-                || normalized_path.is_descendant_of(&version_prefix) =>
-            {
-                return Err(RunnerError::Storage(StorageError::Permanent(format!(
-                    "NFC normalization collision inside version snapshot root at '{normalized_path}': {raw_names:?}"
-                ))));
-            }
-            ScanIssue::PermissionDenied { path, message, .. }
-                if path == &version_prefix || path.is_descendant_of(&version_prefix) =>
-            {
-                return Err(RunnerError::Storage(StorageError::PermissionDenied(
-                    format!(
-                        "permission denied while scanning version snapshot root at '{path}': {message}"
-                    ),
-                )));
-            }
-            _ => {}
-        }
-    }
-
-    // Check if the version root itself is a symlink on the endpoint.
-    if let Some(root_entry) = snapshot.entries.get(&version_prefix)
-        && root_entry.kind == EntryKind::Symlink
-    {
+    let Some(root_entry) = await_cancellable(cancel, endpoint.stat(&version_prefix)).await? else {
+        // Verify read-only root availability when `<version_folder>` is absent so missing,
+        // deleted, or unmounted remote/cloud roots fail closed with `StorageError::RootUnavailable`
+        // instead of silently reporting 0 snapshots (Invariant I8).
+        let _ = await_cancellable(cancel, endpoint.list_root_dir()).await?;
+        return Ok(Vec::new());
+    };
+    if root_entry.kind == EntryKind::Symlink {
         return Err(RunnerError::Storage(StorageError::PermissionDenied(
             format!("refusing to traverse symlink version root '{version_prefix}'"),
         )));
     }
-
-    let symlink_paths: HashSet<&RelPath> = snapshot
-        .entries
-        .iter()
-        .filter(|(p, e)| {
-            e.kind == EntryKind::Symlink
-                && (*p == &version_prefix || p.is_descendant_of(&version_prefix))
-        })
-        .map(|(p, _)| p)
-        .collect();
-
-    let mut non_empty_dirs: HashSet<RelPath> = HashSet::new();
-    for path in snapshot.entries.keys() {
-        if path.is_descendant_of(&version_prefix)
-            && !path
-                .ancestors()
-                .iter()
-                .any(|anc| symlink_paths.contains(anc))
-            && let Some(parent) = path.parent()
-        {
-            non_empty_dirs.insert(parent);
-        }
+    if root_entry.kind != EntryKind::Directory {
+        return Ok(Vec::new());
     }
+
+    let Some(bucket_entries) =
+        await_cancellable(cancel, endpoint.list_dir(&version_prefix)).await?
+    else {
+        return Ok(Vec::new());
+    };
+    ensure_unique_nfc_children(version_prefix.as_str(), &bucket_entries)?;
 
     let nfc_run_id_filter = normalize_optional_segment_nfc(run_id_filter)?;
     let nfc_op_id_filter = normalize_optional_segment_nfc(op_id_filter)?;
 
     let mut out = Vec::new();
-    for (full_path, entry) in &snapshot.entries {
-        let Some(under_versions) = full_path.strip_prefix(&version_prefix) else {
-            continue;
-        };
-        // Never traverse entries beneath a symlink ancestor inside `version_prefix`.
-        if full_path
-            .ancestors()
-            .iter()
-            .any(|anc| symlink_paths.contains(anc))
-        {
+    for bucket_entry in bucket_entries {
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        // Never follow or descend into symlink or non-directory bucket entries.
+        if bucket_entry.kind != EntryKind::Directory {
             continue;
         }
-        let mut segs = under_versions.segments();
-        let Some(run_bucket) = segs.next() else {
-            continue;
-        };
-        let Some(op_id) = segs.next() else {
-            continue;
-        };
-        let rest: Vec<&str> = segs.collect();
-        if rest.is_empty() {
-            continue;
-        }
+        let run_bucket = bucket_entry.path.file_name();
         let Some((ts_str, ts_ms, run_id)) = parse_run_bucket(run_bucket) else {
             continue;
         };
@@ -2420,44 +2437,122 @@ async fn scan_endpoint_version_root(
         {
             continue;
         }
-        if nfc_op_id_filter
-            .as_deref()
-            .is_some_and(|want| want != op_id)
-        {
-            continue;
-        }
 
-        // Skip intermediate non-empty container directories (only list files, symlinks, and empty
-        // leaf directories).
-        if entry.kind == EntryKind::Directory && non_empty_dirs.contains(full_path) {
-            continue;
-        }
-
-        let Ok(rel_path) = RelPath::from_segments(rest) else {
+        let Some(op_entries) =
+            await_cancellable(cancel, endpoint.list_dir(&bucket_entry.path)).await?
+        else {
             continue;
         };
-        if !path_mode.matches(&rel_path) {
-            continue;
-        }
+        ensure_unique_nfc_children(bucket_entry.path.as_str(), &op_entries)?;
 
-        out.push((
-            VersionSnapshot {
-                timestamp: ts_str.to_owned(),
-                timestamp_ms: ts_ms,
-                run_id: run_id.to_owned(),
-                op_id: op_id.to_owned(),
-                side,
-                rel_path,
-                kind: entry.kind,
-                size: if entry.kind == EntryKind::File {
-                    entry.size
-                } else {
-                    0
-                },
-                mtime_ms: entry.mtime_ms,
-            },
-            run_bucket.to_owned(),
-        ));
+        for op_entry in op_entries {
+            if cancel.is_cancelled() {
+                return Err(RunnerError::Cancelled);
+            }
+            // Never follow or descend into symlink or non-directory `<op_id>` entries.
+            if op_entry.kind != EntryKind::Directory {
+                continue;
+            }
+            let op_id = op_entry.path.file_name();
+            if nfc_op_id_filter
+                .as_deref()
+                .is_some_and(|want| want != op_id)
+            {
+                continue;
+            }
+
+            // Iterative depth-first traversal inside `<version_folder>/<run_bucket>/<op_id>/`.
+            let mut stack: Vec<(RelPath, Option<RelPath>, i64)> =
+                vec![(op_entry.path.clone(), None, op_entry.mtime_ms)];
+
+            while let Some((dir_storage_path, dir_rel_opt, dir_mtime_ms)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(RunnerError::Cancelled);
+                }
+                let Some(children) =
+                    await_cancellable(cancel, endpoint.list_dir(&dir_storage_path)).await?
+                else {
+                    continue;
+                };
+                ensure_unique_nfc_children(dir_storage_path.as_str(), &children)?;
+
+                if children.is_empty() {
+                    if let Some(dir_rel) = dir_rel_opt
+                        && path_mode.matches(&dir_rel)
+                    {
+                        out.push((
+                            VersionSnapshot {
+                                timestamp: ts_str.to_owned(),
+                                timestamp_ms: ts_ms,
+                                run_id: run_id.to_owned(),
+                                op_id: op_id.to_owned(),
+                                side,
+                                rel_path: dir_rel,
+                                kind: EntryKind::Directory,
+                                size: 0,
+                                mtime_ms: dir_mtime_ms,
+                            },
+                            run_bucket.to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+
+                for child in children {
+                    let Ok(seg_rel) = RelPath::from_segments([child.path.file_name()]) else {
+                        continue;
+                    };
+                    let child_rel = match &dir_rel_opt {
+                        Some(parent) => parent.join_path(&seg_rel),
+                        None => seg_rel,
+                    };
+                    match child.kind {
+                        EntryKind::Symlink => {
+                            // Never follow or descend into symlinks inside version slots.
+                            if path_mode.matches(&child_rel) {
+                                out.push((
+                                    VersionSnapshot {
+                                        timestamp: ts_str.to_owned(),
+                                        timestamp_ms: ts_ms,
+                                        run_id: run_id.to_owned(),
+                                        op_id: op_id.to_owned(),
+                                        side,
+                                        rel_path: child_rel,
+                                        kind: EntryKind::Symlink,
+                                        size: 0,
+                                        mtime_ms: child.mtime_ms,
+                                    },
+                                    run_bucket.to_owned(),
+                                ));
+                            }
+                        }
+                        EntryKind::File => {
+                            if path_mode.matches(&child_rel) {
+                                out.push((
+                                    VersionSnapshot {
+                                        timestamp: ts_str.to_owned(),
+                                        timestamp_ms: ts_ms,
+                                        run_id: run_id.to_owned(),
+                                        op_id: op_id.to_owned(),
+                                        side,
+                                        rel_path: child_rel,
+                                        kind: EntryKind::File,
+                                        size: child.size,
+                                        mtime_ms: child.mtime_ms,
+                                    },
+                                    run_bucket.to_owned(),
+                                ));
+                            }
+                        }
+                        EntryKind::Directory => {
+                            if path_mode.should_descend(&child_rel) {
+                                stack.push((child.path, Some(child_rel), child.mtime_ms));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(out)
@@ -2599,47 +2694,109 @@ fn check_local_destination_containment(
     Ok(())
 }
 
+/// Verifies destination ancestor containment and (on case-insensitive endpoints) checks for
+/// case-aliasing collisions by listing **only** the relevant ancestor/target parent directories
+/// via [`StorageEndpoint::list_root_dir`] and [`StorageEndpoint::list_dir`] — zero full-root
+/// `scan(None)` calls (`docs/specs/runner.md` §8.4, Invariant I6).
+#[allow(clippy::too_many_lines)]
 async fn check_endpoint_destination_containment(
     endpoint: &dyn StorageEndpoint,
     dest_path: &RelPath,
     caps: &EndpointCapabilities,
+    cancel: &CancellationToken,
 ) -> Result<(), RunnerError> {
-    for anc in dest_path.ancestors() {
-        if let Some(entry) = endpoint.stat(&anc).await? {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let segments: Vec<&str> = dest_path.segments().collect();
+    let mut parent_rel: Option<RelPath> = None;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        let is_last = idx + 1 == segments.len();
+        let seg_rel = RelPath::from_segments([*seg])?;
+        let step_rel = match &parent_rel {
+            Some(p) => p.join_path(&seg_rel),
+            None => seg_rel.clone(),
+        };
+
+        if !caps.is_case_sensitive() {
+            let siblings = match &parent_rel {
+                None => await_cancellable(cancel, endpoint.list_root_dir()).await?,
+                Some(parent) => {
+                    let Some(entries) =
+                        await_cancellable(cancel, endpoint.list_dir(parent)).await?
+                    else {
+                        break;
+                    };
+                    entries
+                }
+            };
+            let parent_label = parent_rel.as_ref().map_or("<root>", RelPath::as_str);
+            ensure_unique_nfc_children(parent_label, &siblings)?;
+
+            let want_fold = caps.case_fold(&step_rel);
+            let mut exact_match: Option<FileEntry> = None;
+            for sibling in siblings {
+                if sibling.path == step_rel {
+                    exact_match = Some(sibling);
+                } else if caps.case_fold(&sibling.path) == want_fold {
+                    return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                        path: step_rel,
+                        reason: format!(
+                            "case-aliasing collision on case-insensitive endpoint with existing entry '{}'",
+                            sibling.path
+                        ),
+                    }));
+                }
+            }
+
+            let Some(entry) = exact_match else {
+                // Segment does not exist yet (and no case-aliasing sibling exists), so no deeper
+                // ancestors can exist either.
+                break;
+            };
+
+            if entry.kind == EntryKind::Symlink {
+                return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                    if is_last {
+                        format!("refusing to restore onto symlink destination '{dest_path}'")
+                    } else {
+                        format!(
+                            "refusing to traverse symlink ancestor '{step_rel}' for destination '{dest_path}'"
+                        )
+                    },
+                )));
+            }
+            if !is_last && entry.kind != EntryKind::Directory {
+                return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                    path: step_rel,
+                    reason: format!("destination ancestor for '{dest_path}' is not a directory"),
+                }));
+            }
+        } else if !is_last {
+            let Some(entry) = await_cancellable(cancel, endpoint.stat(&step_rel)).await? else {
+                break;
+            };
             if entry.kind == EntryKind::Symlink {
                 return Err(RunnerError::Storage(StorageError::PermissionDenied(
                     format!(
-                        "refusing to traverse symlink ancestor '{anc}' for destination '{dest_path}'"
+                        "refusing to traverse symlink ancestor '{step_rel}' for destination '{dest_path}'"
                     ),
                 )));
             }
             if entry.kind != EntryKind::Directory {
                 return Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                    path: anc,
+                    path: step_rel,
                     reason: format!("destination ancestor for '{dest_path}' is not a directory"),
                 }));
             }
         }
-    }
 
-    if !caps.is_case_sensitive()
-        && let ScanResult::Full { snapshot, .. } = endpoint.scan(None).await?
-    {
-        let mut candidates = dest_path.ancestors();
-        candidates.push(dest_path.clone());
-        for candidate in candidates {
-            let want_fold = caps.case_fold(&candidate);
-            for existing in snapshot.entries.keys() {
-                if existing != &candidate && caps.case_fold(existing) == want_fold {
-                    return Err(RunnerError::Storage(StorageError::PreconditionFailed {
-                        path: candidate,
-                        reason: format!(
-                            "case-aliasing collision on case-insensitive endpoint with existing entry '{existing}'"
-                        ),
-                    }));
-                }
-            }
-        }
+        parent_rel = Some(step_rel);
     }
 
     Ok(())

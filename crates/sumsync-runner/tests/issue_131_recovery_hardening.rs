@@ -1162,6 +1162,12 @@ impl StorageEndpoint for CrashOnRestoreOverwriteEndpoint {
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         self.inner.stat(path).await
     }
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
+    }
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         self.inner.read_stream(path, offset).await
     }
@@ -1702,6 +1708,12 @@ impl StorageEndpoint for CommitThenTransientMoveEndpoint {
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         self.inner.stat(path).await
     }
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
+    }
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         self.inner.read_stream(path, offset).await
     }
@@ -1832,6 +1844,12 @@ impl StorageEndpoint for StealLeaseBeforeStartEndpoint {
                 .unwrap();
         }
         res
+    }
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
     }
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         self.inner.read_stream(path, offset).await

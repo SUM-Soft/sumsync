@@ -32,9 +32,9 @@ use sumsync_remote::webdav::{WebDavEndpoint, WebDavEndpointConfig};
 use sumsync_runner::{
     ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
     ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, UploadSessionCipher,
-    UploadSessionProtector, VaultError, list_job_conflicts, list_job_versions,
-    plan_job_with_endpoints, resolve_job, resolve_job_conflicts_with_endpoints,
-    restore_job_version, sync_job_with_endpoints,
+    UploadSessionProtector, VaultError, list_endpoint_versions, list_job_conflicts,
+    list_job_versions, plan_job_with_endpoints, resolve_job, resolve_job_conflicts_with_endpoints,
+    restore_endpoint_version, restore_job_version, sync_job_with_endpoints,
 };
 use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore, is_lease_expired};
 use sumsync_storage::{SecretStore, StorageEndpoint, StorageError};
@@ -148,7 +148,7 @@ pub async fn dispatch(
             }
         },
         Command::Versions { action } => match action {
-            VersionsCommand::List(args) => cmd_versions_list(state_db_path, &args),
+            VersionsCommand::List(args) => cmd_versions_list(state_db_path, &args, cancel).await,
             VersionsCommand::Restore(args) => {
                 cmd_versions_restore(state_db_path, args, cancel).await
             }
@@ -920,6 +920,7 @@ async fn cmd_plan(
             connect_timeout_override: args.connect_timeout,
             request_timeout_override: args.request_timeout,
             max_retries_override: args.max_retries,
+            ..RemoteBuildOptions::default()
         },
         &cancel,
     )
@@ -1049,6 +1050,7 @@ async fn cmd_sync(
             connect_timeout_override: args.connect_timeout,
             request_timeout_override: args.request_timeout,
             max_retries_override: args.max_retries,
+            ..RemoteBuildOptions::default()
         },
         &cancel,
     )
@@ -1187,6 +1189,7 @@ async fn cmd_conflicts_resolve(
             connect_timeout_override: None,
             request_timeout_override: None,
             max_retries_override: None,
+            ..RemoteBuildOptions::default()
         },
         &cancel,
     )
@@ -1234,19 +1237,60 @@ async fn cmd_conflicts_resolve(
     Ok(rendered)
 }
 
-fn cmd_versions_list(state_db_path: &Path, args: &VersionsListArgs) -> Result<String, CliError> {
+async fn cmd_versions_list(
+    state_db_path: &Path,
+    args: &VersionsListArgs,
+    cancel: CancellationToken,
+) -> Result<String, CliError> {
     let path = args
         .path
         .as_deref()
         .map(|raw| RelPath::new(raw).map_err(RunnerError::from))
         .transpose()?;
+    let side_filter: Option<sumsync_model::Side> = args.side.map(Into::into);
     let options = ListVersionsOptions {
-        side: args.side.map(Into::into),
+        side: side_filter,
         path,
+        cancel: cancel.clone(),
     };
 
     let store = StateStore::open(state_db_path)?;
-    let outcome = list_job_versions(&store, &args.job, &options)?;
+    let job = resolve_job(&store, &args.job)?;
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+
+    let outcome = if any_selected_side_is_remote(&left_cfg, &right_cfg, side_filter) {
+        let build_opts = RemoteBuildOptions {
+            connect_timeout_override: args.connect_timeout,
+            request_timeout_override: args.request_timeout,
+            max_retries_override: args.max_retries,
+            symlink_policy_override: Some(SymlinkPolicy::Skip),
+            ..RemoteBuildOptions::default()
+        };
+        let (left, right) = build_version_endpoints(
+            state_db_path,
+            &job,
+            &left_cfg,
+            &right_cfg,
+            side_filter,
+            args.vault.as_deref(),
+            args.keyfile.as_deref(),
+            build_opts,
+            &cancel,
+        )?;
+        let shared_store = Mutex::new(store);
+        list_endpoint_versions(
+            &shared_store,
+            &job,
+            left.as_deref(),
+            right.as_deref(),
+            &options,
+        )
+        .await?
+    } else {
+        // Pure local (or `--side <local>`): fast path with zero keyring/vault access.
+        list_job_versions(&store, &args.job, &options)?
+    };
 
     if args.json {
         Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
@@ -1266,19 +1310,47 @@ async fn cmd_versions_restore(
         .as_deref()
         .map(|raw| RelPath::new(raw).map_err(RunnerError::from))
         .transpose()?;
+    let side_filter: Option<sumsync_model::Side> = args.side.map(Into::into);
 
     let mut options = RestoreVersionOptions::new(rel_path);
-    options.side = args.side.map(Into::into);
+    options.side = side_filter;
     options.run_id = args.run_id;
     options.op_id = args.op_id;
     options.to = to;
     options.overwrite = args.overwrite;
-    options.cancel = cancel;
+    options.cancel = cancel.clone();
     options.validate()?;
 
     let store = StateStore::open(state_db_path)?;
+    let job = resolve_job(&store, &args.job)?;
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
     let shared_store = Arc::new(Mutex::new(store));
-    let outcome = restore_job_version(shared_store, &args.job, options).await?;
+
+    let outcome = if any_selected_side_is_remote(&left_cfg, &right_cfg, side_filter) {
+        let build_opts = RemoteBuildOptions {
+            connect_timeout_override: args.connect_timeout,
+            request_timeout_override: args.request_timeout,
+            max_retries_override: args.max_retries,
+            symlink_policy_override: Some(SymlinkPolicy::Skip),
+            ..RemoteBuildOptions::default()
+        };
+        let (left, right) = build_version_endpoints(
+            state_db_path,
+            &job,
+            &left_cfg,
+            &right_cfg,
+            side_filter,
+            args.vault.as_deref(),
+            args.keyfile.as_deref(),
+            build_opts,
+            &cancel,
+        )?;
+        restore_endpoint_version(shared_store, &job, left, right, options).await?
+    } else {
+        // Pure local (or `--side <local>`): fast path with zero keyring/vault access.
+        restore_job_version(shared_store, &args.job, options).await?
+    };
 
     if args.json {
         Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
@@ -2093,6 +2165,7 @@ async fn cmd_remote_test(state_db_path: &Path, args: &RemoteTestArgs) -> Result<
         connect_timeout_override: args.connect_timeout,
         request_timeout_override: args.request_timeout,
         max_retries_override: args.max_retries,
+        ..RemoteBuildOptions::default()
     };
 
     // Secretless profiles (agent auth / key files / anonymous access) never touch the
@@ -2497,6 +2570,72 @@ struct RemoteBuildOptions {
     connect_timeout_override: Option<u64>,
     request_timeout_override: Option<u64>,
     max_retries_override: Option<u32>,
+    symlink_policy_override: Option<SymlinkPolicy>,
+}
+
+fn any_selected_side_is_remote(
+    left_cfg: &EndpointConfig,
+    right_cfg: &EndpointConfig,
+    side_filter: Option<sumsync_model::Side>,
+) -> bool {
+    let need_left = matches!(side_filter, None | Some(sumsync_model::Side::Left));
+    let need_right = matches!(side_filter, None | Some(sumsync_model::Side::Right));
+    (need_left && left_cfg.local_path().is_none())
+        || (need_right && right_cfg.local_path().is_none())
+}
+
+type OptionalVersionEndpoints = (
+    Option<Arc<dyn StorageEndpoint>>,
+    Option<Arc<dyn StorageEndpoint>>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn build_version_endpoints(
+    state_db_path: &Path,
+    job: &JobRecord,
+    left_cfg: &EndpointConfig,
+    right_cfg: &EndpointConfig,
+    side_filter: Option<sumsync_model::Side>,
+    vault_override: Option<&Path>,
+    keyfile_override: Option<&Path>,
+    build_opts: RemoteBuildOptions,
+    cancel: &CancellationToken,
+) -> Result<OptionalVersionEndpoints, CliError> {
+    let resolved_store = resolve_secret_store(state_db_path, vault_override, keyfile_override)?;
+    let accounts = load_accounts(state_db_path)?;
+    let need_left = matches!(side_filter, None | Some(sumsync_model::Side::Left));
+    let need_right = matches!(side_filter, None | Some(sumsync_model::Side::Right));
+
+    let left = if need_left {
+        Some(build_single_endpoint(
+            state_db_path,
+            "left",
+            left_cfg,
+            job,
+            &accounts,
+            &resolved_store,
+            build_opts,
+            cancel,
+        )?)
+    } else {
+        None
+    };
+    let right = if need_right {
+        Some(build_single_endpoint(
+            state_db_path,
+            "right",
+            right_cfg,
+            job,
+            &accounts,
+            &resolved_store,
+            build_opts,
+            cancel,
+        )?)
+    } else {
+        None
+    };
+
+    Ok((left, right))
 }
 
 struct BuiltJobEndpoints {
@@ -2613,7 +2752,10 @@ fn build_single_endpoint(
 ) -> Result<Arc<dyn StorageEndpoint>, CliError> {
     match cfg {
         EndpointConfig::Local { .. } => {
-            Ok(cfg.build_endpoint(endpoint_id, &job.job_id, job.config.symlink_policy)?)
+            let symlink_policy = build_opts
+                .symlink_policy_override
+                .unwrap_or(job.config.symlink_policy);
+            Ok(cfg.build_endpoint(endpoint_id, &job.job_id, symlink_policy)?)
         }
         EndpointConfig::OneDrive {
             account,
@@ -2832,7 +2974,12 @@ fn build_sftp_endpoint(
         endpoint = endpoint.with_max_concurrency(max_concurrency);
     }
     let (job_id, symlink_policy) = match job {
-        Some(job) => (job.job_id.as_str(), job.config.symlink_policy),
+        Some(job) => (
+            job.job_id.as_str(),
+            build_opts
+                .symlink_policy_override
+                .unwrap_or(job.config.symlink_policy),
+        ),
         None => ("remote-test", SymlinkPolicy::Skip),
     };
     endpoint = endpoint
@@ -3278,6 +3425,7 @@ mod tests {
             connect_timeout_override: Some(12),
             request_timeout_override: Some(25),
             max_retries_override: Some(0),
+            ..super::RemoteBuildOptions::default()
         };
 
         let left_sftp = super::build_sftp_endpoint(

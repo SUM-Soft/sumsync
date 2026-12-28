@@ -2344,3 +2344,168 @@ async fn verify_read_back_returns_source_hash_algorithm_quickxor_atomic_and_non_
         assert!(receipt.entry.hash.is_none());
     }
 }
+
+#[tokio::test]
+async fn webdav_list_dir_and_list_root_dir_contract() {
+    let srv = TestWebDavServer::start(MockWebDavConfig::default()).await;
+    srv.seed_file("top.txt", b"top").await;
+    srv.seed_dir("sub").await;
+    srv.seed_dir("sub/nested").await;
+    srv.seed_file("sub/a.txt", b"alpha").await;
+    srv.seed_file("sub/nested/deep.txt", b"deep").await;
+    srv.seed_dir("empty").await;
+    let ep = make_endpoint(
+        &srv,
+        "dav-list-dir",
+        None,
+        Arc::new(MemorySecretStore::new()),
+    );
+
+    // 1. Missing directory and regular file return Ok(None).
+    assert!(ep.list_dir(&rel("missing")).await.unwrap().is_none());
+    assert!(ep.list_dir(&rel("top.txt")).await.unwrap().is_none());
+
+    // 2. Empty directory returns Ok(Some([])).
+    let empty = ep
+        .list_dir(&rel("empty"))
+        .await
+        .unwrap()
+        .expect("empty exists");
+    assert_eq!(empty.len(), 0);
+
+    // 3. Non-recursive listing of `sub`.
+    let sub = ep.list_dir(&rel("sub")).await.unwrap().expect("sub exists");
+    let mut sub_summary: Vec<(String, EntryKind)> = sub
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_summary.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_summary,
+        vec![
+            ("sub/a.txt".to_owned(), EntryKind::File),
+            ("sub/nested".to_owned(), EntryKind::Directory),
+        ]
+    );
+
+    // 4. list_root_dir lists immediate root entries non-recursively.
+    let root = ep.list_root_dir().await.unwrap();
+    let mut root_names: Vec<String> = root.iter().map(|e| e.path.as_str().to_owned()).collect();
+    root_names.sort();
+    assert_eq!(
+        root_names,
+        vec!["empty".to_owned(), "sub".to_owned(), "top.txt".to_owned()]
+    );
+
+    // 5. Permission denied (HTTP 403) fails closed with StorageError::PermissionDenied.
+    srv.seed_dir("private").await;
+    srv.set_propfind_status("/private/", 403).await;
+    assert!(matches!(
+        ep.list_dir(&rel("private")).await.unwrap_err(),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // 6. NFC collision fails closed with StorageError::Permanent.
+    srv.seed_dir("nfc").await;
+    srv.seed_file("nfc/Caf\u{00E9}.txt", b"nfc").await;
+    srv.seed_file("nfc/Cafe\u{0301}.txt", b"nfd").await;
+    assert!(matches!(
+        ep.list_dir(&rel("nfc")).await.unwrap_err(),
+        StorageError::Permanent(_)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires live WebDAV server via SUMSYNC_WEBDAV_* env vars"]
+async fn real_webdav_list_dir_and_list_root_dir() {
+    let Ok(base_url) = std::env::var("SUMSYNC_WEBDAV_URL") else {
+        eprintln!("skipping real_webdav_list_dir_and_list_root_dir: SUMSYNC_WEBDAV_URL unset");
+        return;
+    };
+    if base_url.trim().is_empty() {
+        return;
+    }
+
+    let prefix = format!("sumsync-dav-listdir-{}", std::process::id());
+    let ep = WebDavEndpoint::new(
+        "live-dav-listdir",
+        WebDavEndpointConfig {
+            profile_name: "live-dav-listdir".to_owned(),
+            endpoint_url: base_url,
+            username: None,
+            base_path: None,
+            root_path: None,
+            allow_insecure_http: true,
+            secret_store: Arc::new(MemorySecretStore::new()),
+        },
+    )
+    .expect("build live WebDavEndpoint")
+    .with_job_id("dav-listdir-it");
+
+    ep.probe_root().await.expect("live WebDAV probe_root");
+
+    let box_dir = rel(&prefix);
+    let sub_dir = rel(&format!("{prefix}/sub"));
+    let nested_dir = rel(&format!("{prefix}/sub/nested"));
+    let sub_file = rel(&format!("{prefix}/sub/a.txt"));
+    let deep_file = rel(&format!("{prefix}/sub/nested/deep.txt"));
+    ep.create_dir_all(&nested_dir).await.unwrap();
+
+    for (p, body) in [
+        (&sub_file, b"alpha".as_slice()),
+        (&deep_file, b"deep".as_slice()),
+    ] {
+        ep.write_stream(
+            "dav-listdir",
+            p,
+            body.len() as u64,
+            1_700_000_000_000,
+            reader_of(body),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(body, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("seed WebDAV file");
+    }
+
+    assert!(
+        ep.list_dir(&rel(&format!("{prefix}/missing")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(ep.list_dir(&sub_file).await.unwrap().is_none());
+
+    let sub_entries = ep.list_dir(&sub_dir).await.unwrap().expect("sub exists");
+    let mut sub_names: Vec<(String, EntryKind)> = sub_entries
+        .iter()
+        .map(|e| (e.path.as_str().to_owned(), e.kind))
+        .collect();
+    sub_names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sub_names,
+        vec![
+            (format!("{prefix}/sub/a.txt"), EntryKind::File),
+            (format!("{prefix}/sub/nested"), EntryKind::Directory),
+        ]
+    );
+
+    let root_entries = ep.list_root_dir().await.unwrap();
+    assert!(
+        root_entries
+            .iter()
+            .any(|e| e.path == box_dir && e.kind == EntryKind::Directory)
+    );
+
+    // Cleanup.
+    for p in [&deep_file, &nested_dir, &sub_file, &sub_dir, &box_dir] {
+        if let Some(entry) = ep.stat(p).await.unwrap() {
+            let _ = ep
+                .delete_entry_if_unchanged(p, &ExpectedEntryState::from_entry(&entry))
+                .await;
+        }
+    }
+}

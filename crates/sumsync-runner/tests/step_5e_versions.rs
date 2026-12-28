@@ -153,6 +153,14 @@ impl StorageEndpoint for FailingWriteEndpoint {
         self.inner.stat(path).await
     }
 
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
+    }
+
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         self.inner.read_stream(path, offset).await
     }
@@ -328,6 +336,7 @@ async fn same_second_multi_op_listing_ordering_and_filters() {
             &ListVersionsOptions {
                 side: Some(Side::Left),
                 path: None,
+                ..ListVersionsOptions::default()
             },
         )
         .unwrap()
@@ -344,6 +353,7 @@ async fn same_second_multi_op_listing_ordering_and_filters() {
             &ListVersionsOptions {
                 side: Some(Side::Right),
                 path: None,
+                ..ListVersionsOptions::default()
             },
         )
         .unwrap()
@@ -360,6 +370,7 @@ async fn same_second_multi_op_listing_ordering_and_filters() {
             &ListVersionsOptions {
                 side: None,
                 path: Some(rp("alpha.txt")),
+                ..ListVersionsOptions::default()
             },
         )
         .unwrap()
@@ -377,6 +388,7 @@ async fn same_second_multi_op_listing_ordering_and_filters() {
             &ListVersionsOptions {
                 side: None,
                 path: Some(rp("docs")),
+                ..ListVersionsOptions::default()
             },
         )
         .unwrap()
@@ -882,6 +894,7 @@ async fn symlink_containment_and_case_aliasing_guards() {
                 &ListVersionsOptions {
                     side: Some(Side::Right),
                     path: None,
+                    ..ListVersionsOptions::default()
                 },
             )
             .expect_err("symlinked version root must fail closed")
@@ -915,6 +928,7 @@ async fn symlink_containment_and_case_aliasing_guards() {
                 &ListVersionsOptions {
                     side: Some(Side::Left),
                     path: None,
+                    ..ListVersionsOptions::default()
                 },
             )
             .unwrap()
@@ -1226,6 +1240,14 @@ impl StorageEndpoint for PostWriteVerifyTestEndpoint {
         self.inner.stat(path).await
     }
 
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
+    }
+
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         self.inner.read_stream(path, offset).await
     }
@@ -1523,6 +1545,14 @@ impl StorageEndpoint for LeaseInjectEndpoint {
             self.inject_lease_once();
         }
         self.inner.stat(path).await
+    }
+
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
@@ -2000,6 +2030,14 @@ impl StorageEndpoint for ConcurrentDestCreateOnReadEndpoint {
         self.inner.stat(path).await
     }
 
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        self.inner.list_dir(path).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        self.inner.list_root_dir().await
+    }
+
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         // Simulate an external user creating a brand-new file at `dest_path` strictly AFTER
         // `--overwrite` moved the prior destination into `.sumsync-versions` and BEFORE
@@ -2368,6 +2406,7 @@ proptest! {
                 &ListVersionsOptions {
                     side: Some(Side::Right),
                     path: Some(rp("item.bin")),
+                    ..ListVersionsOptions::default()
                 },
             )
             .await

@@ -1097,6 +1097,26 @@ pub struct VersionsListArgs {
     #[arg(long, value_name = "REL_PATH")]
     pub path: Option<String>,
 
+    /// Override remote endpoint connect timeout in seconds (`1..=600`; overrides profile setting and 30s default).
+    #[arg(long, value_name = "SECS", value_parser = parse_connect_timeout_secs)]
+    pub connect_timeout: Option<u64>,
+
+    /// Override remote/OneDrive per-request / idle-read timeout in seconds (`1..=3600`; overrides profile setting and backend default).
+    #[arg(long, value_name = "SECS", value_parser = parse_request_timeout_secs)]
+    pub request_timeout: Option<u64>,
+
+    /// Override remote/OneDrive maximum retry attempts (`0..=20`; `0` disables retries; overrides profile setting and backend default).
+    #[arg(long, value_name = "COUNT", value_parser = parse_max_retries)]
+    pub max_retries: Option<u32>,
+
+    /// Path to an encrypted local secret vault file (for remote and cloud jobs).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -1131,6 +1151,26 @@ pub struct VersionsRestoreArgs {
     /// Preserve any existing destination into a fresh collision-free version slot before overwriting.
     #[arg(long)]
     pub overwrite: bool,
+
+    /// Override remote endpoint connect timeout in seconds (`1..=600`; overrides profile setting and 30s default).
+    #[arg(long, value_name = "SECS", value_parser = parse_connect_timeout_secs)]
+    pub connect_timeout: Option<u64>,
+
+    /// Override remote/OneDrive per-request / idle-read timeout in seconds (`1..=3600`; overrides profile setting and backend default).
+    #[arg(long, value_name = "SECS", value_parser = parse_request_timeout_secs)]
+    pub request_timeout: Option<u64>,
+
+    /// Override remote/OneDrive maximum retry attempts (`0..=20`; `0` disables retries; overrides profile setting and backend default).
+    #[arg(long, value_name = "COUNT", value_parser = parse_max_retries)]
+    pub max_retries: Option<u32>,
+
+    /// Path to an encrypted local secret vault file (for remote and cloud jobs).
+    #[arg(long, env = "SUMSYNC_VAULT_PATH", value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit `0600` keyfile to unlock the encrypted local secret vault instead of OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub keyfile: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -2057,6 +2097,16 @@ mod tests {
             "right",
             "--path",
             "docs/report.txt",
+            "--connect-timeout",
+            "15",
+            "--request-timeout",
+            "45",
+            "--max-retries",
+            "2",
+            "--vault",
+            "/tmp/vault.ssv",
+            "--keyfile",
+            "/tmp/vault.key",
             "--json",
         ])
         .unwrap();
@@ -2069,6 +2119,17 @@ mod tests {
         assert_eq!(list_args.job, "Home-Backup");
         assert_eq!(list_args.side, Some(SideArg::Right));
         assert_eq!(list_args.path.as_deref(), Some("docs/report.txt"));
+        assert_eq!(list_args.connect_timeout, Some(15));
+        assert_eq!(list_args.request_timeout, Some(45));
+        assert_eq!(list_args.max_retries, Some(2));
+        assert_eq!(
+            list_args.vault.as_deref(),
+            Some(std::path::Path::new("/tmp/vault.ssv"))
+        );
+        assert_eq!(
+            list_args.keyfile.as_deref(),
+            Some(std::path::Path::new("/tmp/vault.key"))
+        );
         assert!(list_args.json);
 
         let restore = Cli::try_parse_from([
@@ -2086,6 +2147,16 @@ mod tests {
             "--to",
             "recovered/report.txt",
             "--overwrite",
+            "--connect-timeout",
+            "20",
+            "--request-timeout",
+            "90",
+            "--max-retries",
+            "0",
+            "--vault",
+            "/tmp/vault.ssv",
+            "--keyfile",
+            "/tmp/vault.key",
             "--json",
         ])
         .unwrap();
@@ -2102,6 +2173,17 @@ mod tests {
         assert_eq!(restore_args.op_id.as_deref(), Some("op-7"));
         assert_eq!(restore_args.to.as_deref(), Some("recovered/report.txt"));
         assert!(restore_args.overwrite);
+        assert_eq!(restore_args.connect_timeout, Some(20));
+        assert_eq!(restore_args.request_timeout, Some(90));
+        assert_eq!(restore_args.max_retries, Some(0));
+        assert_eq!(
+            restore_args.vault.as_deref(),
+            Some(std::path::Path::new("/tmp/vault.ssv"))
+        );
+        assert_eq!(
+            restore_args.keyfile.as_deref(),
+            Some(std::path::Path::new("/tmp/vault.key"))
+        );
         assert!(restore_args.json);
 
         // Invalid `--side` and missing `<rel-path>` rejected by clap.

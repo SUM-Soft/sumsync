@@ -27,7 +27,9 @@ use sumsync_storage::{
     StorageEndpoint, StorageError, WriteReceipt,
 };
 
-use crate::delta::{enumerate_subtree, scan_delta, stat_path};
+use crate::delta::{
+    enumerate_subtree, list_dir_entries, list_root_dir_entries, scan_delta, stat_path,
+};
 use crate::folder_cache::FolderIdCache;
 use crate::http::{AccessTokenProvider, GraphClient, GraphClientConfig, GraphRequest};
 use crate::mutations::{self, UploadSession};
@@ -455,6 +457,16 @@ impl StorageEndpoint for OneDriveEndpoint {
     async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
         let drive_prefix = self.drive_prefix();
         stat_path(&self.client, &drive_prefix, self.root_path.as_ref(), path).await
+    }
+
+    async fn list_dir(&self, path: &RelPath) -> Result<Option<Vec<FileEntry>>, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        list_dir_entries(&self.client, &drive_prefix, self.root_path.as_ref(), path).await
+    }
+
+    async fn list_root_dir(&self) -> Result<Vec<FileEntry>, StorageError> {
+        let drive_prefix = self.drive_prefix();
+        list_root_dir_entries(&self.client, &drive_prefix, self.root_path.as_ref()).await
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
