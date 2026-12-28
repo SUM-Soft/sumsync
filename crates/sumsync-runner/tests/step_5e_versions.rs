@@ -894,6 +894,7 @@ async fn symlink_containment_and_case_aliasing_guards() {
                 &ListVersionsOptions {
                     side: Some(Side::Right),
                     path: None,
+                    ..ListVersionsOptions::default()
                 },
             )
             .expect_err("symlinked version root must fail closed")
@@ -927,6 +928,7 @@ async fn symlink_containment_and_case_aliasing_guards() {
                 &ListVersionsOptions {
                     side: Some(Side::Left),
                     path: None,
+                    ..ListVersionsOptions::default()
                 },
             )
             .unwrap()
